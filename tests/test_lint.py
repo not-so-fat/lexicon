@@ -366,6 +366,14 @@ def test_objectives_unknown_area_is_an_error(vault: Path, open_vault: Vault):
     assert "Synthesis/Direction/nosucharea.md" in found[0]["message"]
 
 
+def test_objectives_unknown_area_without_direction_files(open_vault: Vault):
+    body = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(body)), "unknown_area"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
 def test_objectives_missing_evidence_path_is_an_error(open_vault: Vault):
     body = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS.replace(
         "Evidence/acme/log.md", "Evidence/acme/NOPE.md"
@@ -414,12 +422,28 @@ def test_link_resolution_forms(vault: Path, open_vault: Vault):
     assert _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link") == []
 
 
-def test_ambiguous_basename_still_resolves(vault: Path, open_vault: Vault):
+def test_ambiguous_basename_warns_unresolved(vault: Path, open_vault: Vault):
     _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
     _write(vault, "Evidence/other/log.md", EVIDENCE_LOG)
     _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
     text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\nSee [[log]].\n"
-    assert _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link") == []
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link")
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
+def test_lint_text_resolves_path_qualified_self_links(vault: Path, open_vault: Vault):
+    text = (
+        "---\narea: acme\nsynthesized: 2026-07-20\n---\n"
+        "# Acme\n\nSelf [[Synthesis/acme]] and [self](acme.md).\n"
+    )
+    before = lint_text(open_vault, "Synthesis/acme.md", text)
+    assert _by_code(before, "unresolved_link") == []
+    assert not (vault / "Synthesis" / "acme.md").exists()
+
+    _write(vault, "Synthesis/acme.md", text)
+    report = lint_paths(open_vault, ["Synthesis/acme.md"])
+    after = sorted([*report["errors"], *report["warnings"]], key=_issue_key)
+    assert sorted(before, key=_issue_key) == after
 
 
 # ---------------------------------------------------------------- Legacy ---

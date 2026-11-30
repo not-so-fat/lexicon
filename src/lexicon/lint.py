@@ -329,20 +329,27 @@ class _LinkIndex:
     ``/``, else to a matching basename anywhere in the vault (``#heading``
     and ``|alias`` already stripped by :func:`_wikilink_target`). A relative
     Markdown link resolves against its own file's directory first, then the
-    vault root. Ambiguous basenames still resolve — only zero matches warn.
+    vault root. A basename resolves only when it names exactly one file —
+    zero matches, or several, warn.
     """
 
     def __init__(self, root: Path, extra_rel: str | None = None) -> None:
         self._root = root
+        self._extra = posixpath.normpath(extra_rel) if extra_rel else None
         self._by_name: dict[str, list[str]] = {}
         for rel in _iter_vault_files(root):
             self._by_name.setdefault(posixpath.basename(rel), []).append(rel)
-        if extra_rel:
+        if self._extra:
             # Proposed content counts as present, so lint-before-write agrees
-            # with lint-after-write even for self-referential basenames.
-            bucket = self._by_name.setdefault(posixpath.basename(extra_rel), [])
-            if extra_rel not in bucket:
-                bucket.append(extra_rel)
+            # with lint-after-write even for self-referential links.
+            bucket = self._by_name.setdefault(posixpath.basename(self._extra), [])
+            if self._extra not in bucket:
+                bucket.append(self._extra)
+
+    def _exists(self, rel: str) -> bool:
+        if self._extra is not None and rel == self._extra:
+            return True
+        return (self._root / rel).is_file()
 
     def resolve_wikilink(self, target: str) -> list[str]:
         if "/" in target:
@@ -353,14 +360,14 @@ class _LinkIndex:
                 rel = posixpath.normpath(candidate)
                 if rel == ".." or rel.startswith("../") or posixpath.isabs(rel):
                     continue
-                if (self._root / rel).is_file():
+                if self._exists(rel):
                     return [rel]
             return []
-        found = self._by_name.get(target, [])
-        if found:
-            return list(found)
+        found = list(self._by_name.get(target, []))
         if "." not in target:
-            return list(self._by_name.get(target + ".md", []))
+            found.extend(self._by_name.get(target + ".md", []))
+        if len(found) == 1:
+            return found
         return []
 
     def resolve_relative(self, from_rel: str, target: str) -> list[str]:
@@ -369,9 +376,9 @@ class _LinkIndex:
             rel = posixpath.normpath(candidate)
             if rel == ".." or rel.startswith("../") or posixpath.isabs(rel):
                 continue
-            if (self._root / rel).is_file():
+            if self._exists(rel):
                 return [rel]
-            if "." not in posixpath.basename(rel) and (self._root / (rel + ".md")).is_file():
+            if "." not in posixpath.basename(rel) and self._exists(rel + ".md"):
                 return [rel + ".md"]
         return []
 
@@ -751,7 +758,7 @@ def _lint_objectives(vault: Vault, rel: str, text: str) -> list[dict]:
             issues.append(
                 _issue("error", rel, "missing_field", f"`{title}`: missing **{OBJECTIVE_FIELD_LABELS[key]}:**")
             )
-        if obj["area"] and areas and obj["area"] not in areas:
+        if obj["area"] and obj["area"] not in areas:
             issues.append(
                 _issue(
                     "error",
@@ -867,7 +874,7 @@ def lint_text(vault: Vault, rel: str, text: str) -> list[dict]:
 
     Returns the same issues linting the written file would report; the vault
     on disk is untouched (the proposed path counts as present for link
-    resolution, so self-referential basenames agree either way).
+    resolution, so self-referential links agree either way).
     """
     rel = Vault.normalize_rel(rel)
     vault.resolve_path(rel)
