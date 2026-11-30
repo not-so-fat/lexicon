@@ -364,7 +364,7 @@ def parse_cursor_stream_json(raw: str) -> ParsedChat:
 # ---------------------------------------------------------------------------
 
 _SPEAKER_RE = re.compile(
-    r"^(#{1,6})\s*(user|assistant|you|human|ai|cursor|agent)\b(.*)$",
+    r"^#{2,6}\s*(user|assistant|you|human|ai|cursor|agent)\s*:?\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _TITLE_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
@@ -382,7 +382,7 @@ def parse_cursor_markdown(raw: str) -> ParsedChat:
     title = title_match.group(1).strip() if title_match else None
     turns: list[Turn] = []
     for index, match in enumerate(matches):
-        word = match.group(2).lower()
+        word = match.group(1).lower()
         speaker = "user" if word in _USER_WORDS else "assistant"
         start = match.end()
         # Content starts after the heading line break.

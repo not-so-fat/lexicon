@@ -442,6 +442,82 @@ def test_capture_time_change_does_not_create_revision(vault, open_vault):
     assert (vault / first["path"]).read_bytes() == before
 
 
+def test_ordinary_hyphenated_words_not_redacted(vault, capsys, tmp_path):
+    record = {
+        "kind": "chat",
+        "origin": "manual",
+        "stable_id": "hyphen-words-001",
+        "turns": [
+            {
+                "speaker": "user",
+                "text": "We need task-management, risk-assessment"
+                " and disk-encryption docs.",
+            },
+            {"speaker": "assistant", "text": "On it: task-management first."},
+        ],
+    }
+    path = tmp_path / "hyphen.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(path),
+        capsys=capsys,
+    )
+    assert code == 0
+    body = (vault / result["path"]).read_text(encoding="utf-8").split("---", 2)[2]
+    for word in ("task-management", "risk-assessment", "disk-encryption"):
+        assert word in body
+    assert "[REDACTED]" not in body
+
+
+def test_cursor_markdown_ignores_inner_headings(vault, capsys, tmp_path):
+    export = tmp_path / "inner.md"
+    export.write_text(
+        "# Synthetic export\n"
+        "\n"
+        "## User\n"
+        "\n"
+        "Draft the runbook.\n"
+        "\n"
+        "## Assistant\n"
+        "\n"
+        "Here is a draft:\n"
+        "\n"
+        "## Agent notes\n"
+        "\n"
+        "Keep this section with the reply.\n"
+        "\n"
+        "# You should never split here\n"
+        "\n"
+        "## User\n"
+        "\n"
+        "Thanks.\n",
+        encoding="utf-8",
+    )
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-ide",
+        "--input", str(export),
+        "--id", "cursor-ide-inner-001",
+        capsys=capsys,
+    )
+    assert code == 0
+    body = (vault / result["path"]).read_text(encoding="utf-8").split("---", 2)[2]
+    # Inner headings stay inside the assistant turn instead of splitting it.
+    assert "## Agent notes" in body
+    assert "# You should never split here" in body
+    assert body.count("## user") == 2
+    assert body.count("## assistant") == 1
+    assert (
+        body.index("Draft the runbook.")
+        < body.index("## Agent notes")
+        < body.index("Thanks.")
+    )
+
+
 def test_record_origin_mismatch_rejected(vault, capsys):
     code, payload = _capture(
         vault,

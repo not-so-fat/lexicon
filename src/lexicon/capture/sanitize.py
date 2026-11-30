@@ -13,8 +13,9 @@ _BUILTIN_PATTERNS = [
     re.compile(
         r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----"
     ),
-    # OpenAI-style keys.
-    re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
+    # OpenAI-style keys. The lookbehind keeps ordinary hyphenated words
+    # like "task-management" from matching the "sk-" suffix.
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
     # GitHub tokens.
     re.compile(r"ghp_[A-Za-z0-9]{8,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{8,}"),
