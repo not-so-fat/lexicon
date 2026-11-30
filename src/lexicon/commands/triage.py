@@ -1,18 +1,23 @@
-"""``lexicon triage queue`` / ``lexicon triage submit``: the triage loop."""
+"""``lexicon triage``: queue, submit, and owner-only approval."""
 
 from __future__ import annotations
 
+import getpass
 import sys
 
 from lexicon.errors import LexiconError
+from lexicon.triage.approval import approve, list_pending, reject
 from lexicon.triage.plan import parse_plan
 from lexicon.triage.queue import build_queue
+from lexicon.triage.records import read_record
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import resolve_root
 
+OWNER_ONLY = "Owner-only: harness permissions should deny agents `lexicon triage approve|reject`."
+
 
 def register(subparsers) -> None:
-    parser = subparsers.add_parser("triage", help="List the triage queue or submit a plan.")
+    parser = subparsers.add_parser("triage", help="Triage queue, plan submit, and approval.")
     nested = parser.add_subparsers(dest="triage_command", metavar="triage-command")
     nested.required = True
     queue_parser = nested.add_parser("queue", help="List source revisions awaiting triage.")
@@ -21,6 +26,42 @@ def register(subparsers) -> None:
     submit_parser = nested.add_parser("submit", help="Validate and apply a plan file (or - for stdin).")
     submit_parser.add_argument("plan", help="Plan JSON file, or - for stdin.")
     submit_parser.set_defaults(func=run_submit)
+    pending_parser = nested.add_parser(
+        "pending", help="List approval items with proposed diffs and sources."
+    )
+    pending_parser.add_argument("--area", default=None, help="Limit to one area slug.")
+    pending_parser.add_argument(
+        "--all", dest="include_all", action="store_true",
+        help="Include resolved records, not just pending and waiting ones.",
+    )
+    pending_parser.set_defaults(func=run_pending)
+    approve_parser = nested.add_parser(
+        "approve",
+        help=f"Approve a pending change. {OWNER_ONLY}",
+        description=f"Revalidate and apply exactly the submitted revision. {OWNER_ONLY}",
+    )
+    approve_parser.add_argument("id", help="Approval item ID.")
+    approve_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    approve_parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the interactive confirmation (still requires a TTY).",
+    )
+    approve_parser.set_defaults(func=run_approve)
+    reject_parser = nested.add_parser(
+        "reject",
+        help=f"Reject a pending change. {OWNER_ONLY}",
+        description=(
+            "Record a rejection and cancel dependents. The proposed knowledge "
+            f"change stays unapplied. {OWNER_ONLY}"
+        ),
+    )
+    reject_parser.add_argument("id", help="Approval item ID.")
+    reject_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    reject_parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the interactive confirmation (still requires a TTY).",
+    )
+    reject_parser.set_defaults(func=run_reject)
 
 
 def run_queue(args) -> tuple[dict, int]:
@@ -39,6 +80,78 @@ def run_submit(args) -> tuple[dict, int]:
         except OSError as exc:
             raise LexiconError("not_found", f"cannot read plan file: {args.plan}") from exc
     return submit_plan(vault, parse_plan(raw))
+
+
+def run_pending(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return list_pending(vault, area=args.area, include_all=args.include_all), 0
+
+
+def _require_owner_tty() -> None:
+    """Refuse approve/reject unless both stdin and stdout are interactive."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise LexiconError(
+            "owner_confirmation_required",
+            "owner confirmation requires an interactive terminal: "
+            "stdin and stdout must both be TTYs",
+        )
+
+
+def _show_proposal(verb: str, record: dict) -> None:
+    print(f"{verb} {record['id']} [{record.get('change_type')}]")
+    print(f"Target: {record.get('target') or '(no target)'}")
+    print(f"Summary: {record.get('summary')}")
+    sources = record.get("sources") or []
+    if sources:
+        print(f"Sources: {', '.join(sources)}")
+    prerequisites = record.get("prerequisites") or []
+    if prerequisites:
+        print(f"Prerequisites: {', '.join(prerequisites)}")
+    diff = record.get("proposed_diff") or ""
+    print("Diff:")
+    print(diff if diff else "(no changes)")
+
+
+def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
+    _require_owner_tty()
+    vault = resolve_root(explicit=args.root)
+    record = read_record(vault, args.id)
+    if record is None:
+        raise LexiconError("not_found", f"no such approval item: {args.id}")
+    _show_proposal(verb.capitalize(), record)
+    if not args.yes:
+        try:
+            answer = input(f"Type 'yes' to {verb} {args.id}: ")
+        except EOFError:
+            answer = ""
+        if answer.strip() != "yes":
+            return {
+                "ok": False,
+                "action": verb,
+                "id": args.id,
+                "status": record.get("status"),
+                "decision": record.get("decision"),
+                "reason": "confirmation_declined",
+                "error": {
+                    "code": "confirmation_declined",
+                    "message": f"{verb} {args.id} was not confirmed",
+                },
+                "applied_paths": [],
+                "cancelled": [],
+                "released": [],
+                "log_path": None,
+                "sync": {"status": "skipped", "reason": "no_changes"},
+                "index": {"status": "skipped", "reason": "no_changes"},
+            }, 1
+    return decide(vault, args.id, getpass.getuser(), note=args.note)
+
+
+def run_approve(args) -> tuple[dict, int]:
+    return _confirm_or_decide(args, "approve", approve)
+
+
+def run_reject(args) -> tuple[dict, int]:
+    return _confirm_or_decide(args, "reject", reject)
 
 
 def _render_queue(result: dict) -> str:
@@ -83,7 +196,55 @@ def _render_submit(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _render_pending(result: dict) -> str:
+    items = result["items"]
+    lines = [f"pending approvals: {len(items)} item(s)"]
+    for item in items:
+        lines.append(
+            f"- [{item['status']}] {item['id']} [{item['change_type']}] "
+            f"{item['target'] or '(no target)'} — {item['summary']}"
+        )
+        if item["prerequisites"]:
+            lines.append(f"  prerequisites: {', '.join(item['prerequisites'])}")
+        if item["sources"]:
+            lines.append(f"  sources: {', '.join(item['sources'])}")
+        diff = item.get("proposed_diff") or ""
+        if diff:
+            lines.append("  diff:")
+            lines.extend(f"  {line}" for line in diff.splitlines())
+    return "\n".join(lines)
+
+
+def _render_decision(result: dict) -> str:
+    noun = "rejection" if result.get("action") == "reject" else "approval"
+    lines = [f"{noun} {result['id']}: {result['status']}"]
+    decision = result.get("decision") or {}
+    if decision:
+        line = f"decision: {decision.get('decision')} by {decision.get('by')} at {decision.get('at')}"
+        if decision.get("note"):
+            line += f" (note: {decision['note']})"
+        lines.append(line)
+    if result.get("reason"):
+        lines.append(f"reason: {result['reason']}")
+        for error in result.get("errors", []):
+            lines.append(f"  {error['code']}: {error['message']}")
+    if result.get("applied_paths"):
+        lines.append("applied:")
+        lines.extend(f"  {rel}" for rel in result["applied_paths"])
+    if result.get("released"):
+        lines.append(f"released: {', '.join(result['released'])}")
+    if result.get("cancelled"):
+        lines.append(f"cancelled: {', '.join(result['cancelled'])}")
+    if result.get("log_path"):
+        lines.append(f"log: {result['log_path']}")
+    return "\n".join(lines)
+
+
 def render(result: dict) -> str:
     if "queue" in result:
         return _render_queue(result)
+    if "items" in result:
+        return _render_pending(result)
+    if "released" in result and "applied_paths" in result:
+        return _render_decision(result)
     return _render_submit(result)

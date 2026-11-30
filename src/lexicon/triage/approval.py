@@ -1,0 +1,460 @@
+"""Owner approval: review pending items, approve or reject one revision.
+
+The agent submits plans through :mod:`lexicon.triage.submit`; the owner
+decides them here. :func:`list_pending` shows each waiting item with its
+diff and sources. :func:`approve` revalidates and applies exactly the
+submitted revision, then releases dependents. :func:`reject` records the
+decision and cancels dependents. Approval never runs over MCP and the CLI
+requires an interactive owner confirmation on a TTY (see
+:mod:`lexicon.commands.triage`).
+
+A pending change never alters the vault before approval, and retries never
+duplicate: approving an applied record (or rejecting a rejected one) is a
+no-op that changes no file or record.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from lexicon import lint as lint_mod
+from lexicon.errors import LexiconError
+from lexicon.triage import policy as policy_mod
+from lexicon.triage.apply import apply_record, compute_proposal
+from lexicon.triage.logs import log_rel
+from lexicon.triage.records import dump_record, load_records, record_rel
+from lexicon.vault import Vault
+from lexicon.writes import vault_lock, write_session
+
+_NO_CHANGE = {"status": "skipped", "reason": "no_changes"}
+
+#: Statuses the ``pending`` list shows by default (undecided items).
+OPEN_FOR_REVIEW = ("pending", "waiting")
+
+#: Statuses an owner decision can act on.
+DECIDABLE = frozenset({"pending", "waiting"})
+
+
+def _skipped() -> tuple[dict, dict]:
+    return dict(_NO_CHANGE), dict(_NO_CHANGE)
+
+
+def _one_line(value: object) -> str:
+    """Collapse ``value`` to a single whitespace-separated line."""
+    return " ".join(str(value or "").split())
+
+
+def list_pending(vault: Vault, area: str | None = None, include_all: bool = False) -> dict:
+    """List approval items with diffs, sources, and prerequisites.
+
+    By default only ``pending`` and ``waiting`` records are shown (waiting
+    ones carry their prerequisites so the owner sees what blocks them);
+    ``include_all`` adds every resolved record. ``area`` limits the list
+    to one area slug (case-insensitive).
+    """
+    items = []
+    for record in load_records(vault):
+        status = record.get("status")
+        if not include_all and status not in OPEN_FOR_REVIEW:
+            continue
+        if area is not None and str(record.get("area", "")).lower() != area.lower():
+            continue
+        items.append(
+            {
+                "id": record.get("id"),
+                "change_type": record.get("change_type"),
+                "target": record.get("target"),
+                "summary": record.get("summary"),
+                "proposed_diff": record.get("proposed_diff", ""),
+                "sources": list(record.get("sources") or []),
+                "prerequisites": list(record.get("prerequisites") or []),
+                "status": status,
+                "created_at": record.get("created_at"),
+            }
+        )
+    items.sort(key=lambda item: str(item["id"]))
+    return {"ok": True, "items": items}
+
+
+def _new_errors(vault: Vault, target: str, before: str | None, after: str) -> list[dict]:
+    """Error-level lint issues the proposal adds over the current content."""
+    proposed = [i for i in lint_mod.lint_text(vault, target, after) if i["level"] == "error"]
+    if not proposed:
+        return []
+    baseline = {
+        (i["level"], i["path"], i["line"], i["code"], i["message"])
+        for i in lint_mod.lint_text(vault, target, before or "")
+        if i["level"] == "error"
+    }
+    return [
+        i
+        for i in proposed
+        if (i["level"], i["path"], i["line"], i["code"], i["message"]) not in baseline
+    ]
+
+
+def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict]:
+    """Check a record is still applicable; every failure is returned.
+
+    The target's current revision must equal ``expected_revision``, every
+    prerequisite must be ``applied``, and the proposal must introduce no
+    error-level lint findings (absolute for edits, new-over-baseline for
+    evidence appends, matching submit).
+    """
+    errors: list[dict] = []
+    prerequisites = record.get("prerequisites") or []
+    unmet = sorted(p for p in prerequisites if by_id.get(p, {}).get("status") != "applied")
+    if unmet:
+        errors.append(
+            {
+                "code": "prerequisites_not_applied",
+                "message": f"prerequisites not applied: {', '.join(unmet)}",
+            }
+        )
+    target = record.get("target")
+    change_type = record.get("change_type")
+    current: str | None = None
+    revision_ok = True
+    if target is not None:
+        path = vault.resolve_path(str(target))
+        found = vault.revision(str(target))
+        if record.get("expected_revision") != found:
+            errors.append(
+                {
+                    "code": "stale",
+                    "message": (
+                        f"expected revision {record.get('expected_revision')}, "
+                        f"found {found}"
+                    ),
+                }
+            )
+            revision_ok = False
+        try:
+            current = path.read_text(encoding="utf-8") if path.is_file() else None
+        except OSError:
+            current = None
+    if target is not None and revision_ok and change_type not in (None, "decline"):
+        try:
+            proposed = compute_proposal(
+                str(change_type), dict(record.get("payload") or {}), current, str(target)
+            )
+        except LexiconError as exc:
+            errors.append({"code": exc.code, "message": exc.message})
+            proposed = None
+        if proposed is not None:
+            if change_type == "new_evidence":
+                issues = _new_errors(vault, str(target), current, proposed)
+            else:
+                issues = [
+                    i
+                    for i in lint_mod.lint_text(vault, str(target), proposed)
+                    if i["level"] == "error"
+                ]
+            for issue in issues:
+                where = issue["path"] + (
+                    f":{issue['line']}" if issue["line"] is not None else ""
+                )
+                errors.append(
+                    {"code": "lint_failed", "message": f"{issue['code']} {where} — {issue['message']}"}
+                )
+    return errors
+
+
+def _append_log_line(
+    session, vault: Vault, record: dict, moment: datetime, line: str
+) -> str:
+    """Append one dated decision line to the plan's recap or review log."""
+    log_path = log_rel(
+        str(record.get("kind") or "triage"),
+        str(record.get("area") or "general"),
+        moment,
+    )
+    try:
+        previous = vault.resolve_path(log_path).read_text(encoding="utf-8")
+    except OSError:
+        previous = ""
+    if previous and not previous.endswith("\n"):
+        previous += "\n"
+    session.write_text(log_path, previous + line + "\n")
+    return log_path
+
+
+def _not_pending(action: str, record: dict) -> tuple[dict, int]:
+    status = record.get("status")
+    op_id = record.get("id")
+    sync_result, index_result = _skipped()
+    return {
+        "ok": False,
+        "action": action,
+        "id": op_id,
+        "status": status,
+        "decision": record.get("decision"),
+        "reason": "not_pending",
+        "error": {
+            "code": "not_pending",
+            "message": f"{op_id} is {status}, not pending approval",
+        },
+        "applied_paths": [],
+        "cancelled": [],
+        "released": [],
+        "log_path": None,
+        "sync": sync_result,
+        "index": index_result,
+    }, 1
+
+
+def approve(
+    vault: Vault,
+    op_id: str,
+    decided_by: str,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict, int]:
+    """Approve one pending item: revalidate and apply exactly that revision.
+
+    On success the record becomes ``applied`` and waiting dependents whose
+    prerequisites are now all applied are released (auto policy applies
+    them, require policy moves them to ``pending``). When revalidation
+    fails the record becomes ``stale`` — no knowledge file is written —
+    and the result carries ``returned_to_agent: true`` with exit 1.
+    Approving an applied record is a no-op; approving anything else that
+    is not pending or waiting exits 1 with ``not_pending``. ``now`` fixes
+    the log timestamp (default: local now).
+    """
+    moment = now or datetime.now()
+    with vault_lock(vault):
+        by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        record = by_id.get(op_id)
+        if record is None:
+            raise LexiconError("not_found", f"no such approval item: {op_id}")
+        if record.get("status") == "applied":
+            stored = record.get("result") or {}
+            sync_result, index_result = _skipped()
+            return {
+                "ok": True,
+                "action": "approve",
+                "id": op_id,
+                "status": "applied",
+                "decision": record.get("decision"),
+                "result": record.get("result"),
+                "applied_paths": list(stored.get("applied_paths", [])),
+                "cancelled": [],
+                "released": [],
+                "log_path": None,
+                "sync": sync_result,
+                "index": index_result,
+            }, 0
+        if record.get("status") not in DECIDABLE:
+            return _not_pending("approve", record)
+
+        errors = _revalidate(vault, record, by_id)
+        stamped = datetime.now(timezone.utc).isoformat()
+        decision = {"decision": "approved", "by": decided_by, "at": stamped, "note": note}
+        if errors:
+            reason = str(errors[0]["code"])
+            record["status"] = "stale"
+            record["decision"] = decision
+            record.setdefault("errors", []).extend(errors)
+            record["updated_at"] = stamped
+            stamp = moment.strftime("%Y-%m-%d %H:%M")
+            detail = _one_line(f"{errors[0]['code']}: {errors[0]['message']}")
+            line = f"- {stamp} stale {op_id} by {decided_by}: {detail}"
+            if note:
+                line += f" — note: {_one_line(note)}"
+            with write_session(vault, f"approve {op_id} (stale)") as session:
+                session.write_text(record_rel(op_id), dump_record(record))
+                log_path = _append_log_line(session, vault, record, moment, line)
+            assert session.result is not None
+            return {
+                "ok": False,
+                "action": "approve",
+                "id": op_id,
+                "status": "stale",
+                "decision": decision,
+                "reason": reason,
+                "errors": errors,
+                "returned_to_agent": True,
+                "applied_paths": [],
+                "cancelled": [],
+                "released": [],
+                "log_path": log_path,
+                "sync": session.result["sync"],
+                "index": session.result["index"],
+            }, 1
+
+        with write_session(vault, f"approve {op_id}") as session:
+            applied = apply_record(vault, session, record)
+            record["status"] = "applied"
+            record["decision"] = decision
+            record["result"] = {
+                "applied_paths": applied["applied_paths"],
+                "result_revision": applied["result_revision"],
+            }
+            record["updated_at"] = stamped
+            session.write_text(record_rel(op_id), dump_record(record))
+            applied_paths = list(applied["applied_paths"])
+            released: list[str] = []
+            progress = True
+            while progress:
+                progress = False
+                for cand_id in sorted(by_id):
+                    candidate = by_id[cand_id]
+                    if candidate.get("status") != "waiting":
+                        continue
+                    prereqs = candidate.get("prerequisites") or []
+                    if not all(
+                        by_id.get(p, {}).get("status") == "applied" for p in prereqs
+                    ):
+                        continue
+                    if (
+                        policy_mod.policy_for(vault.config, str(candidate.get("change_type")))
+                        == policy_mod.AUTO_APPROVE
+                    ):
+                        release_errors = _revalidate(vault, candidate, by_id)
+                        if release_errors:
+                            candidate["status"] = "stale"
+                            candidate.setdefault("errors", []).extend(release_errors)
+                        else:
+                            auto = apply_record(vault, session, candidate)
+                            candidate["status"] = "applied"
+                            candidate["result"] = {
+                                "applied_paths": auto["applied_paths"],
+                                "result_revision": auto["result_revision"],
+                            }
+                            for rel in auto["applied_paths"]:
+                                if rel not in applied_paths:
+                                    applied_paths.append(rel)
+                    else:
+                        candidate["status"] = "pending"
+                    candidate["updated_at"] = stamped
+                    session.write_text(record_rel(cand_id), dump_record(candidate))
+                    released.append(cand_id)
+                    progress = True
+            stamp = moment.strftime("%Y-%m-%d %H:%M")
+            line = (
+                f"- {stamp} approved {op_id} by {decided_by}: "
+                f"{_one_line(record.get('summary'))}"
+            )
+            if note:
+                line += f" — note: {_one_line(note)}"
+            if released:
+                line += f" — released: {', '.join(released)}"
+            log_path = _append_log_line(session, vault, record, moment, line)
+        assert session.result is not None
+        return {
+            "ok": True,
+            "action": "approve",
+            "id": op_id,
+            "status": "applied",
+            "decision": decision,
+            "applied_paths": applied_paths,
+            "cancelled": [],
+            "released": released,
+            "log_path": log_path,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }, 0
+
+
+def _transitive_dependents(by_id: dict[str, dict], op_id: str) -> list[str]:
+    """IDs of records depending on ``op_id``, directly or transitively."""
+    children: dict[str, list[str]] = {}
+    for rid, record in by_id.items():
+        for prerequisite in record.get("prerequisites") or []:
+            children.setdefault(prerequisite, []).append(rid)
+    seen: set[str] = set()
+    stack = [op_id]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, []):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return sorted(seen)
+
+
+def reject(
+    vault: Vault,
+    op_id: str,
+    decided_by: str,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict, int]:
+    """Reject one pending item and cancel its dependents transitively.
+
+    The proposed knowledge change stays unapplied: only the record and the
+    decision log line are written. Rejecting a rejected record is a no-op;
+    rejecting anything that is not pending or waiting exits 1 with
+    ``not_pending``. ``now`` fixes the log timestamp (default: local now).
+    """
+    moment = now or datetime.now()
+    with vault_lock(vault):
+        by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        record = by_id.get(op_id)
+        if record is None:
+            raise LexiconError("not_found", f"no such approval item: {op_id}")
+        if record.get("status") == "rejected":
+            sync_result, index_result = _skipped()
+            return {
+                "ok": True,
+                "action": "reject",
+                "id": op_id,
+                "status": "rejected",
+                "decision": record.get("decision"),
+                "applied_paths": [],
+                "cancelled": [],
+                "released": [],
+                "log_path": None,
+                "sync": sync_result,
+                "index": index_result,
+            }, 0
+        if record.get("status") not in DECIDABLE:
+            return _not_pending("reject", record)
+
+        stamped = datetime.now(timezone.utc).isoformat()
+        decision = {"decision": "rejected", "by": decided_by, "at": stamped, "note": note}
+        record["status"] = "rejected"
+        record["decision"] = decision
+        record["updated_at"] = stamped
+        cancelled: list[str] = []
+        for dependent_id in _transitive_dependents(by_id, op_id):
+            dependent = by_id[dependent_id]
+            if dependent.get("status") not in DECIDABLE:
+                continue
+            dependent["status"] = "cancelled"
+            dependent.setdefault("errors", []).append(
+                {
+                    "code": "cancelled",
+                    "message": f"prerequisite {op_id} was rejected",
+                }
+            )
+            dependent["updated_at"] = stamped
+            cancelled.append(dependent_id)
+        stamp = moment.strftime("%Y-%m-%d %H:%M")
+        line = (
+            f"- {stamp} rejected {op_id} by {decided_by}: "
+            f"{_one_line(record.get('summary'))}"
+        )
+        if note:
+            line += f" — note: {_one_line(note)}"
+        if cancelled:
+            line += f" — cancelled: {', '.join(cancelled)}"
+        with write_session(vault, f"reject {op_id}") as session:
+            session.write_text(record_rel(op_id), dump_record(record))
+            for dependent_id in cancelled:
+                session.write_text(record_rel(dependent_id), dump_record(by_id[dependent_id]))
+            log_path = _append_log_line(session, vault, record, moment, line)
+        assert session.result is not None
+        return {
+            "ok": True,
+            "action": "reject",
+            "id": op_id,
+            "status": "rejected",
+            "decision": decision,
+            "applied_paths": [],
+            "cancelled": cancelled,
+            "released": [],
+            "log_path": log_path,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }, 0
