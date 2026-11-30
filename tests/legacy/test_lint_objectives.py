@@ -1,15 +1,18 @@
 import subprocess
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import lint_vault
 
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
 
-GOOD = """### [WIG] Decide the platform migration
+# The "clean" fixture must never be past due, so its horizon floats ahead of today.
+_FUTURE = (date.today() + timedelta(days=180)).isoformat()
+
+GOOD = f"""### [WIG] Decide the platform migration
 - **Area:** acme
-- **By:** 2026-08-30
+- **By:** {_FUTURE}
 - **Done when:** a written go/no-go call exists
 - **Obstacle:** the deadline passes and nobody decides
 - **Evidence:** Memory/acme/Product.evidence.md
@@ -63,7 +66,7 @@ def test_unknown_area_is_an_error(vault, write_objectives, monkeypatch):
 
 
 def test_past_horizon_is_a_warning(vault, write_objectives, monkeypatch):
-    write_objectives(GOOD.replace("2026-08-30", "2020-01-01"))
+    write_objectives(GOOD.replace(_FUTURE, "2020-01-01"))
 
     issues = _issues(vault, monkeypatch, "lint_objectives")
 
