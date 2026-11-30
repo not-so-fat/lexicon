@@ -7,9 +7,9 @@ when it equals the ``result_revision`` of an applied record
 ``new`` (never triaged) or ``in_progress`` (a plan mentioned it but some
 record is still open).
 
-The synthesis-staleness section is ported from ``scripts/triage_queue.py``
-(stamp vs newest evidence bullet); entity proposals, usage telemetry, and
-the old Cursor triage protocol are deliberately out of scope.
+The synthesis-staleness section compares the synthesis stamp against the
+newest evidence bullet; entity proposals, usage telemetry, and harness
+triage protocols are deliberately out of scope.
 """
 
 from __future__ import annotations

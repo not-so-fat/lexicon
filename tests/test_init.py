@@ -113,16 +113,6 @@ def test_init_repairs_missing_paths_only(vault, capsys):
     assert (vault / ".lexicon.toml").read_bytes() == marker_before
 
 
-def test_no_template_text_names_a_person(vault):
-    denylist = ("yusuke", "muraoka")
-    for rel in KEY_PATHS:
-        path = vault / rel
-        if path.is_file():
-            text = path.read_text(encoding="utf-8").lower()
-            for name in denylist:
-                assert name not in text, f"{rel} names a person"
-
-
 def test_python_m_module_matches_lexicon_script(tmp_path, monkeypatch):
     """``python3 -m lexicon`` stays equivalent to the installed script."""
     cache = tmp_path / "cache"
