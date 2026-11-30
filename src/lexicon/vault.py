@@ -74,6 +74,8 @@ class Vault:
         Covers ``Evidence/<area>/…``, ``Sources/<kind>/<area>/…``,
         ``Synthesis/<area>.md``, ``Synthesis/<area>/…`` and
         ``Synthesis/Direction/<area>.md``.
+
+        Reserved ``README.md`` scaffold files are never areas.
         """
         normalized = self.normalize_rel(rel)
         parts = normalized.split("/") if normalized else []
@@ -81,20 +83,24 @@ class Vault:
             return None
         top, rest = parts[0], parts[1:]
         if top == "Evidence":
-            return rest[0] if rest and rest[0] not in ("", ".", "..") else None
+            if not rest or rest[0] in ("", ".", "..", "README.md"):
+                return None
+            return rest[0]
         if top == "Sources":
-            if len(rest) >= 2 and rest[1] not in ("", ".", ".."):
+            if len(rest) >= 2 and rest[1] not in ("", ".", "..", "README.md"):
                 return rest[1]
             return None
         if top == "Synthesis":
             if not rest or rest[0] in ("", ".", ".."):
                 return None
+            if rest[0] in ("Objectives.md", "README.md"):
+                return None
             if rest[0] == "Direction":
                 if len(rest) == 2 and rest[1].endswith(".md"):
                     stem = rest[1][:-3]
-                    return stem or None
-                return None
-            if rest[0] == "Objectives.md":
+                    if stem in ("", "README"):
+                        return None
+                    return stem
                 return None
             if len(rest) == 1 and rest[0].endswith(".md"):
                 return rest[0][:-3] or None

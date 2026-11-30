@@ -66,6 +66,33 @@ def test_read_tier_and_area_matrix(open_vault: Vault):
     assert open_vault.area_of("Metadata/pending/1.json") is None
 
 
+def test_scaffold_readmes_have_no_area(open_vault: Vault):
+    assert open_vault.area_of("Evidence/README.md") is None
+    assert open_vault.area_of("Synthesis/README.md") is None
+    assert open_vault.area_of("Sources/README.md") is None
+    assert open_vault.area_of("Metadata/README.md") is None
+    assert open_vault.area_of("Sources/Chats/README.md") is None
+    assert open_vault.area_of("Synthesis/Direction/README.md") is None
+
+
+@pytest.mark.parametrize(
+    ("rel", "tier"),
+    [
+        ("Evidence/README.md", "evidence"),
+        ("Synthesis/README.md", "synthesis"),
+        ("Sources/README.md", "sources"),
+        ("Metadata/README.md", "metadata"),
+    ],
+)
+def test_read_scaffold_readmes_return_no_area(vault, rel, tier, capsys):
+    code, payload = _read_json(vault, rel, capsys=capsys)
+
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["tier"] == tier
+    assert payload["area"] is None
+
+
 def test_read_missing_file_exits_2_with_not_found(vault, capsys):
     code, payload = _read_json(vault, "Evidence/acme/missing.md", capsys=capsys)
     assert code == 2
