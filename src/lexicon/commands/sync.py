@@ -21,11 +21,16 @@ def _exit_code(status: str) -> int:
     return 1 if status in ("conflict", "error") else 0
 
 
-def run(args) -> tuple[dict, int]:
-    vault = resolve_root(explicit=args.root)
+def run_sync(vault) -> tuple[dict, int]:
+    """Run a serialized vault sync. Shared by the CLI and the MCP server."""
     with vault_lock(vault):
         result = sync_engine.sync_vault(vault)
     return result, _exit_code(result["status"])
+
+
+def run(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return run_sync(vault)
 
 
 def render(result: dict) -> str:

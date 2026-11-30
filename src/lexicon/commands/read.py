@@ -47,25 +47,29 @@ def register(subparsers) -> None:
     parser.set_defaults(func=run)
 
 
-def run(args) -> tuple[dict, int]:
-    vault = resolve_root(explicit=args.root)
-    rel = Vault.normalize_rel(args.path)
+def read_note(vault: Vault, relpath: str, heading: str | None = None) -> dict:
+    """Read a vault file, optionally one heading section. Shared by CLI and MCP."""
+    rel = Vault.normalize_rel(relpath)
     path = vault.resolve_path(rel)
     if not path.is_file():
         raise LexiconError("not_found", f"no such file: {rel}")
     content = path.read_text(encoding="utf-8")
-    if args.heading is not None:
-        content = extract_section(content, args.heading)
-    result = {
+    if heading is not None:
+        content = extract_section(content, heading)
+    return {
         "ok": True,
         "path": rel,
         "tier": vault.tier_of(rel),
         "area": vault.area_of(rel),
         "revision": vault.revision(rel),
-        "heading": args.heading,
+        "heading": heading,
         "content": content,
     }
-    return result, 0
+
+
+def run(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return read_note(vault, args.path, args.heading), 0
 
 
 def render(result: dict) -> str:
