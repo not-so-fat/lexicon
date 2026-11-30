@@ -1,8 +1,37 @@
 # Lexicon
 
-**AI-ready organizational memory from meeting transcripts.**
+**Knowledge base with AI agents, especially for dynamic knowledge**
 
-Your Cursor agent turns transcripts (Fireflies, HiDock, manual, or pasted) into structured Markdown along four tiers that **are** the directory tree: `Sources/` (write-once captures) → `Evidence/` (append-only dated facts) → `Synthesis/` (what it adds up to, rewritten in triage) → `Direction/` + `Objectives.md` (constant input, curated in review). So you can query naturally: "What did we agree with Sarah?" No new app, no extra LLM API — your agent runs this repo's scripts and skills when you ask.
+We are facing so many knowledge through different activities;
+- Work with AI agents
+- Our own notes
+- Messages
+- Meetings / Chat
+- URLs we / friends are interested in
+
+Our AI agents should be helpful to organize them, and they should get much stronger with those knowledge.
+Especially, when we'd clone ourselves as agents, this knowledge is critical input for them to work.
+
+Key insight is from Zettelkasten: knowledge management methodology https://zettelkasten.de/overview/.
+
+## Principles
+- Dump any data (missing data is more costly)
+- Split source data (dump) and curated data (for long term search)
+- "Statement" based management
+- Organize statement into different areas
+
+## Solutions Idea
+
+1. Data is dumped into `Sources/` directory
+    - Meeting transcripts
+    - Notes by humans and agents
+    - Clip from website
+2. Facts are accumulated append-only in `Evidence/`
+    - Project decisions
+    - People
+3. Periodically, owner review important decisions, add / modify / delete in `Synthesis/`
+    - Directions
+    - Objectives
 
 ---
 
