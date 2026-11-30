@@ -277,15 +277,18 @@ def list_for_date(date_str: str, config: dict) -> list[dict]:
 
 
 def _lexicon_env() -> dict:
-    """Subprocess env where `python -m lexicon` resolves from this checkout."""
+    """Subprocess env where `python -m lexicon` resolves from this checkout.
+
+    The plugin ships with the engine, so the checkout's `src/` always wins
+    when present; otherwise fall back to whatever `lexicon` is installed.
+    """
     env = dict(os.environ)
-    try:
-        __import__("lexicon")
-    except ImportError:
-        src = os.path.join(REPO_ROOT, "src")
-        if os.path.isdir(src):
-            prior = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = src + (os.pathsep + prior if prior else "")
+    src = os.path.join(REPO_ROOT, "src")
+    if os.path.isdir(src):
+        parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+        if not parts or parts[0] != src:
+            parts.insert(0, src)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 
 
