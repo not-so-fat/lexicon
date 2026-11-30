@@ -6,7 +6,8 @@ synthesized: YYYY-MM-DD
 # Current synthesis
 
 <!-- What the evidence adds up to — capped narrative, cite [[sources]].
-     Rewritten wholesale each triage; LEXICON_SYNTHESIS_CAP lines max (default 120). -->
+     Rewritten wholesale each triage; [lint] synthesis_cap in .lexicon.toml,
+     120 lines by default. -->
 
 ## People
 

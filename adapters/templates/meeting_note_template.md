@@ -1,12 +1,12 @@
 ---
 title:
 date:
-area:           # from Metadata/area_registry.md — may override transcript default
+area:           # area slug — may override the transcript default
 participants:
 meeting_link:
 meeting_type:
-topics:            # canonical slugs from Metadata/topic_registry.md (3–5 max)
-tags:              # property tags only from Metadata/tag_registry.md (max 3)
+topics:            # short slugs, 3–5 max
+tags:
 ---
 
 # Context
@@ -41,4 +41,4 @@ Brief notes on tone (relaxed - tense - rushed - enthusiastic)
 - One concrete experiment to try in similar meetings.
 
 # Distilled
-(Run distill later)
+(Triage distills this later)

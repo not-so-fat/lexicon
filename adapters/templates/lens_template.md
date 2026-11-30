@@ -1,8 +1,8 @@
 # Lens — <name>
 
 <!-- A runnable protocol, promoted in review from an iterated Sources/Ideas/ draft.
-     Trigger-loaded: a one-line Standard in Direction/<area>.md points here.
-     Cap: LEXICON_LENS_CAP lines (default 220). -->
+     Trigger-loaded: a one-line Standard in Synthesis/Direction/<area>.md points here.
+     Cap: [lint] lens_cap in .lexicon.toml (default 220). -->
 
 ## When to run this
 
