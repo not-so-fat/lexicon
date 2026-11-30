@@ -1,0 +1,9 @@
+# Per-device state. Lexicon init keeps these entries; shared config stays tracked.
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/workspaces.json
+.obsidian/cache/
+.obsidian/plugins/*/cache/
+.trash/
+.tmp/
+.DS_Store
