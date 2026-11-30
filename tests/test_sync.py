@@ -169,6 +169,39 @@ def test_concurrent_same_line_edit_returns_conflict(pair, capsys):
     assert git_bare(pair.bare, "rev-parse", "refs/heads/main") == remote_before
 
 
+def test_divergent_nonconflicting_rebase_reports_rewritten_commit(pair, capsys):
+    (pair.a / "Evidence" / "acme").mkdir(parents=True, exist_ok=True)
+    (pair.a / "Evidence" / "acme" / "a.md").write_text("# from A\n", encoding="utf-8")
+    (pair.b / "Evidence" / "acme").mkdir(parents=True, exist_ok=True)
+    (pair.b / "Evidence" / "acme" / "b.md").write_text("# from B\n", encoding="utf-8")
+
+    synced_a, code_a = run_sync(pair.a, capsys)
+    assert code_a == 0
+    assert synced_a["status"] == "pushed"
+    remote_before = git_bare(pair.bare, "rev-parse", "refs/heads/main")
+
+    synced_b, code_b = run_sync(pair.b, capsys)
+    assert code_b == 0
+    assert synced_b["status"] == "pushed"
+    assert synced_b["committed"] is True
+    assert synced_b["pulled"] is True
+    assert synced_b["pushed"] is True
+
+    # The rebase rewrote B's just-created commit; the result must identify
+    # the rewritten commit now on HEAD, not the abandoned pre-rebase object.
+    head = git("rev-parse", "HEAD", cwd=pair.b)
+    assert synced_b["commit"] == head
+    assert head[:7] in synced_b["message"]
+    assert git("rev-parse", "HEAD~1", cwd=pair.b) == remote_before
+    assert git_bare(pair.bare, "rev-parse", "refs/heads/main") == head
+    assert git("status", "--porcelain", cwd=pair.b) == ""
+    assert (pair.b / "Evidence" / "acme" / "a.md").read_text(encoding="utf-8") == "# from A\n"
+
+    synced_a2, code_a2 = run_sync(pair.a, capsys)
+    assert code_a2 == 0
+    assert (pair.a / "Evidence" / "acme" / "b.md").read_text(encoding="utf-8") == "# from B\n"
+
+
 def test_obsidian_workspace_ignored_but_app_tracked(pair, capsys):
     obsidian = pair.a / ".obsidian"
     obsidian.mkdir()

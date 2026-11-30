@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -217,3 +218,57 @@ def test_install_falls_back_to_python_m_lexicon(timer_env, capsys, monkeypatch):
     assert code == 0
     service = result["contents"][result["files"][0]]
     assert f"{sys.executable} -m lexicon --root {timer_env['root']} sync" in service
+
+
+def _record_subprocess(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Replace subprocess.run with a recorder that always succeeds."""
+    calls: list = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_launchd_install_enabled_creates_cache_dir_and_bootstraps(
+    timer_env, capsys, monkeypatch
+):
+    calls = _record_subprocess(monkeypatch)
+    cache_dir = timer_env["cache"] / "lexicon" / "timer-vault"
+    assert not cache_dir.exists()
+
+    result, code = run_timer(
+        timer_env["root"], "install-timer", "--platform", "launchd",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["ok"] is True
+    assert result["platform"] == "launchd"
+    assert result["enabled"] is True
+    (plist,) = result["files"]
+    assert Path(plist).is_file()
+    assert cache_dir.is_dir()
+    assert calls == [["launchctl", "bootstrap", f"gui/{os.getuid()}", plist]]
+
+
+def test_launchd_uninstall_enabled_uses_domain_and_plist_target(
+    timer_env, capsys, monkeypatch
+):
+    installed, _ = run_timer(
+        timer_env["root"], "install-timer", "--platform", "launchd", "--no-enable",
+        capsys=capsys,
+    )
+    (plist,) = installed["files"]
+    assert Path(plist).is_file()
+
+    calls = _record_subprocess(monkeypatch)
+    removed, code = run_timer(
+        timer_env["root"], "uninstall-timer", "--platform", "launchd",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert removed["files"] == [plist]
+    assert not Path(plist).exists()
+    assert calls == [["launchctl", "bootout", f"gui/{os.getuid()}", plist]]

@@ -174,6 +174,10 @@ def install_timer(vault, platform: str, dry_run: bool, enable: bool) -> dict:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
+    if resolved == "launchd":
+        # The plist redirects stdout/stderr to <cache_dir>/sync.log; the
+        # directory must exist before launchd starts the job.
+        vault.cache_dir.mkdir(parents=True, exist_ok=True)
     if not enable:
         return {
             "ok": True,
@@ -255,7 +259,7 @@ def uninstall_timer(vault, platform: str, dry_run: bool, unload: bool) -> dict:
         else:
             (plist,) = managed
             out = _run_step(
-                ["launchctl", "bootout", f"gui/{os.getuid()}", launchd_label(vault.vault_id)]
+                ["launchctl", "bootout", f"gui/{os.getuid()}", plist]
             )
             if out.returncode != 0:
                 detail = out.stderr.strip() or out.stdout.strip()

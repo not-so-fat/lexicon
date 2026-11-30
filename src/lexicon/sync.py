@@ -184,6 +184,10 @@ def _sync_with_message(vault, commit_message: str) -> dict:
         )
 
     new_head = _head(root)
+    if committed:
+        # A successful rebase rewrites the just-created commit; report the
+        # commit now on HEAD (and pushed below), not the abandoned object.
+        commit = new_head
     pulled = old_head != new_head
     if pulled:
         if old_head is None:
