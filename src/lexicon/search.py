@@ -25,6 +25,7 @@ MIN_LIMIT = 1
 MAX_LIMIT = 50
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
 _CLOSING_HASHES_RE = re.compile(r"\s+#+\s*$")
 _DATE_RE = re.compile(
     r"\b((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])\b"
@@ -77,13 +78,21 @@ def _frontmatter_date(fields: dict) -> str | None:
     return None
 
 
-def resolve_hit_date(text: str, line_no: int, filename: str) -> str | None:
-    """Resolve a hit date: bullet line, frontmatter, filename, else None."""
+def resolve_hit_date(text: str, line_no: int, filename: str,
+                     tier: str) -> str | None:
+    """Resolve a hit date: Evidence bullet line, frontmatter, filename, else None.
+
+    Only an Evidence bullet (a Markdown list item) on the hit line takes
+    precedence. Prose or transcript lines that merely contain a date never
+    override frontmatter or filename dates, in any tier.
+    """
     lines = (text or "").splitlines()
-    if 1 <= line_no <= len(lines):
-        found = _first_date(lines[line_no - 1])
-        if found:
-            return found
+    if tier == "evidence" and 1 <= line_no <= len(lines):
+        line = lines[line_no - 1]
+        if _BULLET_RE.match(line):
+            found = _first_date(line)
+            if found:
+                return found
     fields = read_frontmatter(text)
     found = _frontmatter_date(fields)
     if found:
@@ -153,7 +162,7 @@ def _enrich_hit(vault: Vault, tier: str, rel: str, path: Path, hit: dict) -> dic
         score = float(hit.get("score", 0.0))
     except (TypeError, ValueError):
         score = 0.0
-    date = resolve_hit_date(text, line_no, path.name)
+    date = resolve_hit_date(text, line_no, path.name, tier)
     newer = False
     if tier == "evidence" and date is not None:
         stamp = _synthesis_stamp(vault, vault.area_of(rel))
@@ -174,8 +183,9 @@ def _enrich_hit(vault: Vault, tier: str, rel: str, path: Path, hit: dict) -> dic
     }
 
 
-def _run_collection_query(vault: Vault, query: str, collection: str,
-                           limit: int) -> list[dict]:
+def _query_raw_hits(vault: Vault, query: str, collection: str,
+                    limit: int) -> list[dict]:
+    """Return the raw QMD hit dicts for one collection (score order)."""
     verb = "query" if vault.config.search_mode == "hybrid" else "search"
     proc = index_mod.run_qmd(
         vault, [verb, query, "-c", collection, "--json", "-n", str(limit)])
@@ -192,17 +202,54 @@ def _run_collection_query(vault: Vault, query: str, collection: str,
         raise LexiconError("qmd_failed", "qmd search returned invalid JSON") from exc
     if not isinstance(payload, list):
         raise LexiconError("qmd_failed", "qmd search returned invalid JSON")
+    return [hit for hit in payload if isinstance(hit, dict)]
+
+
+def _enrich_raw_hits(vault: Vault, collection: str,
+                     raw_hits: list[dict]) -> list[dict]:
+    """Map, enrich, and score-sort raw QMD hits, dropping stale files."""
     results: list[dict] = []
-    for hit in payload:
-        if not isinstance(hit, dict):
-            continue
+    for hit in raw_hits:
         mapped = _map_hit(vault, collection, hit)
         if mapped is None:
             continue
         rel, path = mapped
         results.append(_enrich_hit(vault, collection, rel, path, hit))
     results.sort(key=lambda item: item["score"], reverse=True)
-    return results[:limit]
+    return results
+
+
+def _run_collection_query(vault: Vault, query: str, collection: str,
+                           limit: int) -> list[dict]:
+    raw_hits = _query_raw_hits(vault, query, collection, limit)
+    return _enrich_raw_hits(vault, collection, raw_hits)[:limit]
+
+
+_AREA_PAGE_SIZE = MAX_LIMIT
+_AREA_FETCH_CAP = 10000
+
+
+def _run_collection_query_area(vault: Vault, query: str, collection: str,
+                               need: int, area: str) -> list[dict]:
+    """Return up to ``need`` in-area hits for one collection.
+
+    QMD ranks before Lexicon filters, so a single capped query can bury
+    in-area hits below any number of higher-scoring out-of-area hits.
+    Page with a growing ``-n`` until enough in-area hits are found, QMD
+    returns fewer hits than requested (the collection is covered), or a
+    safety cap is reached.
+    """
+    if need <= 0:
+        return []
+    requested = _AREA_PAGE_SIZE
+    while True:
+        raw_hits = _query_raw_hits(vault, query, collection, requested)
+        filtered = _apply_area(
+            _enrich_raw_hits(vault, collection, raw_hits), area)
+        if (len(filtered) >= need or len(raw_hits) < requested
+                or requested >= _AREA_FETCH_CAP):
+            return filtered[:need]
+        requested = min(requested * 2, _AREA_FETCH_CAP)
 
 
 def _strip_internal(result: dict) -> dict:
@@ -233,32 +280,50 @@ def search_vault(vault: Vault, query: str, *, scope: str = "default",
             f"search index not found (hint: run `{INDEX_HINT}`)",
         )
     # When --area is supplied, out-of-area hits must not consume the limit
-    # or suppress the Sources fill. Fetch extra candidates per tier, filter
-    # each tier first, then apply tier ordering, the overall limit, and the
-    # default Sources-fill decision.
-    fetch = MAX_LIMIT if area is not None else limit
-    if scope == "default":
-        synth = _apply_area(
-            _run_collection_query(vault, query, "synthesis", fetch), area)
-        evid = _apply_area(
-            _run_collection_query(vault, query, "evidence", fetch), area)
+    # or suppress the Sources fill. Page each tier until enough in-area
+    # hits are found or the collection is covered, filter each tier first,
+    # then apply tier ordering, the overall limit, and the default
+    # Sources-fill decision.
+    if area is None:
+        if scope == "default":
+            synth = _run_collection_query(vault, query, "synthesis", limit)
+            evid = _run_collection_query(vault, query, "evidence", limit)
+            curated = (synth + evid)[:limit]
+            if len(curated) < limit:
+                remaining = limit - len(curated)
+                curated.extend(_run_collection_query(
+                    vault, query, "sources", remaining)[:remaining])
+            results = curated
+        elif scope in TIER_ORDER:
+            results = _run_collection_query(vault, query, scope, limit)[:limit]
+        else:  # scope == "all"
+            results = []
+            for tier in TIER_ORDER:
+                results.extend(
+                    _run_collection_query(vault, query, tier, limit))
+            results = results[:limit]
+    elif scope == "default":
+        synth = _run_collection_query_area(
+            vault, query, "synthesis", limit, area)
+        evid = _run_collection_query_area(
+            vault, query, "evidence", limit - len(synth), area)
         curated = (synth + evid)[:limit]
         if len(curated) < limit:
             remaining = limit - len(curated)
-            sources_fetch = fetch if area is not None else remaining
-            sources = _apply_area(
-                _run_collection_query(
-                    vault, query, "sources", sources_fetch), area)
-            curated.extend(sources[:remaining])
+            curated.extend(_run_collection_query_area(
+                vault, query, "sources", remaining, area)[:remaining])
         results = curated
     elif scope in TIER_ORDER:
-        results = _apply_area(
-            _run_collection_query(vault, query, scope, fetch), area)[:limit]
+        results = _run_collection_query_area(
+            vault, query, scope, limit, area)[:limit]
     else:  # scope == "all"
         results = []
         for tier in TIER_ORDER:
-            results.extend(_apply_area(
-                _run_collection_query(vault, query, tier, fetch), area))
+            need = limit - len(results)
+            if need <= 0:
+                break
+            results.extend(_run_collection_query_area(
+                vault, query, tier, need, area)[:need])
         results = results[:limit]
     freshness = index_mod.compute_freshness(vault)
     return {

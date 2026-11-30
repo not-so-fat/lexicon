@@ -283,6 +283,118 @@ def test_area_filter_overfetches_within_tier(vault, qmd_env, capsys):
         "Evidence/acme/a.md"]
 
 
+@pytest.mark.parametrize("scope", ["evidence", "default", "all"])
+def test_area_filter_pages_past_fifty_out_of_area_hits(
+        vault, qmd_env, capsys, scope):
+    # 60 higher-scoring out-of-area hits precede the in-area hit. A single
+    # capped query would never return it, in any scope.
+    canned = []
+    for pos in range(60):
+        name = f"b{pos:02d}.md"
+        _write(vault, f"Evidence/bravo/{name}", "# B\n\nwidgets.\n")
+        canned.append(_hit("evidence", f"bravo/{name}",
+                           score=1000.0 - pos, line=3))
+    _write(vault, "Evidence/acme/a.md", "# A\n\nwidgets.\n")
+    canned.append(_hit("evidence", "acme/a.md", score=1.0, line=3))
+    _set_canned(qmd_env, {"evidence": canned})
+    code, _ = _run_json(vault, "index", capsys=capsys)
+    assert code == 0
+
+    code, payload = _run_json(
+        vault, "search", "widgets", "--scope", scope,
+        "--area", "acme", "--limit", "1", capsys=capsys)
+
+    assert code == 0
+    assert [item["path"] for item in payload["results"]] == [
+        "Evidence/acme/a.md"]
+    counts = [int(entry["argv"][entry["argv"].index("-n") + 1])
+              for entry in _search_calls(qmd_env)
+              if _collection_of(entry["argv"]) == "evidence"]
+    assert max(counts) > 50
+
+
+def test_area_default_scope_pages_curated_before_sources_fill(
+        vault, qmd_env, capsys):
+    # 60 out-of-area Synthesis hits must not hide the absence of in-area
+    # curated hits and suppress the Sources fill.
+    synth_hits = []
+    for pos in range(60):
+        name = f"other{pos:02d}.md"
+        _write(vault, f"Synthesis/{name}", "# Other\n\nwidgets.\n")
+        synth_hits.append(_hit("synthesis", name,
+                               score=1000.0 - pos, line=3))
+    _write(vault, "Sources/Chats/x/note.md",
+           "---\narea: acme\n---\n# Note\n\nwidgets.\n")
+    _set_canned(qmd_env, {
+        "synthesis": synth_hits,
+        "evidence": [],
+        "sources": [_hit("sources", "Chats/x/note.md", score=1.0, line=5)],
+    })
+    code, _ = _run_json(vault, "index", capsys=capsys)
+    assert code == 0
+
+    code, payload = _run_json(
+        vault, "search", "widgets", "--area", "acme", "--limit", "1",
+        capsys=capsys)
+
+    assert code == 0
+    assert [item["path"] for item in payload["results"]] == [
+        "Sources/Chats/x/note.md"]
+    collections = [_collection_of(entry["argv"])
+                   for entry in _search_calls(qmd_env)]
+    assert "sources" in collections
+    counts = [int(entry["argv"][entry["argv"].index("-n") + 1])
+              for entry in _search_calls(qmd_env)
+              if _collection_of(entry["argv"]) == "synthesis"]
+    assert max(counts) > 50
+
+
+def test_hit_line_date_only_for_evidence_bullets(vault, qmd_env, capsys):
+    # A date on the hit line wins only for an Evidence bullet. Prose or
+    # transcript lines mentioning a date fall back to frontmatter/filename.
+    _write(vault, "Synthesis/acme.md",
+           "---\nsynthesized: 2025-01-10\n---\n# Acme\n\n"
+           "Shipped to customers on 2025-09-09.\n")
+    _write(vault, "Evidence/acme/prose.md",
+           "---\ndate: 2025-01-01\n---\n# Prose\n\n"
+           "Someone mentioned 2025-09-09 in passing.\n")
+    _write(vault, "Evidence/acme/bullets.md",
+           "---\ndate: 2025-02-02\n---\n# Bullets\n\n"
+           "- 2025-05-06: dated bullet here.\n\n"
+           "- a bullet with no date.\n")
+    _write(vault, "Sources/Chats/x/2024-07-08-chat.md",
+           "# Chat\n\nTranscript says 2025-11-11 was busy.\n")
+    _set_canned(qmd_env, {
+        "synthesis": [_hit("synthesis", "acme.md", score=1.0, line=6)],
+        "evidence": [
+            _hit("evidence", "acme/prose.md", score=3.0, line=6),
+            _hit("evidence", "acme/bullets.md", score=2.0, line=6),
+            _hit("evidence", "acme/bullets.md", score=1.0, line=8),
+        ],
+        "sources": [_hit("sources", "Chats/x/2024-07-08-chat.md",
+                         score=1.0, line=3)],
+    })
+    code, _ = _run_json(vault, "index", capsys=capsys)
+    assert code == 0
+
+    code, payload = _run_json(
+        vault, "search", "dates", "--scope", "all", capsys=capsys)
+
+    assert code == 0
+    by_hit = {(item["path"], item["line"]): item
+              for item in payload["results"]}
+    assert by_hit[("Synthesis/acme.md", 6)]["date"] == "2025-01-10"
+    assert by_hit[("Evidence/acme/prose.md", 6)]["date"] == "2025-01-01"
+    assert by_hit[("Evidence/acme/prose.md", 6)][
+        "newer_than_synthesis"] is False
+    assert by_hit[("Evidence/acme/bullets.md", 6)]["date"] == "2025-05-06"
+    assert by_hit[("Evidence/acme/bullets.md", 6)][
+        "newer_than_synthesis"] is True
+    assert by_hit[("Evidence/acme/bullets.md", 8)]["date"] == "2025-02-02"
+    assert by_hit[("Sources/Chats/x/2024-07-08-chat.md", 3)][
+        "date"] == "2024-07-08"
+
+
 def test_hit_details_date_heading_and_dropped_files(vault, qmd_env, capsys):
     _write(vault, "Evidence/acme/note.md",
            "---\ndate: 2025-02-02\n---\n# Top\n\n## Sub\n\n"
