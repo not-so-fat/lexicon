@@ -106,8 +106,9 @@ def test_capture_lifecycle_creates_dedupes_revises(vault, capsys, case):
     assert first["revision_of"] is None
     assert first["origin"] == case["origin"]
     assert first["stable_id"] == case["stable_id"]
-    assert first["sync"] == {"status": "skipped", "reason": "not_implemented"}
-    assert first["index"] == {"status": "skipped", "reason": "not_implemented"}
+    assert first["sync"]["status"] == "not_a_repo"
+    assert first["sync"]["ok"] is True
+    assert first["index"] == {"status": "skipped", "reason": "no_index"}
     before = (vault / expected).read_bytes()
 
     # Second identical capture dedupes without touching the file.
