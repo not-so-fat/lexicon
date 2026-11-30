@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
+import re
 from pathlib import Path
 
 from lexicon.config import MARKER_NAME, Config, load_config
@@ -19,10 +20,58 @@ _TIERS = {
     "Metadata": "metadata",
 }
 
+# ``Sources/Chats/`` and ``Sources/Transcripts/`` are namespaced by origin
+# (``Sources/Chats/<origin>/…``), never by area.
+_ORIGIN_NAMESPACED_SOURCES = ("Chats", "Transcripts")
+
+_FRONTMATTER_CLOSE_RE = re.compile(r"^(---|\.\.\.)\s*$")
+# Safety bound when scanning for the closing ``---`` of an unclosed block.
+_FRONTMATTER_SCAN_CAP = 1000
+
 
 def _default_cache_base() -> Path:
     raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
     return Path(raw).expanduser()
+
+
+def _read_frontmatter_area(path: Path) -> str | None:
+    """Read the ``area:`` value from a leading frontmatter block.
+
+    Only lines up to the closing delimiter are read. Returns ``None``
+    when the file has no usable frontmatter ``area`` value, and never
+    raises: unreadable or missing files also yield ``None``.
+    """
+    try:
+        handle = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        first = handle.readline()
+        if not first or first.strip() != "---":
+            return None
+        for _ in range(_FRONTMATTER_SCAN_CAP):
+            line = handle.readline()
+            if not line:
+                return None
+            if _FRONTMATTER_CLOSE_RE.match(line):
+                return None
+            if ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            if key.strip() != "area":
+                continue
+            value = value.strip().strip("'\"").strip()
+            if value and value.lower() not in ("null", "~"):
+                return value
+            return None
+    except OSError:
+        return None
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
+    return None
 
 
 class Vault:
@@ -75,7 +124,9 @@ class Vault:
         ``Synthesis/<area>.md``, ``Synthesis/<area>/…`` and
         ``Synthesis/Direction/<area>.md``.
 
-        Reserved ``README.md`` scaffold files are never areas.
+        ``Sources/Chats/`` and ``Sources/Transcripts/`` are namespaced
+        by origin, so they never yield a path-derived area. Reserved
+        ``README.md`` scaffold files are never areas.
         """
         normalized = self.normalize_rel(rel)
         parts = normalized.split("/") if normalized else []
@@ -87,6 +138,8 @@ class Vault:
                 return None
             return rest[0]
         if top == "Sources":
+            if rest and rest[0] in _ORIGIN_NAMESPACED_SOURCES:
+                return None
             if len(rest) >= 2 and rest[1] not in ("", ".", "..", "README.md"):
                 return rest[1]
             return None
@@ -106,6 +159,20 @@ class Vault:
                 return rest[0][:-3] or None
             return rest[0]
         return None
+
+    def source_area(self, rel: str | Path) -> str | None:
+        """Return the note's area hint, else its path-derived area.
+
+        The frontmatter ``area:`` value wins when present and non-empty;
+        otherwise this falls back to :meth:`area_of`. Only the
+        frontmatter block is read, and unreadable files fall back to
+        :meth:`area_of` instead of raising.
+        """
+        try:
+            path = self.resolve_path(rel)
+        except LexiconError:
+            return self.area_of(rel)
+        return _read_frontmatter_area(path) or self.area_of(rel)
 
     def revision(self, rel: str | Path) -> str | None:
         """Return ``sha256:<hex>`` over file bytes, or ``None`` when missing."""

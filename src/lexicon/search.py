@@ -178,7 +178,7 @@ def _enrich_hit(vault: Vault, tier: str, rel: str, path: Path, hit: dict) -> dic
         "snippet": hit.get("snippet", ""),
         "uncurated": tier == "sources",
         "newer_than_synthesis": newer,
-        "_area": vault.area_of(rel),
+        "_area": vault.source_area(rel),
         "_fm_area": fields.get("area"),
     }
 

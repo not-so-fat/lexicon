@@ -60,7 +60,7 @@ def read_note(vault: Vault, relpath: str, heading: str | None = None) -> dict:
         "ok": True,
         "path": rel,
         "tier": vault.tier_of(rel),
-        "area": vault.area_of(rel),
+        "area": vault.source_area(rel),
         "revision": vault.revision(rel),
         "heading": heading,
         "content": content,
