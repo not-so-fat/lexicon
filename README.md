@@ -1,19 +1,43 @@
 # Lexicon
 
-Lexicon is a local Markdown knowledge base that helps AI agents organize what we learn and use it as the world changes.
+**Knowledge base with AI agents, especially for dynamic knowledge**
+
+We come across a lot of knowledge through different activities.
+
+- Work with AI agents
+- Our own notes
+- Messages
+- Meetings and chats
+- URLs we or our friends are interested in
+
+Our AI agents should help us organize this knowledge, and they should get much stronger with it.
+Especially when we want to clone ourselves as agents, this knowledge is critical input for them to work.
+
+The key insight comes from [Zettelkasten](https://zettelkasten.de/overview/), a knowledge management methodology.
 
 ## Principles
 
-We pick up knowledge from working with agents, writing notes, reading messages, attending meetings, and following links. Our agents should help us organize what we learn and get better at working with it. If we want agents that can act as copies of ourselves, this knowledge is critical input.
+- Dump any data (missing data is more costly).
+- Split source data (the dump) and curated data (for long-term search).
+- Search curated data first. Go back to the source when we need more detail or missed something.
+- Manage knowledge as statements. A statement is one claim or observation we can understand and check on its own.
+- Organize statements into different areas. An area is a named domain of knowledge, such as a project or a recurring subject.
 
-- **Dump any data.** Missing something is more costly than keeping raw material we may never need.
-- **Search curated data first.** Keep the original material for quotes, context, and anything we missed in curation.
-- **Work in statements.** A statement is one claim or observation that can be understood, linked, and checked on its own.
-- **Organize by area.** An area is a named domain of knowledge, such as a project or a recurring subject, that groups related statements.
+Memory = Knowledge (facts about the world) + Operational insights (how to work, records, state, rules). Across agents, share knowledge in Lexicon and how-to-work in Agent Deck playbooks. Everything else stays per-agent. Lexicon is the local Markdown knowledge base. Agent state, operating rules, and work tracking live outside it.
 
-The approach draws on [Zettelkasten](https://zettelkasten.de/overview/), especially atomic notes and links that connect them.
+## Solution Idea
 
-Memory = Knowledge (facts about the world) + Operational insights (how to work, records, state, rules). Across agents, share knowledge in Lexicon and how-to-work in Agent Deck playbooks. Everything else stays per-agent. Lexicon's scope is the knowledge base. Agent state, operating rules, and work tracking live outside it.
+1. Data is dumped into the `Sources/` directory.
+   - Meeting transcripts
+   - Notes by humans and agents
+   - Clips from websites
+   - Agent chats
+2. Facts are accumulated in append-only `Evidence/`.
+   - Project decisions
+   - People
+3. Periodically, the owner reviews important decisions and adds, modifies, or deletes entries in `Synthesis/`.
+   - Directions
+   - Objectives
 
 ## Key structure
 
@@ -23,7 +47,7 @@ Memory = Knowledge (facts about the world) + Operational insights (how to work, 
 | Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
 | Synthesis | `Synthesis/<area>.md` and supporting notes | Maintain the current understanding by area, with links to evidence. The owner reviews important changes. |
 
-Direction and Objectives move out of the knowledge tiers. Goals and plans express intent and belong in the owner's workflow. Reusable ways of working belong in playbooks. Decisions and outcomes worth remembering stay as dated Evidence, with their current implications in Synthesis.
+Direction and Objectives move out of the knowledge tiers. Goals and plans express intent and belong in the owner's workflow. Reusable ways of working belong in playbooks. The examples above belong in Synthesis when they describe what we have decided or learned about directions and objectives. Keep the decisions and outcomes themselves as dated Evidence.
 
 ## More details
 
