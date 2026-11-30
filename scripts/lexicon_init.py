@@ -241,12 +241,12 @@ def main():
 
     env = os.path.join(root, ".env")
     if not os.path.isfile(env):
-        print("Copy .env.example to .env and set FIREFLIES_API_KEY_<account>, EMAIL_<account>, and optionally LEXICON_USER_NAME.")
-        print("HiDock: set HIDOCK_ORGANIZER_ROOT and configure hinotes_organizer output.dir → Sources/Transcripts/HiDock/.")
+        print("Copy .env.example to .env and set LEXICON_USER_NAME.")
+        print("Fireflies/HiDock are optional plugins; see plugins/fireflies/README.md and plugins/hidock/README.md.")
     else:
         print(".env present.")
-        print("  Fireflies: python scripts/fireflies_collection.py process-date YYYY-MM-DD <account>")
-        print("  HiDock:    python scripts/hidock_collection.py run  →  python scripts/hidock_pending.py list")
+        print("  Fireflies: python3 plugins/fireflies/lexicon_fireflies.py fetch-date YYYY-MM-DD --account <account>")
+        print("  HiDock:    python3 plugins/hidock/lexicon_hidock.py run  (pending: triage queue)")
 
 
 if __name__ == "__main__":
