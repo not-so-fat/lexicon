@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from lexicon.cli import main
+from lexicon.capture import capture as capture_api
 from lexicon.capture.store import parse_frontmatter
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "capture"
@@ -413,3 +414,80 @@ def test_explicit_format_overrides_auto(vault, capsys):
     )
     assert code == 0
     assert result["stable_id"] == "11111111-2222-4333-8444-555555555555"
+
+
+def test_capture_time_change_does_not_create_revision(vault, open_vault):
+    raw = (FIXTURES / "claude.jsonl").read_text(encoding="utf-8")
+    first = capture_api(
+        open_vault,
+        kind="chat",
+        origin="claude-code",
+        raw=raw,
+        now="2026-11-22T08:00:00Z",
+    )
+    assert first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+
+    second = capture_api(
+        open_vault,
+        kind="chat",
+        origin="claude-code",
+        raw=raw,
+        now="2026-11-23T09:30:00Z",
+    )
+    assert second["created"] is False
+    assert second["path"] == first["path"]
+    assert second["revision"] == 1
+    assert second["content_sha256"] == first["content_sha256"]
+    assert (vault / first["path"]).read_bytes() == before
+
+
+def test_record_origin_mismatch_rejected(vault, capsys):
+    code, payload = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "other-origin",
+        "--input", str(FIXTURES / "record_chat.json"),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+def test_cursor_stream_requires_init_session_id(vault, capsys, tmp_path):
+    stream = tmp_path / "no_init.jsonl"
+    stream.write_text(
+        '{"type": "system", "subtype": "status", "session_id": "status-event-id",'
+        ' "timestamp": "2026-11-22T07:59:59Z"}\n'
+        '{"type": "user", "session_id": "user-event-id",'
+        ' "timestamp": "2026-11-22T08:00:01Z",'
+        ' "message": {"content": [{"text": "Hi", "type": "text"}]}}\n'
+        '{"type": "assistant", "session_id": "user-event-id",'
+        ' "timestamp": "2026-11-22T08:00:05Z",'
+        ' "message": {"content": [{"text": "Hello", "type": "text"}]}}\n',
+        encoding="utf-8",
+    )
+    code, payload = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-cli",
+        "--input", str(stream),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+    # --id supplies the identity when the stream has no init event.
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-cli",
+        "--input", str(stream),
+        "--id", "cursor-cli-explicit-001",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["stable_id"] == "cursor-cli-explicit-001"
+    assert result["path"] == (
+        "Sources/Chats/cursor-cli/cursor-cli-explicit-001.md"
+    )

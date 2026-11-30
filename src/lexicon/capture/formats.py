@@ -25,6 +25,7 @@ class ParsedChat:
     title: str | None = None
     area: str | None = None
     created: str | None = None
+    origin: str | None = None
 
 
 @dataclass
@@ -34,6 +35,7 @@ class ParsedTranscript:
     title: str | None = None
     area: str | None = None
     created: str | None = None
+    origin: str | None = None
 
 
 def _invalid(message: str) -> LexiconError:
@@ -97,6 +99,7 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         raise _invalid("record field 'origin' is required")
     if not ORIGIN_RE.fullmatch(origin.strip()):
         raise _invalid(f"record origin {origin!r} is invalid")
+    record_origin = origin.strip()
 
     stable_id = data.get("stable_id")
     if not isinstance(stable_id, str) or not stable_id.strip():
@@ -131,7 +134,12 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         if created is None:
             created = _date_of(data.get("started_at"))
         return ParsedChat(
-            turns=turns, stable_id=stable_id, title=title, area=area, created=created
+            turns=turns,
+            stable_id=stable_id,
+            title=title,
+            area=area,
+            created=created,
+            origin=record_origin,
         )
 
     body = data.get("body")
@@ -139,7 +147,12 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         raise _invalid("record field 'body' is required")
     created = _date_of(data.get("timestamp"))
     return ParsedTranscript(
-        body=body, stable_id=stable_id, title=title, area=area, created=created
+        body=body,
+        stable_id=stable_id,
+        title=title,
+        area=area,
+        created=created,
+        origin=record_origin,
     )
 
 
@@ -313,9 +326,10 @@ def parse_cursor_stream_json(raw: str) -> ParsedChat:
     stable_id: str | None = None
     turns: list[Turn] = []
     for obj in lines:
-        candidate = obj.get("session_id")
-        if stable_id is None and isinstance(candidate, str) and candidate:
-            stable_id = candidate
+        if obj.get("type") == "system" and obj.get("subtype") == "init":
+            candidate = obj.get("session_id")
+            if stable_id is None and isinstance(candidate, str) and candidate:
+                stable_id = candidate
         event = obj.get("type")
         if event not in ("user", "assistant"):
             continue

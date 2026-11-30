@@ -106,6 +106,12 @@ def capture(
     else:  # pragma: no cover - resolve_format guards this
         raise LexiconError("invalid_format", f"unknown format: {resolved}")
 
+    if resolved == "record" and parsed.origin is not None and parsed.origin != origin:
+        raise LexiconError(
+            "invalid_record",
+            f"record origin {parsed.origin!r} does not match --origin {origin!r}",
+        )
+
     if stable_id_override is not None:
         stable_id = stable_id_override.strip()
         if not stable_id:
@@ -162,56 +168,60 @@ def capture(
 
     safe = _safe_id(stable_id)
     dir_rel = f"{tier_dir(kind)}/{origin}"
-    existing = scan_existing(vault, dir_rel, safe)
-    for item in existing:
-        if item["content_sha256"] == content_sha256:
-            with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
-                pass
-            assert session.result is not None
-            return {
-                "ok": True,
-                "path": item["rel"],
-                "created": False,
-                "revision": item["revision"],
-                "revision_of": None,
-                "origin": origin,
-                "stable_id": stable_id,
-                "content_sha256": content_sha256,
-                "sync": session.result["sync"],
-                "index": session.result["index"],
-            }
 
-    if not existing:
-        filename = f"{safe}.md"
-        revision = 1
-        previous = None
-        revision_of = None
-    else:
-        prior = existing[-1]
-        revision = prior["sort_revision"] + 1
-        if revision < 2:
-            revision = 2
-        filename = f"{safe}.r{revision}.md"
-        previous = f"[[{prior['stem']}]]"
-        revision_of = prior["rel"]
-
-    rel = f"{dir_rel}/{filename}"
-    note = render_note(
-        kind=kind,
-        origin=origin,
-        stable_id=stable_id,
-        title=final_title,
-        created=created,
-        captured=captured,
-        content_sha256=content_sha256,
-        revision=revision,
-        body=body,
-        area=final_area,
-        previous=previous,
-    )
+    # Scan, dedupe decision, revision allocation, and write all happen inside
+    # one serialized write session so concurrent captures cannot pick the
+    # same destination or lose a revision.
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
-        session.write_text(rel, note)
+        existing = scan_existing(vault, dir_rel, safe)
+        hit = None
+        for item in existing:
+            if item["content_sha256"] == content_sha256:
+                hit = item
+                break
+        if hit is None:
+            if not existing:
+                filename = f"{safe}.md"
+                revision = 1
+                previous = None
+                revision_of = None
+            else:
+                prior = existing[-1]
+                revision = prior["sort_revision"] + 1
+                if revision < 2:
+                    revision = 2
+                filename = f"{safe}.r{revision}.md"
+                previous = f"[[{prior['stem']}]]"
+                revision_of = prior["rel"]
+            rel = f"{dir_rel}/{filename}"
+            note = render_note(
+                kind=kind,
+                origin=origin,
+                stable_id=stable_id,
+                title=final_title,
+                created=created,
+                captured=captured,
+                content_sha256=content_sha256,
+                revision=revision,
+                body=body,
+                area=final_area,
+                previous=previous,
+            )
+            session.write_text(rel, note)
     assert session.result is not None
+    if hit is not None:
+        return {
+            "ok": True,
+            "path": hit["rel"],
+            "created": False,
+            "revision": hit["revision"],
+            "revision_of": None,
+            "origin": origin,
+            "stable_id": stable_id,
+            "content_sha256": content_sha256,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }
     return {
         "ok": True,
         "path": rel,
