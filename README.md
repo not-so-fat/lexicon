@@ -58,6 +58,6 @@ Lexicon syncs the vault through private Git on a timer, even when Obsidian is cl
 
 ## More details
 
-See [the redesign spec](docs/DESIGN.md) for the engine, search, and triage. [Setup](docs/SETUP.md) and [Updating](docs/UPDATING.md) describe the previous runtime and are **to be revised**.
+See [the redesign spec](docs/DESIGN.md) for the engine, search, and triage. [Setup](docs/SETUP.md) covers installing the engine and running your first triage pass; [Updating](docs/UPDATING.md) covers engine upgrades; [Memory model](docs/MEMORY_MODEL.md) covers the tiers and lint rules; [Objectives](docs/OBJECTIVES.md) covers the review ritual. [Adapters](adapters/README.md) are optional harness-side pointers into the engine.
 
 [MIT license](LICENSE).
