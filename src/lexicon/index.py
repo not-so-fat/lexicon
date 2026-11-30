@@ -97,11 +97,13 @@ def qmd_env(vault) -> dict:
 def run_qmd(vault, argv: list[str]) -> subprocess.CompletedProcess:
     """Run QMD with the vault's cache layout. Raises on binary or run failure."""
     binary = resolve_qmd_bin(vault)
+    workdir = qmd_dir(vault)
+    workdir.mkdir(parents=True, exist_ok=True)
     try:
         return subprocess.run(
             [binary, *argv],
             env=qmd_env(vault),
-            cwd=str(vault.root),
+            cwd=str(workdir),
             capture_output=True,
             text=True,
             timeout=_QMD_TIMEOUT_SECONDS,
