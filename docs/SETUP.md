@@ -1,252 +1,253 @@
-# Lexicon setup
+# Setup
 
-> **To be revised.** This page describes the previous design. See the [redesign spec](DESIGN.md).
+Lexicon turns scattered notes, chats, meetings, and clippings into a searchable knowledge base that you and your agents curate together.
 
-One vault (this repo or your Obsidian copy), three transcript sources. Configure only what you use.
+The flow has three stages. First you **collect**: dump everything raw into `Sources/`, including agent chats, meeting notes, and web clippings. Then **AI curation** distills sources into dated `Evidence/` statements and proposes `Synthesis/` updates through triage. Finally **owner curation**: you review and approve the proposed synthesis changes, so the curated record only changes when you say so.
 
-| Source | Ingest | Summarize trigger |
-|--------|--------|-------------------|
-| **Fireflies** | API by date + account | "Process my Fireflies meetings for …" |
-| **HiDock** | USB device via hinotes_organizer | "Process my HiDock meetings" |
-| **Manual** | Paste into template file | "Summarize this transcript" |
+This page takes you from an empty machine to that loop: install the engine, create a vault, connect your harness, capture a chat, and run a triage pass. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
 
----
+## Requirements
 
-## Prerequisites
-
-| Tool | Fireflies | HiDock | Manual |
-|------|-----------|--------|--------|
-| Python 3.10+ | yes | yes | yes |
-| Cursor (agent + skills) | yes | yes | yes |
-| `pip install -r requirements.txt` | yes | yes | yes |
-| Fireflies API key | yes | — | — |
-| HiDock P1 + macOS | — | yes | — |
-| [hinotes_organizer](#3-hidock-optional) (separate repo) | — | yes | — |
-| Node.js 22+ + libusb (HiDock USB) | — | yes | — |
-| AssemblyAI API key (in organizer config) | — | yes* | — |
-
-\* Default HiDock path uses cloud transcription. Local GPU transcription is optional in hinotes_organizer.
-
----
-
-## 1. Lexicon (everyone)
-
-From your vault / repo root:
+- Linux, including a headless VPS, or macOS.
+- Python ≥ 3.11.
+- git.
+- Node 22 plus the search backend:
 
 ```bash
-cp .env.example .env
+npm install -g @tobilu/qmd@2.9.0
 ```
 
-Edit `.env` — minimum:
+## Install the engine
+
+Install `lexicon` as an isolated tool from the engine repository:
 
 ```bash
-LEXICON_USER_NAME=Your Name
+uv tool install git+https://github.com/not-so-fat/lexicon.git
 ```
 
-Install Python deps and create folders:
+or:
 
 ```bash
-pip install -r requirements.txt
-python scripts/lexicon_init.py
-python scripts/verify_setup.py
+pipx install git+https://github.com/not-so-fat/lexicon.git
 ```
 
-Open the folder in **Cursor**. Skills live in `.cursor/skills/`; the agent uses them when you ask in natural language.
-
-**Verify:** `verify_setup.py` should report core folders and `LEXICON_USER_NAME` as OK.
-
----
-
-## 2. Fireflies (optional)
-
-In `.env`:
+Verify the install:
 
 ```bash
-FIREFLIES_API_KEY_personal=ff_...
-EMAIL_personal=you@example.com
-PROJECT_personal=personal
+lexicon --help
 ```
 
-Add more accounts with suffix `_work`, `_acme`, etc. See `.env.example`.
+## Create a vault
 
-**Test fetch** (use a date you have meetings, or an empty day):
+Create the vault layout with `lexicon init`, then give it a private Git remote. The vault holds your content; the engine repository ships only software and generic docs.
 
 ```bash
-python scripts/fireflies_collection.py process-date 2026-01-15 personal
+lexicon init "$HOME/vault"
+cd "$HOME/vault"
+git init -b main .
+git remote add origin <your-private-repo-url>
 ```
 
-Transcripts land in `Sources/Transcripts/Fireflies/<account>/`.
+Resolve the vault root by running commands from inside the vault. Outside the vault, pass `--root`, or set `LEXICON_ROOT`. The engine also walks up from the working directory to the nearest `.lexicon.toml` marker.
 
-**Agent:** *"Process my Fireflies meetings for 2026-01-15 on my personal account."*
-
----
-
-## 3. HiDock (optional)
-
-HiDock needs **two repos**: Lexicon (this vault) and **hinotes_organizer** (device + transcribe). Lexicon does not embed USB logic.
-
-### 3a. Install hinotes_organizer
+Commit the fresh vault and set the upstream once:
 
 ```bash
-git clone <url-to-hinotes_organizer> ~/codes/hinotes_organizer
-cd ~/codes/hinotes_organizer
-brew install libusb          # macOS USB
-chmod +x scripts/setup.sh
-./scripts/setup.sh
-cp config.example.yaml config.yaml
+lexicon sync
+git push -u origin main
 ```
 
-Edit `config.yaml`:
+The first `lexicon sync` commits locally and reports `no_upstream`; after the manual push, later syncs commit, pull with rebase, and push on their own. Engine writes such as captures and approvals commit and sync immediately, so a manual `lexicon sync` mostly matters after you edit files by hand.
 
-```yaml
-output:
-  dir: /absolute/path/to/your/vault/Sources/Transcripts/HiDock
-
-secrets:
-  assemblyai_api_key: "your-key-from-assemblyai-dashboard"
-
-transcription:
-  language_detection_options:
-    expected_languages: ["en", "ja"]   # the languages your meetings are actually in
-    fallback_language: en
-  language_confidence_threshold: 0.7
-
-markdown:
-  save_segments_json: false   # Lexicon uses .md only
-```
-
-If your meetings span multiple languages, use constrained language detection as above. Bare auto-detect can mis-label the language (e.g. English audio transcribed as another language); hardcoding one `language:` breaks meetings held in the other.
-
-> [!important] `config.yaml` does not sync between machines
-> `hinotes_organizer/config.yaml` is gitignored (it holds the API key). On a new machine recreate it by hand — `output.dir`, `language_detection_options`, `language_confidence_threshold`, and `save_segments_json: false` are all required; omitting them silently reintroduces past bugs.
-
-Get an AssemblyAI key: https://www.assemblyai.com/dashboard
-
-**Test organizer alone** (HiDock plugged in, HiNotes/Chrome **closed**):
+Build the first search index and install the periodic sync timer:
 
 ```bash
-source .venv/bin/activate
-python scripts/pipeline.py run --limit 1
+lexicon index
+lexicon sync install-timer
 ```
 
-You should see a new `.md` file under `Sources/Transcripts/HiDock/` in your vault.
+The timer runs `lexicon sync` every few minutes (see `sync.interval_minutes` in `.lexicon.toml`, default 3) through a systemd user timer on Linux or launchd on macOS, whether or not any editor is open. Preview the timer files without writing them with `lexicon sync install-timer --dry-run`.
 
-### 3b. Connect Lexicon
-
-In Lexicon `.env`:
+Check the vault identity and approval policy at any time:
 
 ```bash
-HIDOCK_ORGANIZER_ROOT=/absolute/path/to/hinotes_organizer
-# optional override:
-# HIDOCK_CONFIG=/path/to/config.yaml
+lexicon info
 ```
 
-Re-run verification:
+## Register the MCP server
+
+`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, and triage tools; approval stays on the owner-only CLI, so there are no approve or reject tools.
+
+In Claude Code, register the server once:
 
 ```bash
-python scripts/verify_setup.py
+claude mcp add lexicon -- lexicon --root "$HOME/vault" mcp
 ```
 
-HiDock section should show: organizer repo OK, `output.dir` matches `Sources/Transcripts/HiDock/`, API key present.
+In Codex, add a server entry to `~/.codex/config.toml`:
 
-### 3c. Daily workflow
-
-```bash
-# From Lexicon repo root — device plugged in, HiNotes closed
-python scripts/hidock_collection.py run
-
-# What still needs a meeting note?
-python scripts/hidock_pending.py list
+```toml
+[mcp_servers.lexicon]
+command = "lexicon"
+args = ["--root", "/path/to/vault", "mcp"]
 ```
 
-**Agent:** *"Process my HiDock meetings"* — sync, list pending, summarize each, optionally distill.
-
-**Notes:**
-- One HiDock device can feed **multiple areas** — area is chosen at **summarize** time, not in organizer config.
-- Transcripts start as `Speaker N:` — the agent writes back full names during summarize when confident; review before distill.
-- Selection is **pending-based**, not by date.
-
-### HiDock troubleshooting
-
-| Problem | Fix |
-|---------|-----|
-| `HIDOCK_ORGANIZER_ROOT not set` | Add to Lexicon `.env` |
-| `output.dir mismatch` | Set organizer `output.dir` to vault `Sources/Transcripts/HiDock/` (absolute path) |
-| `LIBUSB_ERROR_ACCESS` | Quit HiNotes / Chrome using the device; replug |
-| No new files after `run` | Device empty or already transcribed (organizer state skips done files) |
-| `assemblyai_api_key` missing | Set under `secrets:` in organizer `config.yaml` |
-| Transcript in the **wrong language** | Usually missing `language_detection_options` / threshold in `config.yaml` (common on a new machine). Add the block from 3a; re-transcribe via hinotes_organizer if audio is still cached |
-| Wrong `Speaker N` labels | The agent writes back full names during summarize (see lexicon-summarize skill), or edit the transcript manually before distill |
-
-Optional automation: hinotes_organizer `scripts/run_pipeline.sh` + macOS LaunchAgent (see hinotes_organizer README).
-
----
-
-## 4. Manual transcripts (optional)
-
-No extra install. Ask the agent: *"Create a manual transcript template"* with date, title, with whom, area.
-
-Or:
-
-```bash
-python scripts/manual_ingest.py --stub --date 2026-01-15 --title "Catch up" \
-  --with-whom "Alex" --area personal
-```
-
-Paste under `# Raw Transcript`, then *"Summarize this transcript"*.
-
----
-
-## 5. After ingest — summarize & distill
-
-Same for all sources:
-
-1. **Summarize** → `Sources/Meetings/<area>/YYYY-MM-DD Title.md`
-2. **Review** the note (especially HiDock speaker labels)
-3. **Distill** → append dated evidence bullets to `Evidence/<area>/` (and lint them)
-4. **Triage** (later) → rewrite `Synthesis/<area>.md` in interactive sessions
-
----
-
-## 6. Usage monitoring (optional but recommended)
-
-The QA system's usage layer (docs/MEMORY_MODEL.md) logs which vault files agents
-actually read, so structure decisions can be made from data. Capture is
-hook-based — never dependent on the agent remembering.
-
-**Claude Code** — add to the vault's `.claude/settings.json`:
+In Cursor, add a server entry to `.cursor/mcp.json` in the vault, or to the user-level MCP config:
 
 ```json
 {
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Read|Grep|Glob",
-        "hooks": [{"type": "command", "command": "python3 scripts/log_usage.py"}]
-      }
-    ]
+  "mcpServers": {
+    "lexicon": {
+      "command": "lexicon",
+      "args": ["--root", "/path/to/vault", "mcp"]
+    }
   }
 }
 ```
 
-**Cursor** — wire `scripts/log_usage.py` on the file-read hook if your Cursor
-version ships hooks (check Cursor's hooks docs); the script accepts arbitrary
-JSON payloads and extracts any vault path. Without hooks, sessions can log
-best-effort at the end: `python3 scripts/log_usage.py --paths <files> --tool cursor`.
+Any authorized agent can drive the same operations through the CLI without any of these harnesses.
 
-Log: `Metadata/usage/access.jsonl` (gitignored, one JSON line per file access).
-Report: `python3 scripts/usage_report.py [--days 30] [--area <area>]` — also
-summarized per-area in `triage_queue.py` output.
+## Capture a chat
 
----
+Capture stores an agent conversation as a write-once note under `Sources/Chats/<origin>/`, deduplicated by origin, stable ID, and content hash. Recapturing unchanged content returns the existing path; changed turns create a linked revision for triage.
 
-## Checklist
+From Claude Code, pass the session transcript:
 
-- [ ] `.env` with `LEXICON_USER_NAME`
-- [ ] `pip install -r requirements.txt`
-- [ ] `python scripts/lexicon_init.py`
-- [ ] `python scripts/verify_setup.py` — core OK
-- [ ] (Fireflies) API key + email in `.env`
-- [ ] (HiDock) hinotes_organizer installed + `output.dir` → `Sources/Transcripts/HiDock/`
-- [ ] (HiDock) `HIDOCK_ORGANIZER_ROOT` in `.env`
-- [ ] (HiDock) test `hidock_collection.py run --limit 1`
+```bash
+lexicon capture --kind chat --origin claude-code --input "$HOME/.claude/projects/<project>/<session>.jsonl"
+```
+
+From Codex, pass the rollout file:
+
+```bash
+lexicon capture --kind chat --origin codex --input "${CODEX_HOME:-$HOME/.codex}/sessions/<rollout>.jsonl"
+```
+
+From Cursor, export the chat to Markdown where the client supports it and pass the native chat ID when the file does not carry one:
+
+```bash
+lexicon capture --kind chat --origin cursor-ide --input chat-export.md --id <chat-uuid>
+```
+
+For Cursor CLI runs, save the `--output-format stream-json` stream to a file first, then capture it with `--origin cursor-cli`. Every `--input` also accepts `-` to read the export from stdin, and `--format` overrides the per-origin default when needed.
+
+## Search and read
+
+Search the vault with curated-first ranking:
+
+```bash
+lexicon search "pilot decision"
+lexicon search "pilot decision" --area acme
+lexicon search "exact wording" --scope sources
+```
+
+The default scope returns relevant Synthesis first, then Evidence, and uses Sources when curated matches are insufficient. Use `--scope sources` for exact wording and historical lookup, and `--scope synthesis`, `--scope evidence`, or `--scope all` to pin a tier. Read the original file for a citation or quote:
+
+```bash
+lexicon read Synthesis/Objectives.md
+lexicon read Synthesis/acme.md --heading "Open decisions"
+```
+
+Rebuild the derived index after external edits or Git pulls, and check its freshness without rebuilding:
+
+```bash
+lexicon index
+lexicon index --status
+```
+
+The QMD configuration and index live per machine under `${XDG_CACHE_HOME:-~/.cache}/lexicon/<vault_id>/qmd/`, outside the vault and out of Git.
+
+## Run a triage pass
+
+Triage turns new sources into evidence and proposed synthesis edits. List what awaits triage, with machine-readable revisions for the plan:
+
+```bash
+lexicon triage queue
+lexicon --json triage queue
+```
+
+Read the queued sources plus the relevant Evidence and Synthesis notes, then submit a plan. A plan names its sources with revisions and lists typed operations with stable IDs. The engine validates paths, provenance, duplicates, and expected revisions before writing anything:
+
+```json
+{
+  "plan_id": "plan-1",
+  "area": "acme",
+  "kind": "triage",
+  "sources": [
+    {
+      "path": "Sources/Chats/claude-code/<session>.md",
+      "revision": "<revision from the queue>"
+    }
+  ],
+  "operations": [
+    {
+      "id": "op-ev-1",
+      "type": "new_evidence",
+      "summary": "note the pilot decision",
+      "sources": ["Sources/Chats/claude-code/<session>.md"],
+      "target": "Evidence/acme/log.md",
+      "expected_revision": null,
+      "append": [
+        "- 2026-11-20 — decided to pilot the widget — Source: [[<session>]]"
+      ]
+    },
+    {
+      "id": "op-syn-1",
+      "type": "synthesis_edit",
+      "summary": "rewrite the acme synthesis",
+      "sources": ["Sources/Chats/claude-code/<session>.md"],
+      "target": "Synthesis/acme.md",
+      "expected_revision": null,
+      "content": "---\narea: acme\nsynthesized: 2026-11-30\n---\n# Acme\n\nDecided to pilot the widget, backed by [[log]].\n"
+    }
+  ],
+  "unresolved": []
+}
+```
+
+```bash
+lexicon triage submit plan.json
+```
+
+The submit report tells you which operations applied and which entered the approval queue. Policy decides per change type, from `[triage.approval]` in `.lexicon.toml`:
+
+| Change type | What it does | Fresh-vault policy |
+| --- | --- | --- |
+| `new_evidence` | Append dated statements to `Evidence/<area>/` | `auto_approve` |
+| `synthesis_edit` | Rewrite a `Synthesis/` note | `require_approval` |
+| `idea_create` | Add a hypothesis under `Sources/Ideas/<area>/` | `auto_approve` |
+| `idea_status` | Change an idea's status | `require_approval` |
+| `direction_edit` | Edit `Synthesis/Direction/<area>.md` | `require_approval` |
+| `objectives_edit` | Edit `Synthesis/Objectives.md` | `require_approval` |
+
+Omitted change types default to `require_approval`. Review waiting items with their diffs, then approve or reject each one as the owner:
+
+```bash
+lexicon triage pending
+lexicon triage approve op-syn-1
+lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
+```
+
+Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents `lexicon triage approve|reject` so only you can decide. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, and pending IDs.
+
+Lint a note or the whole vault after a pass:
+
+```bash
+lexicon lint Synthesis/acme.md
+lexicon lint
+```
+
+## Obsidian (optional viewer)
+
+Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git operations, so disable the Obsidian Git plugin's automatic commit, push, and pull, or remove the plugin. Keep Obsidian Sync and other folder sync services off for the vault. Vault `.gitignore` entries from `lexicon init` already ignore per-device `.obsidian/` state such as `workspace.json` while shared Obsidian configuration stays tracked.
+
+## Optional plugins
+
+The base setup needs only the engine, the vault, and QMD. Two optional ingestion plugins feed transcripts through the same capture contract:
+
+- [Fireflies](../plugins/fireflies/README.md), a vendor transcript importer.
+- [HiDock](../plugins/hidock/README.md), which exports on a device-connected host and captures anywhere, including a headless VPS.
+
+## Search backend
+
+The default search mode is BM25 keyword retrieval over per-tier QMD collections, with curated-first ranking owned by the engine. Hybrid search and embeddings are opt-in and remain untested; set `[search] mode = "hybrid"` in `.lexicon.toml` only if you accept that.
