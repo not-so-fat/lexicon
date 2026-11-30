@@ -21,7 +21,7 @@ def _hold_lock(root: str, ready, release):
         assert release.wait(timeout=30)
 
 
-def test_write_session_records_changed_and_stub_results(open_vault: Vault):
+def test_write_session_records_changed_and_sync_skipped_without_repo(open_vault: Vault):
     with write_session(open_vault, "test write") as session:
         session.write_text("Evidence/acme/a.md", "# A\n")
         session.append_text("Evidence/acme/a.md", "- item\n")
@@ -32,22 +32,26 @@ def test_write_session_records_changed_and_stub_results(open_vault: Vault):
         "Evidence/acme/a.md",
         "Sources/Ideas/acme/b.md",
     ]
-    assert session.result["sync"] == {"status": "skipped", "reason": "not_implemented"}
-    assert session.result["index"] == {"status": "skipped", "reason": "not_implemented"}
+    assert session.result["sync"]["status"] == "not_a_repo"
+    assert session.result["sync"]["ok"] is True
+    assert session.result["index"] == {"status": "skipped", "reason": "no_index"}
     assert (open_vault.root / "Evidence/acme/a.md").read_text(encoding="utf-8") == (
         "# A\n- item\n"
     )
 
 
-def test_stubs_expose_only_post_write():
-    assert sync_hooks.post_write(object(), [], "m") == {
-        "status": "skipped",
-        "reason": "not_implemented",
-    }
-    assert index_hooks.post_write(object(), []) == {
-        "status": "skipped",
-        "reason": "not_implemented",
-    }
+def test_index_post_write_never_raises():
+    assert index_hooks.post_write(object(), [])["status"] == "error"
+
+
+def test_sync_post_write_never_raises(open_vault: Vault):
+    result = sync_hooks.post_write(open_vault, [], "m")
+    assert result["status"] == "not_a_repo"
+    assert result["ok"] is True
+    # Even a broken vault object yields an error dict, never an exception.
+    broken = sync_hooks.post_write(object(), [], "m")
+    assert broken["status"] == "error"
+    assert broken["ok"] is False
 
 
 def test_second_process_lock_attempt_times_out(open_vault: Vault):

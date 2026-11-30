@@ -32,6 +32,22 @@ TEMPLATE_FILES = {
     "objectives.md": "Synthesis/Objectives.md",
 }
 
+GITIGNORE_TEMPLATE = "gitignore"
+GITIGNORE_REL = ".gitignore"
+
+#: Per-device entries every vault `.gitignore` must carry. Shared `.obsidian/`
+#: config stays tracked; only these paths are ignored.
+GITIGNORE_ENTRIES = (
+    ".obsidian/workspace.json",
+    ".obsidian/workspace-mobile.json",
+    ".obsidian/workspaces.json",
+    ".obsidian/cache/",
+    ".obsidian/plugins/*/cache/",
+    ".trash/",
+    ".tmp/",
+    ".DS_Store",
+)
+
 
 def default_vault_id(target: Path) -> str:
     """Derive ``<dir-name-slug>-<6 hex>`` for a fresh vault."""
@@ -92,6 +108,20 @@ def init_vault(target: str | Path, vault_id: str | None = None) -> dict:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(_template_text(template_name), encoding="utf-8")
             created.append(rel)
+
+    gitignore = root / GITIGNORE_REL
+    if not gitignore.exists():
+        gitignore.write_text(_template_text(GITIGNORE_TEMPLATE), encoding="utf-8")
+        created.append(GITIGNORE_REL)
+    else:
+        text = gitignore.read_text(encoding="utf-8")
+        present = {line.strip() for line in text.splitlines()}
+        missing = [entry for entry in GITIGNORE_ENTRIES if entry not in present]
+        if missing:
+            prefix = "" if text.endswith("\n") or not text else "\n"
+            with gitignore.open("a", encoding="utf-8") as fh:
+                fh.write(prefix + "".join(f"{entry}\n" for entry in missing))
+            created.append(GITIGNORE_REL)
 
     return {
         "ok": True,
