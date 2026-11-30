@@ -34,17 +34,14 @@ def test_write_session_records_changed_and_sync_skipped_without_repo(open_vault:
     ]
     assert session.result["sync"]["status"] == "not_a_repo"
     assert session.result["sync"]["ok"] is True
-    assert session.result["index"] == {"status": "skipped", "reason": "not_implemented"}
+    assert session.result["index"] == {"status": "skipped", "reason": "no_index"}
     assert (open_vault.root / "Evidence/acme/a.md").read_text(encoding="utf-8") == (
         "# A\n- item\n"
     )
 
 
-def test_index_stub_exposes_only_post_write():
-    assert index_hooks.post_write(object(), []) == {
-        "status": "skipped",
-        "reason": "not_implemented",
-    }
+def test_index_post_write_never_raises():
+    assert index_hooks.post_write(object(), [])["status"] == "error"
 
 
 def test_sync_post_write_never_raises(open_vault: Vault):
