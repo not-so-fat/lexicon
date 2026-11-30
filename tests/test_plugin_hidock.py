@@ -137,6 +137,41 @@ def test_lexicon_root_honored_without_flag(vault, tmp_path, capsys, monkeypatch)
     assert (vault / "Sources/Transcripts/hidock/sig-meeting-001.md").is_file()
 
 
+def test_run_uses_temp_output_then_exports_and_captures(
+    vault, tmp_path, capsys, monkeypatch
+):
+    organizer = tmp_path / "hinotes_organizer"
+    (organizer / "scripts").mkdir(parents=True)
+    (organizer / "scripts" / "pipeline.py").write_text(
+        "import os\n"
+        "import re\n"
+        "import sys\n"
+        "\n"
+        "config = sys.argv[sys.argv.index('--config') + 1]\n"
+        "text = open(config, encoding='utf-8').read()\n"
+        "match = re.search(r'^\\s*dir:\\s*[\"\\']?(.*?)[\"\\']?\\s*$', text, re.M)\n"
+        "out = match.group(1)\n"
+        "os.makedirs(out, exist_ok=True)\n"
+        "open(os.path.join(out, 'stub-recording.md'), 'w', encoding='utf-8').write(\n"
+        "    '---\\nsignature: sig-stub-001\\ntitle: Stubbed Run\\n'\n"
+        "    'date: 2026-03-13\\n---\\n\\nSpeaker 1: From the stub pipeline.\\n'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    real_output = tmp_path / "real-output"
+    (organizer / "config.yaml").write_text(
+        f"output:\n  dir: {real_output}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
+
+    code = hd.main(["run", "--root", str(vault)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "created Sources/Transcripts/hidock/sig-stub-001.md" in out
+    # The organizer wrote to a temp dir, not its configured output.
+    assert not real_output.exists()
+
+
 def test_stable_id_prefers_signature_else_filename_hash():
     assert hd.stable_id_for("a.md", {"signature": "sig-1"}) == "sig-1"
     assert hd.stable_id_for("a.md", {"signature": "  "}).startswith("file-")
