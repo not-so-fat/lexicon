@@ -5,7 +5,7 @@ import pytest
 import lexicon_init
 import review_queue
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def test_detect_areas_excludes_lexicon_charter_and_stray_files(vault: Path):
