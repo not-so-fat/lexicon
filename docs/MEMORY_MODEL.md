@@ -1,5 +1,7 @@
 # Lexicon Memory Model
 
+> **To be revised.** This page describes the previous design. See the [redesign spec](DESIGN.md).
+
 How Lexicon organizes knowledge, and how the directory tree enforces it.
 
 **Pipeline:** Ingest → Summarize → **Distill** (evidence) → **Triage** (synthesis) → **Review** (direction & objectives) → Query

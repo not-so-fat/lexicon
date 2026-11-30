@@ -1,5 +1,7 @@
 # Keeping your vault up to date
 
+> **To be revised.** This page describes the previous design. See the [redesign spec](DESIGN.md).
+
 Your vault starts as a clone of this repo. After that, **your content is yours** — updates only touch the engine.
 
 ## Engine vs content
