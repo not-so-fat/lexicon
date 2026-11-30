@@ -33,21 +33,21 @@ def test_write_session_records_changed_and_stub_results(open_vault: Vault):
         "Sources/Ideas/acme/b.md",
     ]
     assert session.result["sync"] == {"status": "skipped", "reason": "not_implemented"}
-    assert session.result["index"] == {"status": "skipped", "reason": "not_implemented"}
+    assert session.result["index"] == {"status": "skipped", "reason": "no_index"}
     assert (open_vault.root / "Evidence/acme/a.md").read_text(encoding="utf-8") == (
         "# A\n- item\n"
     )
 
 
-def test_stubs_expose_only_post_write():
+def test_sync_stub_exposes_only_post_write():
     assert sync_hooks.post_write(object(), [], "m") == {
         "status": "skipped",
         "reason": "not_implemented",
     }
-    assert index_hooks.post_write(object(), []) == {
-        "status": "skipped",
-        "reason": "not_implemented",
-    }
+
+
+def test_index_post_write_never_raises():
+    assert index_hooks.post_write(object(), [])["status"] == "error"
 
 
 def test_second_process_lock_attempt_times_out(open_vault: Vault):
