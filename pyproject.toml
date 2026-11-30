@@ -17,7 +17,7 @@ lexicon = "lexicon.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-lexicon = ["templates/vault/*.md"]
+lexicon = ["templates/vault/*.md", "templates/vault/gitignore"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
