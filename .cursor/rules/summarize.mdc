@@ -41,8 +41,8 @@ Fill only what is clear.
 
 **Area assignment — subject over source:**
 The area is decided by what the meeting is **about**, not by which account or venue captured it. The capture source only supplies a default hint:
-- Fireflies / Manual — the transcript's `area` frontmatter (from the account's `AREA_<account>` default) is a **hint**, not a verdict.
-- HiDock — transcripts have **no** `area` field; infer from content and `Metadata/area_registry.md`. Ask the user if unclear.
+- Fireflies (via `plugins/fireflies/lexicon_fireflies.py`) / Manual — the transcript's `area` frontmatter (from the plugin's `AREA_<account>` default) is a **hint**, not a verdict.
+- HiDock (via `plugins/hidock/lexicon_hidock.py`) — transcripts have **no** `area` field; infer from content and `Metadata/area_registry.md`. Ask the user if unclear.
 
 Always check whether the content belongs elsewhere before accepting the hint.
 Reassign if clearly mismatched; when uncertain, keep the hint. Common overrides:
@@ -53,9 +53,9 @@ Reassign if clearly mismatched; when uncertain, keep the hint. Common overrides:
 
 Even when the note stays under the hinted area, **distill routes evidence by subject** — signals about another area land in that area's `Evidence/` files (see distill rule).
 
-**HiDock source** (`source: HiDock` in transcript):
-- Set meeting note `source: HiDock` and `hidock_signature: <signature>` from transcript frontmatter.
-- `# Transcript Link` → wikilink to `Sources/Transcripts/HiDock/<basename without .md>`.
+**HiDock source** (`origin: "hidock"` in transcript frontmatter):
+- Set meeting note `source: HiDock` and `hidock_signature: <stable_id>` from transcript frontmatter (the recording signature).
+- `# Transcript Link` → wikilink to `Sources/Transcripts/hidock/<basename without .md>`.
 - Body starts as `Speaker N:` from diarization. During summarize, infer names from dialogue (spoken names, roles, third parties). When confident:
   1. Add `participants:` to the **transcript** frontmatter (list of full names).
   2. Replace `Speaker N:` prefixes in `# Raw Transcript` with `Full Name:` (e.g. `Alice Smith:`). Replace higher numbers first (`Speaker 3` before `Speaker 2` before `Speaker 1`).
