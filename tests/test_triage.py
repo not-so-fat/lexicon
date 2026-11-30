@@ -669,3 +669,122 @@ def test_cli_queue_and_submit(open_vault: Vault, capsys, monkeypatch):
     payload = json.loads(capsys.readouterr().out)
     assert payload["area"] == "acme"
     assert payload["synthesis"]["synthesis_file"] == SYNTHESIS_PATH
+
+
+# ------------------------------------------------- serialization (repair round 2) ---
+
+
+def test_submit_evaluates_under_write_lock(open_vault: Vault, monkeypatch):
+    """Expected-revision checks run while the write lock is held.
+
+    A second thread must fail to acquire the lock from inside evaluation;
+    without the outer lock it would acquire immediately.
+    """
+    import threading
+
+    from lexicon.triage import submit as submit_mod
+    from lexicon.writes import vault_lock
+
+    root = open_vault.root
+    _build_vault(root)
+    original = submit_mod.evaluate_plan
+    observed: dict[str, bool] = {}
+
+    def spy(vault: Vault, normalized: dict, existing: dict):
+        outcome: dict[str, bool] = {}
+
+        def try_lock() -> None:
+            try:
+                with vault_lock(vault, timeout=0.2):
+                    outcome["acquired"] = True
+            except LexiconError as exc:
+                assert exc.code == "lock_timeout"
+                outcome["acquired"] = False
+
+        worker = threading.Thread(target=try_lock)
+        worker.start()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        observed["locked"] = not outcome["acquired"]
+        return original(vault, normalized, existing)
+
+    monkeypatch.setattr(submit_mod, "evaluate_plan", spy)
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_evidence_op(open_vault)]), now=NOW
+    )
+    assert code == 0
+    assert [entry["id"] for entry in result["applied"]] == ["op-ev-1"]
+    assert observed["locked"] is True
+
+
+def test_concurrent_submits_do_not_lose_evidence(open_vault: Vault, monkeypatch):
+    """Two submits racing on one Evidence log: one applies, one goes stale."""
+    import threading
+    import time
+
+    from lexicon.triage import submit as submit_mod
+
+    root = open_vault.root
+    _build_vault(root)
+    revision = open_vault.revision(EVIDENCE_PATH)
+    bullet_a = "- 2026-11-28 — pilot decision A — Source: [[chat1]]"
+    bullet_b = "- 2026-11-28 — pilot decision B — Source: [[chat1]]"
+    plan_a = _plan(
+        open_vault,
+        [_evidence_op(open_vault, op_id="op-ev-a", append=[bullet_a],
+                      expected_revision=revision)],
+        plan_id="plan-a",
+    )
+    plan_b = _plan(
+        open_vault,
+        [_evidence_op(open_vault, op_id="op-ev-b", append=[bullet_b],
+                      expected_revision=revision)],
+        plan_id="plan-b",
+    )
+
+    # Widen the race window: without the outer lock both threads would read
+    # the same old revision before either writes.
+    original = submit_mod.evaluate_plan
+
+    def slow_evaluate(vault: Vault, normalized: dict, existing: dict):
+        time.sleep(0.2)
+        return original(vault, normalized, existing)
+
+    monkeypatch.setattr(submit_mod, "evaluate_plan", slow_evaluate)
+
+    results: dict[str, tuple[dict, int]] = {}
+    errors: dict[str, BaseException] = {}
+    barrier = threading.Barrier(2)
+
+    def run(name: str, plan: dict) -> None:
+        try:
+            barrier.wait(timeout=30)
+            results[name] = submit_plan(Vault(root), plan, now=NOW)
+        except BaseException as exc:  # propagate to the main thread
+            errors[name] = exc
+
+    threads = [
+        threading.Thread(target=run, args=("a", plan_a)),
+        threading.Thread(target=run, args=("b", plan_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not errors, errors
+    assert set(results) == {"a", "b"}
+
+    applied = [name for name, (res, _) in results.items() if res["applied"]]
+    stale = [name for name, (res, _) in results.items() if res["stale"]]
+    assert sorted(applied + stale) == ["a", "b"]
+    assert len(applied) == 1 and len(stale) == 1
+
+    winner = applied[0]
+    winner_bullet = bullet_a if winner == "a" else bullet_b
+    loser_bullet = bullet_b if winner == "a" else bullet_a
+    text = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
+    assert winner_bullet in text
+    assert loser_bullet not in text
+    assert text == EVIDENCE_LOG + winner_bullet + "\n"
+    assert _record(root, f"op-ev-{winner}")["status"] == "applied"
