@@ -164,7 +164,7 @@ def build_queue(vault: Vault, area: str | None = None) -> dict:
 
     queue: list[dict] = []
     for rel in _iter_source_files(vault.root):
-        item_area = vault.area_of(rel)
+        item_area = vault.source_area(rel)
         if area is not None and (item_area or "").lower() != area.lower():
             continue
         revision = vault.revision(rel)

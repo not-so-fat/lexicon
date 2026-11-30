@@ -915,7 +915,7 @@ def lint_paths(vault: Vault, rels=None, area: str | None = None) -> dict:
         files = [
             rel
             for rel in files
-            if (vault.area_of(rel) or "").lower() in ("", wanted)
+            if (vault.source_area(rel) or "").lower() in ("", wanted)
         ]
 
     index = _LinkIndex(vault.root)
