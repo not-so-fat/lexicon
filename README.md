@@ -2,153 +2,62 @@
 
 **Knowledge base with AI agents, especially for dynamic knowledge**
 
-We are facing so many knowledge through different activities;
+We come across a lot of knowledge through different activities.
+
 - Work with AI agents
 - Our own notes
 - Messages
-- Meetings / Chat
-- URLs we / friends are interested in
+- Meetings and chats
+- URLs we or our friends are interested in
 
-Our AI agents should be helpful to organize them, and they should get much stronger with those knowledge.
-Especially, when we'd clone ourselves as agents, this knowledge is critical input for them to work.
+Our AI agents should help us organize this knowledge, and they should get much stronger with it.
+Especially when we want to clone ourselves as agents, this knowledge is critical input for them to work.
 
-Key insight is from Zettelkasten: knowledge management methodology https://zettelkasten.de/overview/.
+The key insight comes from [Zettelkasten](https://zettelkasten.de/overview/), a knowledge management methodology.
 
 ## Principles
-- Dump any data (missing data is more costly)
-- Split source data (dump) and curated data (for long term search)
-- "Statement" based management
-- Organize statement into different areas
 
-## Solutions Idea
+- Dump any data (missing data is more costly).
+- Split source data (the dump) and curated data (for long-term search).
+- Search curated data first. Go back to the source when we need more detail or missed something.
+- Manage knowledge as statements. A statement is one claim or observation we can understand and check on its own.
+- Organize statements into different areas. An area is a named domain of knowledge, such as a project or a recurring subject.
 
-1. Data is dumped into `Sources/` directory
-    - Meeting transcripts
-    - Notes by humans and agents
-    - Clip from website
-2. Facts are accumulated append-only in `Evidence/`
-    - Project decisions
-    - People
-3. Periodically, owner review important decisions, add / modify / delete in `Synthesis/`
-    - Directions
-    - Objectives
+Memory = Knowledge (facts about the world) + Operational insights (how to work, records, state, rules). Across agents, share knowledge in Lexicon and how-to-work in Agent Deck playbooks. Everything else stays per-agent. Lexicon is the local Markdown knowledge base. Agent state, operating rules, and work tracking live outside it.
 
----
+## Solution Idea
 
-## Installation
+1. Data is dumped into the `Sources/` directory.
+   - Meeting transcripts
+   - Notes by humans and agents
+   - Clips from websites
+   - Agent chats
+2. Facts are accumulated in append-only `Evidence/`.
+   - Project decisions
+   - People
+3. Periodically, the owner reviews important decisions and adds, modifies, or deletes entries in `Synthesis/`.
+   - Directions
+   - Objectives
 
-**Full guide:** [docs/SETUP.md](docs/SETUP.md)
+## Key structure
 
-```bash
-git clone <url-to-lexicon> lexicon
-cd lexicon
-cp .env.example .env          # set LEXICON_USER_NAME at minimum
-pip install -r requirements.txt
-python scripts/lexicon_init.py
-python scripts/verify_setup.py
-```
+| Layer | Path | Purpose |
+| --- | --- | --- |
+| Sources | `Sources/Chats/`, `Sources/Ideas/`, `Sources/Meetings/`, `Sources/Transcripts/`, `Sources/Clippings/` | Keep raw agent chats, ideas to review, meeting notes, transcripts, and web clippings. |
+| Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
+| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
+| Metadata | `Metadata/pending/<id>.json` | Track triage approval items and outcomes in private Git. |
+| Metadata | `Metadata/recap/<area>/YYYY-MM.md` | Track monthly triage recaps by area in private Git. |
+| Metadata | `Metadata/review/YYYY-Www.md` | Track periodic objectives reviews by ISO week in private Git. |
 
-Open the folder in **Cursor**. Add Fireflies and/or HiDock when you need them — see [SETUP.md](docs/SETUP.md).
+Direction and Objectives are Synthesis notes. The owner reviews them, and edits default to `require_approval`. Metadata supports triage and sits outside the knowledge tiers. The three Metadata paths above are Git-tracked. Per-machine diagnostics and the QMD index live in the local user cache outside the vault.
 
-Your clone **is** your vault: content stays local/private, engine updates pull from this repo — see [docs/UPDATING.md](docs/UPDATING.md). Customize via `.cursor/rules/local-*.mdc`, not by editing shipped rules.
+## Sync
 
-| You use | Also configure |
-|---------|----------------|
-| Fireflies | `FIREFLIES_API_KEY_*`, `EMAIL_*` in `.env` |
-| HiDock P1 | [hinotes_organizer](docs/SETUP.md#3-hidock-optional) + `HIDOCK_ORGANIZER_ROOT` in `.env` |
-| Manual paste only | Nothing else |
+Lexicon syncs the vault through private Git on a timer, even when Obsidian is closed. Captures and other engine writes sync immediately. Manual edits can take up to one timer interval to sync. If you use Obsidian, turn off the Git plugin's automatic commit, push, and pull, or remove it. Leave Obsidian Sync and other folder sync services disabled for this vault.
 
----
+## More details
 
-## Quick start (after install)
+See [the redesign spec](docs/DESIGN.md) for the engine, search, and triage. [Setup](docs/SETUP.md) and [Updating](docs/UPDATING.md) describe the previous runtime and are **to be revised**.
 
-**Fireflies** — *"Process my Fireflies meetings for today on my personal account."*
-
-**HiDock** — plug device, quit HiNotes, then *"Process my HiDock meetings."*
-
-**Manual** — *"Create a manual transcript template."* Paste transcript → *"Summarize this transcript"* → *"Distill this meeting note."*
-
----
-
-## Daily loop (user guide)
-
-1. **Ingest** — after meetings: *"Process my Fireflies meetings for today"* / *"Process my HiDock meetings"* / paste into a manual template. Transcripts land under `Sources/Transcripts/`, meeting notes under `Sources/Meetings/<area>/`.
-2. **Check** — skim the meeting note; fix speaker labels or area if the agent guessed wrong.
-3. **Distill** — *"Distill this meeting note."* Facts append to `Evidence/<area>/` logs (append-only, one dated line per fact; nothing is synthesized yet) and lint what they touched.
-4. **Triage (weekly-ish)** — *"Triage [area]."* Interactive recap: you and the agent review recent evidence and the Ideas queue, rewrite `Synthesis/<area>.md`, update open-decision files, and stage `## Direction candidates` for review. See [docs/MEMORY_MODEL.md](docs/MEMORY_MODEL.md).
-5. **Query anytime** — just ask in Cursor: *"What do we know about pricing?"*, *"Prepare me for a meeting with Alex"*, *"What decisions did we make last month?"* The agent reads Direction → Synthesis → Evidence → Sources, most-distilled first.
-6. **Review (weekly)** — *"Review my objectives."* Cross-area session: re-anchor on what you're trying to make true, read the evidence, retire what's done or missed. Max 5 objectives across all areas, one named WIG. See [docs/OBJECTIVES.md](docs/OBJECTIVES.md).
-
-Capture your own thoughts as files under `Sources/Ideas/<area>/` — they enter the triage queue automatically until marked `triaged`.
-
----
-
-## What it does
-
-- **Fetch** – Fireflies by date/account; HiDock via hinotes_organizer (pending list); or manual template.
-- **Summarize** – Raw transcript → structured meeting note (Context, Summary, Decisions, Action Items, Unresolved Points, Signals, AI Evaluation).
-- **Distill** – Meeting note → durable **evidence** in `Evidence/<area>/` (Product, Org, Me, Validation, Partners, People). Evidence only — no synthesis; lints its own output.
-- **Triage** – Interactive session you kick when ready: recap recent work, rewrite `Synthesis/<area>.md`, keep decision-state files honest, clean the **Ideas/Clippings** queue, write recap log. See [docs/MEMORY_MODEL.md](docs/MEMORY_MODEL.md).
-- **Review** – Weekly cross-area session over **intent**, not truth: re-anchor on your objectives, read their evidence, retire what's done or missed. No score — the agent proposes `moving` / `stalled` / `drifting`, you decide. See [docs/OBJECTIVES.md](docs/OBJECTIVES.md).
-
-Philosophy: prefer recall over compression; notes are evidence. Early-stage signals matter — preserve them. Synthesis happens in **triage**, not distill.
-
----
-
-## Where things live
-
-| What | Path |
-|------|------|
-| Transcripts | `Sources/Transcripts/Fireflies/<account>/`, `…/HiDock/`, `…/Manual/` |
-| Meeting notes | `Sources/Meetings/<area>/` |
-| Ideas / Clippings | `Sources/Ideas/<area>/`, `Sources/Clippings/` (empty `triaged:` = in queue) |
-| Evidence (per area) | `Evidence/<area>/` (Product, Org, Me, Validation, `Partners/`, `People/`) |
-| Synthesis (per area) | `Synthesis/<area>.md`, decision files in `Synthesis/<area>/decisions/` |
-| Direction (per area) | `Direction/<area>.md`, lenses in `Direction/Lenses/` |
-| Objectives (all areas) | `Objectives.md`, `Objectives.evidence.md` |
-| Triage recap logs | `Metadata/recap/<area>/YYYY-MM.md` |
-| Review logs | `Metadata/review/YYYY-Www.md` |
-| Usage telemetry | `Metadata/usage/access.jsonl` (gitignored) |
-| Scratch / logs | **`.tmp/`** only |
-
----
-
-## Skills (what you say)
-
-| Say | Skill does |
-|-----|------------|
-| "Process my Fireflies meetings for [date] on my [account] account" | Fetch → summarize → distill |
-| "Process my HiDock meetings" | Sync → pending list → summarize → distill |
-| "Create a manual transcript template" | Stub in `Transcripts/Manual/` |
-| "Summarize this transcript" | Meeting note at `Sources/Meetings/<area>/` |
-| "Distill this meeting note" | Append evidence bullets; fill `# Distilled`; lint |
-| "Triage \<area\>" or "Recap \<area\>" | Interactive recap, rewrite `Synthesis/<area>.md`, clean Ideas queue |
-| "Review my objectives" / "weekly review" | Cross-area objectives review; retire and re-anchor |
-
-Skills: `.cursor/skills/`. Rules: `.cursor/rules/`.
-
-```bash
-python3 scripts/triage_queue.py --area <area> [--since YYYY-MM-DD]
-python3 scripts/review_queue.py
-python3 scripts/lint_vault.py
-python3 scripts/hidock_pending.py list
-python3 scripts/verify_setup.py
-```
-
----
-
-## Docs
-
-| Doc | What it covers |
-|-----|----------------|
-| [docs/SETUP.md](docs/SETUP.md) | Full install: Fireflies, HiDock (hinotes_organizer), manual |
-| [docs/MEMORY_MODEL.md](docs/MEMORY_MODEL.md) | The four tiers, per-directory contracts, schemas, decision files, QA |
-| [docs/OBJECTIVES.md](docs/OBJECTIVES.md) | The normative tier: horizons, the cap and the WIG, the weekly review, why there is no score |
-| [docs/UPDATING.md](docs/UPDATING.md) | Pulling engine updates without touching your content; `local-*.mdc` customization |
-| `Direction/Lexicon.md` | Direction file: the two loops, the stages and the write boundaries |
-
----
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[MIT license](LICENSE).

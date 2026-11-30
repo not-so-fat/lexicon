@@ -1,5 +1,7 @@
 # Lexicon setup
 
+> **To be revised.** This page describes the previous design. See the [redesign spec](DESIGN.md).
+
 One vault (this repo or your Obsidian copy), three transcript sources. Configure only what you use.
 
 | Source | Ingest | Summarize trigger |

@@ -1,5 +1,7 @@
 # Objectives
 
+> **To be revised.** This page describes the previous design. See the [redesign spec](DESIGN.md).
+
 The **normative** tier: what you are trying to make true, by when.
 
 [MEMORY_MODEL.md](MEMORY_MODEL.md) covers what is *true*. This covers what is *intended*.
