@@ -1,0 +1,523 @@
+"""Engine lint: schema, provenance, and link checks on temp vaults only."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lexicon.cli import main
+from lexicon.lint import lint_paths, lint_text
+from lexicon.vault import Vault
+
+
+def _write(root: Path, rel: str, text: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _set_lint_caps(root: Path, **caps: int) -> Vault:
+    marker = root / ".lexicon.toml"
+    marker.write_text(
+        marker.read_text(encoding="utf-8")
+        + "\n[lint]\n"
+        + "".join(f"{key} = {value}\n" for key, value in caps.items()),
+        encoding="utf-8",
+    )
+    return Vault(root)
+
+
+def _by_code(issues: list[dict], code: str) -> list[dict]:
+    return [i for i in issues if i["code"] == code]
+
+
+def _issue_key(issue: dict) -> tuple:
+    line = issue["line"] if issue["line"] is not None else -1
+    return (issue["level"], issue["path"], line, issue["code"], issue["message"])
+
+
+KICKOFF = "---\narea: acme\ncreated: 2026-07-01\n---\n\n# Kickoff\n\nNotes.\n"
+EVIDENCE_LOG = "# Evidence (append-only)\n- 2026-07-10 — kickoff held — Source: [[Kickoff]]\n"
+SYNTHESIS_ACME = (
+    "---\narea: acme\nsynthesized: 2026-07-20\n---\n"
+    "# Acme\n\nCurrent read, backed by [[log]].\n\n## People\n\n- folks\n"
+)
+DIRECTION_ACME = (
+    "---\narea: acme\ndirection_updated: 2026-07-01\n---\n"
+    "# Direction — Acme\n\n## Purpose\n\nWhy this area exists.\n\n"
+    "## Principles\n\n- P1 — one line (adopted 2026-07-01)\n\n"
+    "## Standards\n\n- S1 — a bar (adopted 2026-07-01 — [[Kickoff]])\n"
+)
+OBJECTIVE_FIELDS = (
+    "- **Area:** acme\n- **By:** 2099-01-01\n- **Done when:** pilot signed off\n"
+    "- **Obstacle:** review slips\n- **Evidence:** Evidence/acme/log.md\n- **Opened:** 2026-07-01\n"
+)
+
+
+def _objectives_md(*bodies: str) -> str:
+    return "---\ncycle: 2026-Q3\n---\n\n# Objectives\n\n## Active\n\n" + "\n".join(bodies) + "\n"
+
+
+def _build_clean_vault(root: Path) -> None:
+    _write(root, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
+    _write(root, "Evidence/acme/log.md", EVIDENCE_LOG)
+    _write(root, "Synthesis/acme.md", SYNTHESIS_ACME)
+    _write(root, "Synthesis/Direction/acme.md", DIRECTION_ACME)
+    _write(
+        root,
+        "Synthesis/Objectives.md",
+        _objectives_md("### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS),
+    )
+
+
+# --------------------------------------------------------------- Sources ---
+
+
+def test_sources_missing_frontmatter_is_an_error(open_vault: Vault):
+    issues = lint_text(open_vault, "Sources/Meetings/acme/note.md", "# No frontmatter\n")
+    found = _by_code(issues, "missing_frontmatter")
+    assert found and all(i["level"] == "error" for i in found)
+
+
+def test_sources_missing_date_is_an_error(open_vault: Vault):
+    issues = lint_text(
+        open_vault, "Sources/Meetings/acme/note.md", "---\narea: acme\n---\n\n# Note\n"
+    )
+    assert _by_code(issues, "missing_frontmatter") == []
+    found = _by_code(issues, "missing_date")
+    assert found and all(i["level"] == "error" for i in found)
+
+
+@pytest.mark.parametrize("key", ["date", "created", "published"])
+def test_sources_date_keys_satisfy_date(open_vault: Vault, key: str):
+    text = f"---\narea: acme\n{key}: 2026-07-01\n---\n\n# Note\n"
+    issues = lint_text(open_vault, "Sources/Meetings/acme/note.md", text)
+    assert _by_code(issues, "missing_date") == []
+
+
+def test_sources_filename_prefix_satisfies_date(open_vault: Vault):
+    text = "---\narea: acme\n---\n\n# Note\n"
+    issues = lint_text(open_vault, "Sources/Meetings/acme/2026-07-01 note.md", text)
+    assert _by_code(issues, "missing_date") == []
+
+
+# -------------------------------------------------------------- Evidence ---
+
+
+def test_evidence_undated_bullet_is_an_error(open_vault: Vault):
+    issues = lint_text(
+        open_vault, "Evidence/acme/log.md", "# Evidence (append-only)\n- undated bullet\n"
+    )
+    found = _by_code(issues, "undated_bullet")
+    assert len(found) == 1
+    assert found[0]["level"] == "error" and found[0]["line"] == 2
+
+
+def test_evidence_bullet_too_long_is_an_error(open_vault: Vault):
+    line = "- 2026-07-10 — " + "x" * 260 + " — Source: [[Kickoff]]\n"
+    issues = lint_text(open_vault, "Evidence/acme/log.md", "# Evidence (append-only)\n" + line)
+    found = _by_code(issues, "bullet_too_long")
+    assert found and all(i["level"] == "error" for i in found)
+    assert _by_code(issues, "missing_source") == []
+
+
+def test_evidence_cap_excludes_links_tags_and_source(open_vault: Vault):
+    line = "- 2026-07-10 — short claim #tag — Source: [[Some Very Long Meeting Title Here]]\n"
+    issues = lint_text(open_vault, "Evidence/acme/log.md", "# Evidence (append-only)\n" + line)
+    assert _by_code(issues, "bullet_too_long") == []
+    assert _by_code(issues, "missing_source") == []
+
+
+def test_evidence_orphaned_subbullet_is_an_error(open_vault: Vault):
+    text = "# Evidence (append-only)\n- 2026-07-10 — claim — Source: [[Kickoff]]\n  - orphaned\n"
+    found = _by_code(lint_text(open_vault, "Evidence/acme/log.md", text), "orphaned_subbullet")
+    assert len(found) == 1 and found[0]["level"] == "error" and found[0]["line"] == 3
+
+
+def test_evidence_undated_block_is_an_error(open_vault: Vault):
+    text = "# Evidence (append-only)\n- 2026-07-10 — claim — Source: [[Kickoff]]\nstray prose\n"
+    found = _by_code(lint_text(open_vault, "Evidence/acme/log.md", text), "undated_block")
+    assert len(found) == 1 and found[0]["level"] == "error" and found[0]["line"] == 3
+
+
+def test_evidence_missing_heading_is_a_warning(open_vault: Vault):
+    text = "- 2026-07-10 — claim — Source: [[Kickoff]]\n"
+    found = _by_code(
+        lint_text(open_vault, "Evidence/acme/log.md", text), "missing_evidence_heading"
+    )
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
+def test_evidence_missing_source_is_an_error(open_vault: Vault):
+    text = "# Evidence (append-only)\n- 2026-07-10 — claim without source\n"
+    found = _by_code(lint_text(open_vault, "Evidence/acme/log.md", text), "missing_source")
+    assert len(found) == 1 and found[0]["level"] == "error" and found[0]["line"] == 2
+
+    text = "# Evidence (append-only)\n- 2026-07-10 — claim — Source: hallway chat\n"
+    found = _by_code(lint_text(open_vault, "Evidence/acme/log.md", text), "missing_source")
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+    text = "# Evidence (append-only)\n- 2026-07-10 — claim — Source: [notes](Kickoff.md)\n"
+    assert _by_code(lint_text(open_vault, "Evidence/acme/log.md", text), "missing_source") == []
+
+
+# ------------------------------------------------------------- Synthesis ---
+
+
+def test_synthesis_missing_synthesized_is_an_error(open_vault: Vault):
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme.md", "# Acme\n\nNo stamp.\n"),
+        "missing_synthesized",
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_synthesis_over_cap_is_an_error(open_vault: Vault):
+    text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n" + "line\n" * 130
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "synthesis_over_cap")
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_synthesis_disallowed_section_is_an_error(open_vault: Vault):
+    text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\n## Roadmap\n"
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "disallowed_section")
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_synthesis_no_evidence_link_is_a_warning(vault: Path, open_vault: Vault):
+    text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\n## People\n\nNo links.\n"
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "no_evidence_link")
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+    _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
+    _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
+    linked = text.replace("No links.", "Backed by [[log]].")
+    assert _by_code(lint_text(open_vault, "Synthesis/acme.md", linked), "no_evidence_link") == []
+
+
+def test_decision_missing_decide_by_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\nstatus: open\n---\n"
+        "# Bet\n## Frame\n- x\n## Acceptance test\n- 2026-07-20 — buyer shares it\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/decisions/bet.md", text), "missing_decide_by"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_decision_invalid_status_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: wat\n---\n"
+        "# Bet\n## Frame\n- x\n## Acceptance test\n- 2026-07-20 — ok\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/decisions/bet.md", text), "invalid_status"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_decision_missing_acceptance_test_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
+        "# Bet\n## Frame\n- x\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/decisions/bet.md", text),
+        "missing_acceptance_test",
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_decision_undated_acceptance_test_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
+        "# Bet\n## Frame\n- x\n## Acceptance test\nNo date here\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/decisions/bet.md", text),
+        "undated_acceptance_test",
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_decision_clean_and_people_reads_are_light(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
+        "# Bet\n## Frame\n- x\n## Acceptance test\n- 2026-07-20 — buyer shares it\n"
+    )
+    assert lint_text(open_vault, "Synthesis/acme/decisions/bet.md", text) == []
+    assert lint_text(open_vault, "Synthesis/acme/people/teammate.md", "# Teammate\nfree-form read\n") == []
+    assert (
+        lint_text(open_vault, "Synthesis/acme/partners/AcmeCorp.md", "# AcmeCorp\npartner prose\n")
+        == []
+    )
+
+
+# ------------------------------------------------------------- Direction ---
+
+
+def test_direction_disallowed_section_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\ndirection_updated: 2026-07-01\n---\n# D\n\n"
+        "## Purpose\n\nx\n\n## Objectives\n\nnope\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Direction/acme.md", text), "disallowed_section"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_direction_bad_item_is_an_error(open_vault: Vault):
+    text = (
+        "---\narea: acme\ndirection_updated: 2026-07-01\n---\n# D\n"
+        "## Purpose\np\n## Principles\n- an unshaped item\n## Standards\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Direction/acme.md", text), "bad_direction_item"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_direction_cap_comes_from_config(vault: Path):
+    _write(vault, "Synthesis/Direction/acme.md", DIRECTION_ACME)
+    capped = _set_lint_caps(vault, direction_cap=5)
+    report = lint_paths(capped, ["Synthesis/Direction/acme.md"])
+    found = _by_code(report["errors"], "direction_over_cap")
+    assert len(found) == 1
+    assert not report["ok"]
+
+
+def test_direction_missing_updated_is_a_warning(open_vault: Vault):
+    text = "---\narea: acme\n---\n# D\n\n## Purpose\n\nx\n"
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Direction/acme.md", text),
+        "missing_direction_updated",
+    )
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
+def test_lens_missing_section_is_an_error(open_vault: Vault):
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Direction/Lenses/foo.md", "# Lens\n## Process\nsteps\n"),
+        "missing_section",
+    )
+    assert len(found) == 2 and all(i["level"] == "error" for i in found)
+
+
+def test_lens_over_cap_is_an_error(open_vault: Vault):
+    text = "# Lens\n## When to run this\nt\n## Process\nsteps\n## Failure-mode guards\ng\n" + "x\n" * 220
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Direction/Lenses/foo.md", text), "lens_over_cap"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+# ------------------------------------------------------------ Objectives ---
+
+
+def test_objectives_over_cap_is_an_error(vault: Path):
+    first = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS
+    second = "### Another push\n" + OBJECTIVE_FIELDS
+    _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
+    _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
+    _write(vault, "Synthesis/Objectives.md", _objectives_md(first, second))
+    capped = _set_lint_caps(vault, objectives_cap=1)
+    report = lint_paths(capped, ["Synthesis/Objectives.md"])
+    found = _by_code(report["errors"], "objectives_over_cap")
+    assert len(found) == 1
+
+
+def test_objectives_wig_count_is_an_error(open_vault: Vault):
+    body = "### Ship the pilot\n" + OBJECTIVE_FIELDS
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(body)), "wig_count"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+    two = "### [WIG] One\n" + OBJECTIVE_FIELDS + "### [WIG] Two\n" + OBJECTIVE_FIELDS
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(two)), "wig_count"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+def test_objectives_missing_field_is_an_error(open_vault: Vault):
+    body = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS.replace(
+        "- **Obstacle:** review slips\n", ""
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(body)), "missing_field"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+    assert "Obstacle" in found[0]["message"]
+
+
+def test_objectives_unknown_area_is_an_error(vault: Path, open_vault: Vault):
+    _write(vault, "Synthesis/Direction/acme.md", DIRECTION_ACME)
+    body = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS.replace("acme", "nosucharea")
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(body)), "unknown_area"
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+    assert "Synthesis/Direction/nosucharea.md" in found[0]["message"]
+
+
+def test_objectives_missing_evidence_path_is_an_error(open_vault: Vault):
+    body = "### [WIG] Ship the pilot\n" + OBJECTIVE_FIELDS.replace(
+        "Evidence/acme/log.md", "Evidence/acme/NOPE.md"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.md", _objectives_md(body)),
+        "missing_evidence_path",
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
+# ----------------------------------------------------------------- Links ---
+
+
+def test_unresolved_wikilink_warns_and_exits_zero(vault: Path, open_vault: Vault):
+    _write(
+        vault,
+        "Evidence/acme/log.md",
+        "# Evidence (append-only)\n- 2026-07-10 — claim — Source: [[Nope]]\n",
+    )
+    report = lint_paths(open_vault, ["Evidence/acme/log.md"])
+    found = _by_code(report["warnings"], "unresolved_link")
+    assert len(found) == 1 and found[0]["line"] == 2
+    assert report["errors"] == [] and report["ok"]
+    assert main(["--root", str(vault), "lint", "Evidence/acme/log.md"]) == 0
+
+
+def test_unresolved_markdown_link_is_a_warning(open_vault: Vault):
+    text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\nSee [dead](nope.md).\n"
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link")
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
+def test_link_resolution_forms(vault: Path, open_vault: Vault):
+    _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
+    _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
+    text = (
+        "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\n"
+        "Base [[log]] path [[Evidence/acme/log]] ext [[Evidence/acme/log.md]] "
+        "alias [[log#sec|Alias]] rel [r](../Evidence/acme/log.md) "
+        "root [v](Evidence/acme/log.md) ext [e](https://example.com/x) "
+        "anchor [a](#sec) mail [m](mailto:a@example.com).\n\n"
+        "```markdown\n[[Nope]] [dead](nope.md)\n```\n\n"
+        "Inline `[[Nope]]` and <!-- [[Nope]] --> are inert.\n"
+    )
+    assert _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link") == []
+
+
+def test_ambiguous_basename_still_resolves(vault: Path, open_vault: Vault):
+    _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
+    _write(vault, "Evidence/other/log.md", EVIDENCE_LOG)
+    _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)
+    text = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\nSee [[log]].\n"
+    assert _by_code(lint_text(open_vault, "Synthesis/acme.md", text), "unresolved_link") == []
+
+
+# ---------------------------------------------------------------- Legacy ---
+
+
+def test_legacy_paths_warn(vault: Path, open_vault: Vault):
+    _write(vault, "Memory/old.md", "# Old\n")
+    _write(vault, "Direction/acme.md", "# Old direction\n")
+    _write(vault, "Objectives.md", "# Old objectives\n")
+    report = lint_paths(open_vault)
+    found = _by_code(report["warnings"], "legacy_path")
+    assert {i["path"] for i in found} == {
+        "Memory/old.md",
+        "Direction/acme.md",
+        "Objectives.md",
+    }
+    assert report["errors"] == [] and report["ok"]
+
+
+def test_rules_read_new_layout_paths(vault: Path, open_vault: Vault):
+    garbage_objectives = _objectives_md("### One\n- **Area:** acme\n", "### Two\n- **Area:** acme\n")
+    _write(vault, "Objectives.md", garbage_objectives)
+    _write(
+        vault,
+        "Direction/acme.md",
+        "---\narea: acme\n---\n# D\n\n## Objectives\n\nnope\n",
+    )
+    report = lint_paths(open_vault, ["Objectives.md", "Direction/acme.md"])
+    codes = {i["code"] for i in (*report["errors"], *report["warnings"])}
+    assert codes == {"legacy_path"}
+
+    live = lint_text(open_vault, "Synthesis/Objectives.md", garbage_objectives)
+    assert _by_code(live, "wig_count")
+    assert _by_code(live, "missing_field")
+
+
+# ------------------------------------------------------------ Write gate ---
+
+
+def test_lint_text_matches_disk_and_writes_nothing(vault: Path, open_vault: Vault):
+    text = "---\narea: acme\n---\n# Acme\n\nSee [[Nope]] and [dead](gone.md).\n"
+    before = lint_text(open_vault, "Synthesis/acme.md", text)
+    assert not (vault / "Synthesis" / "acme.md").exists()
+
+    _write(vault, "Synthesis/acme.md", text)
+    report = lint_paths(open_vault, ["Synthesis/acme.md"])
+    after = sorted([*report["errors"], *report["warnings"]], key=_issue_key)
+    assert sorted(before, key=_issue_key) == after
+    assert _by_code(before, "missing_synthesized")
+
+
+# ----------------------------------------------------------------- Skips ---
+
+
+def test_skips_readme_index_dotfiles_and_metadata(vault: Path, open_vault: Vault):
+    bad = "- undated bullet\nstray prose\n"
+    _write(vault, "Evidence/README.md", bad)
+    _write(vault, "Synthesis/index.md", bad)
+    _write(vault, "Evidence/.hidden.md", bad)
+    _write(vault, "Metadata/review/2026-W30.md", bad)
+    report = lint_paths(open_vault)
+    assert report["errors"] == [] and report["warnings"] == []
+    assert report["checked"] == 1  # only the template Synthesis/Objectives.md
+
+
+# ------------------------------------------------------------------ Area ---
+
+
+def test_area_filter_limits_sweep(vault: Path, open_vault: Vault):
+    bad = "# Evidence (append-only)\n- undated bullet\n"
+    _write(vault, "Evidence/acme/bad.md", bad)
+    _write(vault, "Evidence/other/bad.md", bad)
+    acme = lint_paths(open_vault, area="acme")
+    assert {i["path"] for i in acme["errors"]} == {"Evidence/acme/bad.md"}
+    other = lint_paths(open_vault, area="other")
+    assert {i["path"] for i in other["errors"]} == {"Evidence/other/bad.md"}
+    assert len(lint_paths(open_vault)["errors"]) == 2
+
+
+# ------------------------------------------------------------------- CLI ---
+
+
+def test_clean_vault_exits_zero(vault: Path, open_vault: Vault):
+    _build_clean_vault(vault)
+    report = lint_paths(open_vault)
+    assert report["errors"] == []
+    assert report["ok"] and report["checked"] == 5
+    assert main(["--root", str(vault), "lint"]) == 0
+
+
+def test_cli_reports_errors_as_json(vault: Path, capsys):
+    _write(vault, "Evidence/acme/log.md", "# Evidence (append-only)\n- 2026-07-10 — claim\n")
+    assert main(["--root", str(vault), "--json", "lint", "Evidence/acme/log.md"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["checked"] == 1
+    assert _by_code(payload["errors"], "missing_source")
+
+
+def test_cli_rejects_outside_and_missing_paths(vault: Path):
+    assert main(["--root", str(vault), "lint", "../escape.md"]) == 2
+    assert main(["--root", str(vault), "lint", "Evidence/nope.md"]) == 2
