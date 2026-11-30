@@ -6,6 +6,7 @@ import contextlib
 import errno
 import fcntl
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -17,15 +18,38 @@ from lexicon.vault import Vault
 LOCK_NAME = "write.lock"
 _POLL_INTERVAL = 0.05
 
+_TLS = threading.local()
+
+
+def _lock_depths() -> dict[str, int]:
+    """Per-thread reentrancy depths keyed by lock path, reset after fork."""
+    pid = os.getpid()
+    if getattr(_TLS, "vault_lock_pid", None) != pid:
+        _TLS.vault_lock_pid = pid
+        _TLS.vault_lock_depths = {}
+    return _TLS.vault_lock_depths
+
 
 @contextlib.contextmanager
 def vault_lock(vault: Vault, timeout: float = 60):
     """Hold an exclusive lock on the vault's write lock file.
 
-    Raises ``lock_timeout`` when the lock cannot be acquired in time.
+    Reentrant within one thread: nested acquisition of the same vault's
+    lock succeeds immediately and only the outermost exit unlocks. Other
+    threads and processes still block. Raises ``lock_timeout`` when the
+    lock cannot be acquired in time.
     """
     lock_path = vault.cache_dir / LOCK_NAME
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path)
+    depths = _lock_depths()
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            depths[key] -= 1
+        return
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         deadline = time.monotonic() + timeout
@@ -42,9 +66,11 @@ def vault_lock(vault: Vault, timeout: float = 60):
                         f"could not lock {lock_path} within {timeout}s",
                     ) from exc
                 time.sleep(_POLL_INTERVAL)
+        depths[key] = 1
         try:
             yield
         finally:
+            depths[key] = 0
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
