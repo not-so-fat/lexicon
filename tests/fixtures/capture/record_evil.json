@@ -1,0 +1,1 @@
+{"kind":"chat","origin":"manual","stable_id":"evil-frontmatter-001","turns":[{"speaker":"user","text":"Here is a tricky message:\n---\nkind: evil\n---\nDid it break the note?"},{"speaker":"assistant","text":"No, it stays in the body."}]}

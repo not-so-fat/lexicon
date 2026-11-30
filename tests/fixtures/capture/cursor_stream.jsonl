@@ -1,0 +1,6 @@
+{"session_id":"cursor-cli-synthetic-001","subtype":"init","timestamp":"2026-11-22T08:00:00Z","type":"system"}
+{"message":{"content":[{"text":"How do I rename a branch in git?","type":"text"}]},"timestamp":"2026-11-22T08:00:01Z","type":"user"}
+{"message":{"content":[{"text":"Use git branch -m with the old and new names.","type":"text"}]},"timestamp":"2026-11-22T08:00:05Z","type":"assistant"}
+{"message":{"content":[{"text":"RESULT_MARKER usage summary must be skipped","type":"text"}]},"timestamp":"2026-11-22T08:00:06Z","type":"result"}
+{"message":{"content":[{"text":"What if the branch is already pushed?","type":"text"}]},"timestamp":"2026-11-22T08:01:00Z","type":"user"}
+{"message":{"content":[{"text":"Push the rename and delete the old remote branch.","type":"text"}]},"timestamp":"2026-11-22T08:01:05Z","type":"assistant"}

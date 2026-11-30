@@ -1,0 +1,570 @@
+"""``lexicon capture``: vendor chats, records, dedupe, revisions, redaction."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from lexicon.cli import main
+from lexicon.capture import capture as capture_api
+from lexicon.capture.store import parse_frontmatter
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "capture"
+
+
+def _capture(vault, *args, capsys) -> tuple[int, dict]:
+    code = main(["--root", str(vault), "--json", "capture", *args])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def _read(vault, rel, capsys) -> tuple[int, dict]:
+    code = main(["--root", str(vault), "--json", "read", rel])
+    return code, json.loads(capsys.readouterr().out)
+
+
+CASES = [
+    {
+        "id": "claude-jsonl",
+        "kind": "chat",
+        "origin": "claude-code",
+        "fixture": "claude.jsonl",
+        "changed": "claude_changed.jsonl",
+        "stable_id": "11111111-2222-4333-8444-555555555555",
+        "extra": [],
+    },
+    {
+        "id": "codex-rollout",
+        "kind": "chat",
+        "origin": "codex",
+        "fixture": "codex.jsonl",
+        "changed": "codex_changed.jsonl",
+        "stable_id": "thread_synthetic_codex_001",
+        "extra": [],
+    },
+    {
+        "id": "cursor-stream-json",
+        "kind": "chat",
+        "origin": "cursor-cli",
+        "fixture": "cursor_stream.jsonl",
+        "changed": "cursor_stream_changed.jsonl",
+        "stable_id": "cursor-cli-synthetic-001",
+        "extra": [],
+    },
+    {
+        "id": "cursor-markdown",
+        "kind": "chat",
+        "origin": "cursor-ide",
+        "fixture": "cursor_export.md",
+        "changed": "cursor_export_changed.md",
+        "stable_id": "cursor-ide-synthetic-001",
+        "extra": ["--id", "cursor-ide-synthetic-001"],
+    },
+    {
+        "id": "record-chat",
+        "kind": "chat",
+        "origin": "codex-run",
+        "fixture": "record_chat.json",
+        "changed": "record_chat_changed.json",
+        "stable_id": "run-synthetic-001",
+        "extra": [],
+    },
+    {
+        "id": "record-transcript",
+        "kind": "transcript",
+        "origin": "manual",
+        "fixture": "record_transcript.json",
+        "changed": "record_transcript_changed.json",
+        "stable_id": "transcript-synthetic-001",
+        "extra": [],
+    },
+]
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
+def test_capture_lifecycle_creates_dedupes_revises(vault, capsys, case):
+    tier = "Chats" if case["kind"] == "chat" else "Transcripts"
+    expected = f"Sources/{tier}/{case['origin']}/{case['stable_id']}.md"
+    base_args = [
+        "--kind", case["kind"],
+        "--origin", case["origin"],
+        "--input", str(FIXTURES / case["fixture"]),
+        *case["extra"],
+    ]
+
+    # First capture creates the note.
+    code, first = _capture(vault, *base_args, capsys=capsys)
+    assert code == 0
+    assert first["ok"] is True
+    assert first["path"] == expected
+    assert first["created"] is True
+    assert first["revision"] == 1
+    assert first["revision_of"] is None
+    assert first["origin"] == case["origin"]
+    assert first["stable_id"] == case["stable_id"]
+    assert first["sync"]["status"] == "not_a_repo"
+    assert first["sync"]["ok"] is True
+    assert first["index"] == {"status": "skipped", "reason": "no_index"}
+    before = (vault / expected).read_bytes()
+
+    # Second identical capture dedupes without touching the file.
+    code, second = _capture(vault, *base_args, capsys=capsys)
+    assert code == 0
+    assert second["path"] == expected
+    assert second["created"] is False
+    assert second["revision"] == 1
+    assert second["content_sha256"] == first["content_sha256"]
+    assert (vault / expected).read_bytes() == before
+
+    # A changed turn creates a linked .r2 revision.
+    changed_args = [
+        "--kind", case["kind"],
+        "--origin", case["origin"],
+        "--input", str(FIXTURES / case["changed"]),
+        *case["extra"],
+    ]
+    code, rev2 = _capture(vault, *changed_args, capsys=capsys)
+    assert code == 0
+    expected_r2 = expected[:-3] + ".r2.md"
+    assert rev2["path"] == expected_r2
+    assert rev2["created"] is True
+    assert rev2["revision"] == 2
+    assert rev2["revision_of"] == expected
+    assert rev2["content_sha256"] != first["content_sha256"]
+    r2_text = (vault / expected_r2).read_text(encoding="utf-8")
+    r2_front = parse_frontmatter(r2_text)
+    assert r2_front["revision"] == 2
+    assert r2_front["previous"] == f"[[{case['stable_id']}]]"
+
+    # Changing only --title does not create a revision.
+    code, retitled = _capture(
+        vault, *base_args, "--title", "A brand new title", capsys=capsys
+    )
+    assert code == 0
+    assert retitled["path"] == expected
+    assert retitled["created"] is False
+    assert (vault / expected).read_bytes() == before
+
+
+def test_claude_skips_tools_results_thinking_and_meta(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "claude-code",
+        "--input", str(FIXTURES / "claude.jsonl"),
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    for marker in (
+        "toolu_1",
+        "du -sh *",
+        "TOOL_RESULT_MARKER",
+        "THINKING_MARKER",
+        "IS_META_MARKER",
+        "session summary that must be skipped",
+    ):
+        assert marker not in text
+    for kept in (
+        "How do I list files by size",
+        "Use du with sort like this",
+        "skip hidden ones",
+        "Filter dotfiles out",
+    ):
+        assert kept in text
+
+
+def test_codex_skips_developer_and_system(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "codex",
+        "--input", str(FIXTURES / "codex.jsonl"),
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    assert "DEVELOPER_MARKER" not in text
+    assert "SYSTEM_MARKER" not in text
+    assert "Explain event loops" in text
+    assert "An event loop picks ready tasks" in text
+
+
+def test_secrets_redacted_and_hash_matches_preredacted(vault, capsys, tmp_path):
+    code, first = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(FIXTURES / "record_secrets.json"),
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / first["path"]).read_text(encoding="utf-8")
+    assert "[REDACTED]" in text
+    assert "ghp_ABCDEFGHIJKLMNOP" not in text
+    assert "sk-ABCDEFGHIJKLMNOP" not in text
+
+    data = json.loads((FIXTURES / "record_secrets.json").read_text(encoding="utf-8"))
+    data["stable_id"] = "secrets-synthetic-002"
+    for turn in data["turns"]:
+        turn["text"] = (
+            turn["text"]
+            .replace(
+                "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "[REDACTED]"
+            )
+            .replace(
+                "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij0123456789",
+                "[REDACTED]",
+            )
+        )
+    equiv = tmp_path / "preredacted.json"
+    equiv.write_text(json.dumps(data), encoding="utf-8")
+    code, second = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(equiv),
+        capsys=capsys,
+    )
+    assert code == 0
+    assert second["content_sha256"] == first["content_sha256"]
+
+
+def test_slash_stable_id_maps_to_hashed_filename(vault, capsys):
+    raw_id = "team/project/chat"
+    expected_hex = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "codex-run",
+        "--input", str(FIXTURES / "record_chat.json"),
+        "--id", raw_id,
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == f"Sources/Chats/codex-run/id-{expected_hex}.md"
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["stable_id"] == raw_id
+
+
+def test_evil_turn_does_not_alter_frontmatter(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(FIXTURES / "record_evil.json"),
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    front = parse_frontmatter(text)
+    assert front["kind"] == "chat"
+    assert front["origin"] == "manual"
+    assert front["stable_id"] == "evil-frontmatter-001"
+    assert "kind: evil" in text.split("---", 2)[2]
+
+
+def test_cursor_markdown_assigns_cap_id_and_rededupes(vault, capsys):
+    code, first = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-ide",
+        "--input", str(FIXTURES / "cursor_export.md"),
+        capsys=capsys,
+    )
+    assert code == 0
+    assert first["created"] is True
+    assert first["stable_id"].startswith("cap-")
+    assert first["path"] == f"Sources/Chats/cursor-ide/{first['stable_id']}.md"
+
+    code, second = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-ide",
+        "--input", str(FIXTURES / "cursor_export.md"),
+        "--id", first["stable_id"],
+        capsys=capsys,
+    )
+    assert code == 0
+    assert second["path"] == first["path"]
+    assert second["created"] is False
+
+
+def test_fixtures_readme_states_synthetic():
+    readme = (FIXTURES / "README.md").read_text(encoding="utf-8")
+    assert "synthetic" in readme.lower()
+
+
+def test_read_back_shows_origin_stable_id_and_ordered_turns(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "claude-code",
+        "--input", str(FIXTURES / "claude.jsonl"),
+        capsys=capsys,
+    )
+    assert code == 0
+    code, payload = _read(vault, result["path"], capsys=capsys)
+    assert code == 0
+    content = payload["content"]
+    front = parse_frontmatter(content)
+    assert front["origin"] == "claude-code"
+    assert front["stable_id"] == "11111111-2222-4333-8444-555555555555"
+    positions = [
+        content.index("How do I list files by size"),
+        content.index("Use du with sort like this"),
+        content.index("skip hidden ones"),
+        content.index("Filter dotfiles out"),
+    ]
+    assert positions == sorted(positions)
+    assert content.index("## user") < content.index("## assistant")
+
+
+def test_missing_field_and_empty_turns_raise_invalid_record(vault, capsys, tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"kind": "chat", "origin": "manual"}', encoding="utf-8")
+    code, payload = _capture(
+        vault, "--kind", "chat", "--origin", "manual",
+        "--input", str(bad), capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+    empty = tmp_path / "empty.json"
+    empty.write_text(
+        '{"kind": "chat", "origin": "manual", "stable_id": "x", "turns": []}',
+        encoding="utf-8",
+    )
+    code, payload = _capture(
+        vault, "--kind", "chat", "--origin", "manual",
+        "--input", str(empty), capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+def test_record_kind_mismatch_raises_invalid_record(vault, capsys):
+    code, payload = _capture(
+        vault,
+        "--kind", "transcript",
+        "--origin", "codex-run",
+        "--input", str(FIXTURES / "record_chat.json"),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+def test_custom_redact_regex(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-ide",
+        "--input", str(FIXTURES / "cursor_export.md"),
+        "--id", "redact-demo-001",
+        "--redact", "rename",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    assert "rename" not in text.split("---", 2)[2]
+    assert "[REDACTED]" in text
+
+
+def test_title_with_quotes_stays_escaped(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(FIXTURES / "record_evil.json"),
+        "--title", 'Say "hi" \\ bye',
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    assert parse_frontmatter(text)["title"] == 'Say "hi" \\ bye'
+
+
+def test_capture_reads_stdin(vault, capsys, monkeypatch):
+    raw = (FIXTURES / "record_transcript.json").read_text(encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "manual",
+        "--input", "-", capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == (
+        "Sources/Transcripts/manual/transcript-synthetic-001.md"
+    )
+
+
+def test_explicit_format_overrides_auto(vault, capsys):
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "claude-code",
+        "--input", str(FIXTURES / "claude.jsonl"),
+        "--format", "claude-jsonl",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["stable_id"] == "11111111-2222-4333-8444-555555555555"
+
+
+def test_capture_time_change_does_not_create_revision(vault, open_vault):
+    raw = (FIXTURES / "claude.jsonl").read_text(encoding="utf-8")
+    first = capture_api(
+        open_vault,
+        kind="chat",
+        origin="claude-code",
+        raw=raw,
+        now="2026-11-22T08:00:00Z",
+    )
+    assert first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+
+    second = capture_api(
+        open_vault,
+        kind="chat",
+        origin="claude-code",
+        raw=raw,
+        now="2026-11-23T09:30:00Z",
+    )
+    assert second["created"] is False
+    assert second["path"] == first["path"]
+    assert second["revision"] == 1
+    assert second["content_sha256"] == first["content_sha256"]
+    assert (vault / first["path"]).read_bytes() == before
+
+
+def test_ordinary_hyphenated_words_not_redacted(vault, capsys, tmp_path):
+    record = {
+        "kind": "chat",
+        "origin": "manual",
+        "stable_id": "hyphen-words-001",
+        "turns": [
+            {
+                "speaker": "user",
+                "text": "We need task-management, risk-assessment"
+                " and disk-encryption docs.",
+            },
+            {"speaker": "assistant", "text": "On it: task-management first."},
+        ],
+    }
+    path = tmp_path / "hyphen.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "manual",
+        "--input", str(path),
+        capsys=capsys,
+    )
+    assert code == 0
+    body = (vault / result["path"]).read_text(encoding="utf-8").split("---", 2)[2]
+    for word in ("task-management", "risk-assessment", "disk-encryption"):
+        assert word in body
+    assert "[REDACTED]" not in body
+
+
+def test_cursor_markdown_ignores_inner_headings(vault, capsys, tmp_path):
+    export = tmp_path / "inner.md"
+    export.write_text(
+        "# Synthetic export\n"
+        "\n"
+        "## User\n"
+        "\n"
+        "Draft the runbook.\n"
+        "\n"
+        "## Assistant\n"
+        "\n"
+        "Here is a draft:\n"
+        "\n"
+        "## Agent notes\n"
+        "\n"
+        "Keep this section with the reply.\n"
+        "\n"
+        "# You should never split here\n"
+        "\n"
+        "## User\n"
+        "\n"
+        "Thanks.\n",
+        encoding="utf-8",
+    )
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-ide",
+        "--input", str(export),
+        "--id", "cursor-ide-inner-001",
+        capsys=capsys,
+    )
+    assert code == 0
+    body = (vault / result["path"]).read_text(encoding="utf-8").split("---", 2)[2]
+    # Inner headings stay inside the assistant turn instead of splitting it.
+    assert "## Agent notes" in body
+    assert "# You should never split here" in body
+    assert body.count("## user") == 2
+    assert body.count("## assistant") == 1
+    assert (
+        body.index("Draft the runbook.")
+        < body.index("## Agent notes")
+        < body.index("Thanks.")
+    )
+
+
+def test_record_origin_mismatch_rejected(vault, capsys):
+    code, payload = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "other-origin",
+        "--input", str(FIXTURES / "record_chat.json"),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+def test_cursor_stream_requires_init_session_id(vault, capsys, tmp_path):
+    stream = tmp_path / "no_init.jsonl"
+    stream.write_text(
+        '{"type": "system", "subtype": "status", "session_id": "status-event-id",'
+        ' "timestamp": "2026-11-22T07:59:59Z"}\n'
+        '{"type": "user", "session_id": "user-event-id",'
+        ' "timestamp": "2026-11-22T08:00:01Z",'
+        ' "message": {"content": [{"text": "Hi", "type": "text"}]}}\n'
+        '{"type": "assistant", "session_id": "user-event-id",'
+        ' "timestamp": "2026-11-22T08:00:05Z",'
+        ' "message": {"content": [{"text": "Hello", "type": "text"}]}}\n',
+        encoding="utf-8",
+    )
+    code, payload = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-cli",
+        "--input", str(stream),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+    # --id supplies the identity when the stream has no init event.
+    code, result = _capture(
+        vault,
+        "--kind", "chat",
+        "--origin", "cursor-cli",
+        "--input", str(stream),
+        "--id", "cursor-cli-explicit-001",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["stable_id"] == "cursor-cli-explicit-001"
+    assert result["path"] == (
+        "Sources/Chats/cursor-cli/cursor-cli-explicit-001.md"
+    )

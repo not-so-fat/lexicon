@@ -1,0 +1,5 @@
+{"payload":{"cli_version":"synthetic","cwd":"/tmp/synthetic","id":"thread_synthetic_codex_001","originator":"synthetic","timestamp":"2026-11-21T09:00:00Z"},"timestamp":"2026-11-21T09:00:00Z","type":"session_meta"}
+{"payload":{"content":[{"text":"Explain event loops in one paragraph.","type":"input_text"}],"role":"user","type":"message"},"timestamp":"2026-11-21T09:00:01Z","type":"response_item"}
+{"payload":{"content":[{"text":"An event loop picks ready tasks from a queue and runs them one at a time.","type":"output_text"}],"role":"assistant","type":"message"},"timestamp":"2026-11-21T09:00:04Z","type":"response_item"}
+{"payload":{"content":[{"text":"What about timers?","type":"input_text"}],"role":"user","type":"message"},"timestamp":"2026-11-21T09:01:00Z","type":"response_item"}
+{"payload":{"content":[{"text":"CHANGED: timers enqueue callbacks when their deadline passes.","type":"output_text"}],"role":"assistant","type":"message"},"timestamp":"2026-11-21T09:01:05Z","type":"response_item"}
