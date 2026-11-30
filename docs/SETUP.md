@@ -145,7 +145,7 @@ The default scope returns relevant Synthesis first, then Evidence, and uses Sour
 
 ```bash
 lexicon read Synthesis/Objectives.md
-lexicon read Synthesis/acme.md --heading "Open decisions"
+lexicon read Synthesis/Objectives.md --heading "Active"
 ```
 
 Rebuild the derived index after external edits or Git pulls, and check its freshness without rebuilding:
