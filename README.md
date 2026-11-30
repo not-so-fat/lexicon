@@ -41,13 +41,16 @@ Memory = Knowledge (facts about the world) + Operational insights (how to work, 
 
 ## Key structure
 
-| Tier | Path | Purpose |
+| Layer | Path | Purpose |
 | --- | --- | --- |
 | Sources | `Sources/Chats/`, `Sources/Ideas/`, `Sources/Meetings/`, `Sources/Transcripts/`, `Sources/Clippings/` | Keep raw agent chats, ideas to review, meeting notes, transcripts, and web clippings. |
 | Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
-| Synthesis | `Synthesis/<area>.md` and supporting notes | Maintain the current understanding by area, with links to evidence. The owner reviews important changes. |
+| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
+| Metadata | `Metadata/pending/<id>.json` | Track triage approval items and outcomes in private Git. |
+| Metadata | `Metadata/recap/<area>/YYYY-MM.md` | Track monthly triage recaps by area in private Git. |
+| Metadata | `Metadata/review/YYYY-Www.md` | Track periodic objectives reviews by ISO week in private Git. |
 
-Direction and Objectives move out of the knowledge tiers. Goals and plans express intent and belong in the owner's workflow. Reusable ways of working belong in playbooks. The examples above belong in Synthesis when they describe what we have decided or learned about directions and objectives. Keep the decisions and outcomes themselves as dated Evidence.
+Direction and Objectives are Synthesis notes. The owner reviews them, and edits default to `require_approval`. Metadata supports triage and sits outside the knowledge tiers. The three Metadata paths above are Git-tracked. Per-machine diagnostics and the QMD index live in the local user cache outside the vault.
 
 ## More details
 

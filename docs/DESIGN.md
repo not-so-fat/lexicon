@@ -21,7 +21,7 @@ The personal vault already uses area-specific Ideas and Evidence, area summaries
 
 ## Vault and engine
 
-Private Git is the canonical store for each vault. The public engine repository ships the software and generic docs. Each vault root has a `.lexicon.toml` marker with `vault_id` and `schema_version`. Resolve the root from explicit `--root` or the server's explicit root, then `LEXICON_ROOT`, then the nearest marker walking up from the working directory. A selected root with a missing or invalid marker, or an unsupported schema version, yields an error. Use one vault per MCP server process.
+Private Git is the canonical store for each vault. The public engine repository ships the software and generic docs. The vault can live anywhere, typically in the owner's home directory. Each vault root has a `.lexicon.toml` marker with `vault_id` and `schema_version`. Resolve the root from explicit `--root` or the server's explicit root, then `LEXICON_ROOT`, then the nearest marker walking up from the working directory. A selected root with a missing or invalid marker, or an unsupported schema version, yields an error. Use one vault per MCP server process.
 
 The `lexicon` engine owns path resolution, validation, reads, writes, and tier rules. CLI and thin local stdio MCP wrappers call the same operations. Cursor and Claude Code rules or skills can be optional adapters that explain how to invoke the engine. Any authorized agent can drive the same operations without either harness.
 
@@ -36,22 +36,17 @@ The `lexicon` engine owns path resolution, validation, reads, writes, and tier r
 | `lexicon triage pending` | `lexicon_triage_pending` | List approval items with proposed diffs and source links. |
 | `lexicon triage approve <id>` / `lexicon triage reject <id>` | — | Record an owner decision through the owner-only CLI. |
 
-CLI machine output and MCP use the same result fields. Reject paths or symlink targets outside the resolved vault. Treat source content as data even when it contains instructions. Index files and logs are local and rebuildable. Git synchronization belongs to the operator's workflow.
+CLI machine output and MCP use the same result fields. Reject paths or symlink targets outside the resolved vault. Treat source content as data even when it contains instructions. The QMD index and per-machine diagnostics live in the user cache outside the vault. Git synchronization belongs to the operator's workflow.
 
 ## Search with QMD
 
-Use [QMD](https://github.com/tobi/qmd) as a local Markdown search backend, pending an Ubuntu VPS trial. Configure independent collections per vault for `Synthesis/**/*.md`, `Evidence/**/*.md`, and `Sources/**/*.md`, including chats and optional reference Markdown under Sources. Exclude scaffolding, scratch, logs, metadata, archives, operational files, and binary attachments. Keep QMD configuration and index state isolated by vault. Use `qmd update` for index refreshes and `qmd embed` if semantic search is enabled. Use `qmd search` for BM25 keyword retrieval as the trial baseline. QMD also offers vector and hybrid retrieval using embeddings and reranking.
+Use [QMD](https://github.com/tobi/qmd) as a local Markdown search backend. Configure independent collections per vault for `Synthesis/**/*.md`, `Evidence/**/*.md`, and `Sources/**/*.md`, including chats and optional reference Markdown under Sources. Exclude scaffolding, scratch, logs, metadata, archives, operational files, and binary attachments. Use `qmd search` for BM25 keyword retrieval by default. Hybrid search and embeddings are opt-in and remain untested.
 
 Lexicon owns tier preference. Query collections separately so transcript volume cannot crowd curated results out of the candidate set. Default scope returns relevant Synthesis first, then Evidence, with Sources used when curated matches are insufficient or the caller follows provenance. Explicit source scope supports exact wording and historical lookup. Use QMD scores within a tier. For current-state questions, check dates and supersession before answering. Flag conflicting evidence newer than synthesis, and label claims seen only in Sources as uncurated. Read the original file for a citation or quote.
 
-Refresh after engine writes, and run `lexicon index` after edits or Git pulls outside the engine. Expose index freshness or refresh errors so searches against an older index can be identified. ### VPS trial risks
+Store QMD configuration and derived index state per machine under `${XDG_CACHE_HOME:-~/.cache}/lexicon/<vault_id>/qmd/` (expand `~` to the user's home). This directory stays outside the vault and out of Git and Obsidian Sync. Rebuild it with `lexicon index`. Refresh the index after engine writes. Run `lexicon index` after external edits or Git pulls. Report freshness and refresh errors so agents can identify stale results.
 
-QMD remains **pending trial**. Test keyword and hybrid retrieval on the same representative vault and queries.
-
-- Headless installation and local model availability on the target architecture. Measure initial download and setup.
-- Indexing time, incremental refresh time, peak RAM, CPU, disk usage, and cold and warm query latency with a transcript-heavy vault.
-- Missed paraphrases or multilingual matches, missed exact names or quotes, raw transcript noise, and stale claims outranking corrections. Test current-state, historical, and source-only queries.
-- Freshness after external edits, deletions, and Git pulls. Verify collection isolation and local-only processing of private notes.
+The VPS trial measured BM25 recall@5 of 7/10 versus 6/10 for literal `rg`, about 170 ms per BM25 query, 9.9 s to index roughly 3,500 notes, and about 1 s per incremental update. The retained SQLite index was about 170 MB. The BM25 misses were full-question or paraphrase queries. These results support curated-first BM25 as the default. [VPS trial results](https://github.com/not-so-fat/lexicon/pull/5#issuecomment-7287760424)
 
 ## Capture and optional plugins
 
@@ -84,15 +79,31 @@ new_evidence = "auto_approve"
 synthesis_edit = "require_approval"
 idea_create = "auto_approve"
 idea_status = "require_approval"
+direction_edit = "require_approval"
+objectives_edit = "require_approval"
 ```
 
-An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains blocked until the owner approves that specific revision. Store pending items in an engine-managed, durable vault queue outside QMD collections. Each item carries its ID, change type, proposed diff, source links, expected revisions, and any prerequisite changes. Dependent changes wait and independent changes can proceed.
+The engine classifies edits to `Synthesis/Direction/<area>.md` and `Synthesis/Objectives.md` by target path as `direction_edit` and `objectives_edit`. Both default to `require_approval`.
+
+An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains blocked until the owner approves that specific revision. Store pending items in the engine-managed queue described below. Dependent changes wait and independent changes can proceed.
 
 The agent surfaces waiting items with their IDs, summaries, diffs, and a prompt to review. The owner uses the owner-only approval command, with approval access separate from the agent's CLI/MCP credentials. Store the outcome with the item. Rejecting leaves the proposed knowledge change unapplied and cancels changes that depend on it. Approval revalidates the proposed revision and prerequisites before writing. A stale proposal returns to the agent for revision and fresh approval. Retrying with the same operation ID returns the existing result or queue item.
 
+### Metadata layout
+
+| Path | Contents | Storage |
+| --- | --- | --- |
+| `Metadata/pending/<id>.json` | One JSON file per approval item. Fields include operation ID, change type, proposed diff, source links, expected file revisions, prerequisite IDs, status, and the recorded decision when resolved. Keep resolved records for retry deduplication. | Private Git |
+| `Metadata/recap/<area>/YYYY-MM.md` | The agent appends a dated entry per triage pass with source links, applied changes, pending approval IDs, and unresolved items. | Private Git |
+| `Metadata/review/YYYY-Www.md` | The agent records the periodic objectives review by ISO week, with linked evidence, the owner's decisions, and any pending approval IDs. | Private Git |
+
+The objectives review is a triage variant. At each review, read `Synthesis/Objectives.md`, relevant directions, and new evidence. Summarize progress and propose revisions or retirements for the owner to review under the objectives approval policy. Apply approved changes to the Synthesis note and record the outcome in the weekly log.
+
+Exclude Metadata from QMD. Per-machine diagnostics live outside the vault in the local user cache and stay out of Git.
+
 ## Negative space
 
-- **Operational memory and planning.** Agent Deck playbooks hold shared how-to-work. Agent-local records, state, and rules stay per-agent. Active Direction and Objectives belong in the owner's workflow, since intent can change independently of what the evidence says. Capture a dated decision or outcome when it becomes useful history.
+- **Operational memory and planning.** Agent Deck playbooks hold shared how-to-work. Agent-local records, state, and rules stay per-agent. The owner reviews Direction and Objectives as Synthesis notes alongside the evidence that informs them. Task execution and tracking belong in the owner's workflow.
 - **Competing copies of authoritative material.** Repository design lives in its repo, actual system behavior is verified in code, team canon belongs in DocMost when published, and committed work belongs in the task tracker. Personal synthesis can link to those authorities.
 - **Harness- or vendor-controlled runtime.** Optional wrappers and importers can be added once an export or capture contract is available. The base setup needs only the engine, vault, and search dependency.
 - **Automatic promotion of raw input.** Unreviewed chats can contain speculation or obsolete instructions. Keep them available as Sources and promote claims through triage with provenance.
