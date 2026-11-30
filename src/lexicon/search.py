@@ -232,23 +232,34 @@ def search_vault(vault: Vault, query: str, *, scope: str = "default",
             "index_missing",
             f"search index not found (hint: run `{INDEX_HINT}`)",
         )
+    # When --area is supplied, out-of-area hits must not consume the limit
+    # or suppress the Sources fill. Fetch extra candidates per tier, filter
+    # each tier first, then apply tier ordering, the overall limit, and the
+    # default Sources-fill decision.
+    fetch = MAX_LIMIT if area is not None else limit
     if scope == "default":
-        curated = _run_collection_query(vault, query, "synthesis", limit)
-        curated.extend(_run_collection_query(vault, query, "evidence", limit))
-        curated = curated[:limit]
+        synth = _apply_area(
+            _run_collection_query(vault, query, "synthesis", fetch), area)
+        evid = _apply_area(
+            _run_collection_query(vault, query, "evidence", fetch), area)
+        curated = (synth + evid)[:limit]
         if len(curated) < limit:
             remaining = limit - len(curated)
-            curated.extend(
-                _run_collection_query(vault, query, "sources", remaining))
+            sources_fetch = fetch if area is not None else remaining
+            sources = _apply_area(
+                _run_collection_query(
+                    vault, query, "sources", sources_fetch), area)
+            curated.extend(sources[:remaining])
         results = curated
     elif scope in TIER_ORDER:
-        results = _run_collection_query(vault, query, scope, limit)
+        results = _apply_area(
+            _run_collection_query(vault, query, scope, fetch), area)[:limit]
     else:  # scope == "all"
         results = []
         for tier in TIER_ORDER:
-            results.extend(_run_collection_query(vault, query, tier, limit))
+            results.extend(_apply_area(
+                _run_collection_query(vault, query, tier, fetch), area))
         results = results[:limit]
-    results = _apply_area(results, area)
     freshness = index_mod.compute_freshness(vault)
     return {
         "ok": True,

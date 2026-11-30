@@ -236,6 +236,53 @@ def test_area_filter_uses_path_and_frontmatter(vault, qmd_env, capsys):
         "Evidence/acme/a.md", "Sources/Clippings/misc/note.md"]
 
 
+def test_area_filter_applies_before_limit_and_sources_decision(
+        vault, qmd_env, capsys):
+    # An out-of-area Synthesis hit must not fill --limit 1 and suppress the
+    # Sources query when Sources holds an in-area hit.
+    _write(vault, "Synthesis/bravo.md", "# Bravo\n\nwidgets.\n")
+    _write(vault, "Sources/Chats/x/note.md",
+           "---\narea: acme\n---\n# Note\n\nwidgets.\n")
+    _set_canned(qmd_env, {
+        "synthesis": [_hit("synthesis", "bravo.md", score=9.0, line=3)],
+        "evidence": [],
+        "sources": [_hit("sources", "Chats/x/note.md", score=1.0, line=5)],
+    })
+    code, _ = _run_json(vault, "index", capsys=capsys)
+    assert code == 0
+
+    code, payload = _run_json(
+        vault, "search", "widgets", "--area", "acme", "--limit", "1",
+        capsys=capsys)
+
+    assert code == 0
+    assert [item["path"] for item in payload["results"]] == [
+        "Sources/Chats/x/note.md"]
+    assert "sources" in [_collection_of(entry["argv"])
+                         for entry in _search_calls(qmd_env)]
+
+
+def test_area_filter_overfetches_within_tier(vault, qmd_env, capsys):
+    # Higher-scoring out-of-area hits must not consume QMD's requested count
+    # and hide a lower-scoring in-area hit in the same tier.
+    _write(vault, "Evidence/acme/a.md", "# A\n\nwidgets.\n")
+    _write(vault, "Evidence/bravo/b.md", "# B\n\nwidgets.\n")
+    _set_canned(qmd_env, {
+        "evidence": [_hit("evidence", "bravo/b.md", score=9.0, line=3),
+                      _hit("evidence", "acme/a.md", score=1.0, line=3)],
+    })
+    code, _ = _run_json(vault, "index", capsys=capsys)
+    assert code == 0
+
+    code, payload = _run_json(
+        vault, "search", "widgets", "--scope", "evidence",
+        "--area", "acme", "--limit", "1", capsys=capsys)
+
+    assert code == 0
+    assert [item["path"] for item in payload["results"]] == [
+        "Evidence/acme/a.md"]
+
+
 def test_hit_details_date_heading_and_dropped_files(vault, qmd_env, capsys):
     _write(vault, "Evidence/acme/note.md",
            "---\ndate: 2025-02-02\n---\n# Top\n\n## Sub\n\n"
