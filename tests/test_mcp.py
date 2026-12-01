@@ -34,6 +34,8 @@ EXPECTED_TOOLS = (
     "lexicon_triage_queue",
     "lexicon_triage_submit",
     "lexicon_triage_pending",
+    "lexicon_template_list",
+    "lexicon_template_get",
 )
 
 VOLATILE_KEYS = frozenset({
@@ -190,7 +192,7 @@ def _assert_parity(cli_result: dict, mcp_result: dict) -> None:
 # ------------------------------------------------------------- protocol ---
 
 
-def test_initialize_then_tools_list_returns_exactly_nine(mcp_env: dict):
+def test_initialize_then_tools_list_returns_exactly_eleven(mcp_env: dict):
     root = mcp_env["tmp"] / "v"
     _init_vault(root)
     client = McpClient(root)
@@ -601,5 +603,59 @@ def test_parity_triage_pending(mcp_env: dict):
         assert code == 0
         _assert_parity(cli_all,
                        client.call("lexicon_triage_pending", {"all": True}))
+    finally:
+        client.close()
+
+
+def test_parity_template_list(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        cli_result, code = run_cli(root, "template", "--list")
+        assert code == 0
+        assert [entry["kind"] for entry in cli_result["templates"]] == [
+            "clipping", "decision", "idea", "lens", "meeting",
+            "resources", "synthesis",
+        ]
+        _assert_parity(cli_result, client.call("lexicon_template_list", {}))
+    finally:
+        client.close()
+
+
+def test_parity_template_get(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind in ("clipping", "decision", "idea", "lens", "meeting",
+                     "resources", "synthesis"):
+            cli_result, code = run_cli(root, "template", kind)
+            assert code == 0
+            _assert_parity(cli_result, client.call(
+                "lexicon_template_get", {"kind": kind}))
+    finally:
+        client.close()
+
+
+def test_template_get_unknown_kind_is_error(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        result = client.call("lexicon_template_get", {"kind": "nope"})
+        assert result["isError"] is True
+        error = result["structuredContent"]["error"]
+        assert error["code"] == "unknown_template"
+        for kind in ("clipping", "decision", "idea", "lens", "meeting",
+                     "resources", "synthesis"):
+            assert kind in error["message"]
+        missing = client.call("lexicon_template_get", {})
+        assert missing["isError"] is True
+        assert missing["structuredContent"]["error"]["code"] == \
+            "invalid_params"
     finally:
         client.close()

@@ -113,6 +113,36 @@ def test_init_repairs_missing_paths_only(vault, capsys):
     assert (vault / ".lexicon.toml").read_bytes() == marker_before
 
 
+def test_init_writes_no_note_templates(tmp_path, monkeypatch, capsys):
+    """Note templates are served by ``lexicon template``, never copied."""
+    from importlib import resources
+
+    from lexicon.note_templates import KINDS
+
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    target = tmp_path / "v"
+    assert main(["init", str(target)]) == 0
+    capsys.readouterr()
+
+    assert not (target / ".cursor").exists()
+    assert not (target / "Templates").exists()
+
+    packaged = {
+        (resources.files("lexicon") / "templates" / "notes"
+         / f"{kind}.md").read_text(encoding="utf-8")
+        for kind in KINDS
+    }
+    for path in sorted(target.rglob("*")):
+        rel = str(path.relative_to(target))
+        assert "_template.md" not in rel, rel
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            assert text not in packaged, rel
+
+
 def test_python_m_module_matches_lexicon_script(tmp_path, monkeypatch):
     """``python3 -m lexicon`` stays equivalent to the installed script."""
     cache = tmp_path / "cache"
