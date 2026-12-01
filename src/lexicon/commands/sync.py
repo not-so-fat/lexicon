@@ -68,6 +68,69 @@ def lexicon_argv(vault) -> list[str]:
     return [*base, "--root", str(vault.root), "sync"]
 
 
+def timer_path(home: Path | str, argv: list[str] | None = None) -> str:
+    """Build the PATH recorded in timer units at install time.
+
+    Order: the parent directory of the ``lexicon`` executable (the path
+    used in ``argv``, not symlink-resolved; for the ``python -m lexicon``
+    fallback the directory of ``sys.executable``), then the parent
+    directories of ``qmd`` and ``node`` when found, followed by the
+    default ``$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin``
+    with ``$HOME`` expanded to the absolute home directory. Duplicates are
+    removed (first occurrence wins) and empty entries are dropped. Missing
+    ``qmd``/``node`` is not an error.
+    """
+    home_abs = os.path.abspath(os.fspath(home))
+    parts: list[str] = []
+    if argv:
+        first = argv[0] if argv else ""
+        if first:
+            directory = os.path.dirname(first)
+            if directory:
+                if not os.path.isabs(directory):
+                    directory = os.path.abspath(directory)
+                parts.append(directory)
+    else:
+        exe = shutil.which("lexicon")
+        if exe:
+            directory = os.path.dirname(os.path.abspath(exe))
+        else:
+            directory = os.path.dirname(os.path.abspath(sys.executable))
+        if directory:
+            parts.append(directory)
+    for name in ("qmd", "node"):
+        found = shutil.which(name)
+        if found:
+            directory = os.path.dirname(os.path.abspath(found))
+            if directory:
+                parts.append(directory)
+    parts.extend(
+        [
+            os.path.join(home_abs, ".local", "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ]
+    )
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for part in parts:
+        if not part or part in seen:
+            continue
+        seen.add(part)
+        ordered.append(part)
+    return ":".join(ordered)
+
+
+def _systemd_path_line(path: str) -> str:
+    """Render ``Environment=PATH=...``, quoting only when needed."""
+    if any(ch in path for ch in (" ", "\t", "\n", '"', "'", "\\")):
+        escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+        return f'Environment="PATH={escaped}"'
+    return f"Environment=PATH={path}"
+
+
 def systemd_unit_name(vault_id: str) -> str:
     return f"lexicon-sync-{vault_id}"
 
@@ -78,13 +141,18 @@ def systemd_paths(home: Path, vault_id: str) -> tuple[Path, Path]:
     return directory / f"{unit}.service", directory / f"{unit}.timer"
 
 
-def render_systemd_service(vault, argv: list[str]) -> str:
+def render_systemd_service(
+    vault, argv: list[str], path: str | None = None
+) -> str:
+    if path is None:
+        path = timer_path(Path.home(), argv)
     return (
         "[Unit]\n"
         f"Description=Lexicon vault sync ({vault.vault_id})\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
+        f"{_systemd_path_line(path)}\n"
         f"ExecStart={shlex.join(argv)}\n"
     )
 
@@ -113,7 +181,11 @@ def launchd_path(home: Path, vault_id: str) -> Path:
     return home / "Library" / "LaunchAgents" / f"{launchd_label(vault_id)}.plist"
 
 
-def render_launchd_plist(vault, argv: list[str]) -> str:
+def render_launchd_plist(
+    vault, argv: list[str], path: str | None = None
+) -> str:
+    if path is None:
+        path = timer_path(Path.home(), argv)
     seconds = vault.config.sync_interval_minutes * 60
     log = _xml_escape(str(vault.cache_dir / "sync.log"))
     args_xml = "\n".join(f"        <string>{_xml_escape(arg)}</string>" for arg in argv)
@@ -129,6 +201,11 @@ def render_launchd_plist(vault, argv: list[str]) -> str:
         "    <array>\n"
         f"{args_xml}\n"
         "    </array>\n"
+        "    <key>EnvironmentVariables</key>\n"
+        "    <dict>\n"
+        "        <key>PATH</key>\n"
+        f"        <string>{_xml_escape(path)}</string>\n"
+        "    </dict>\n"
         "    <key>StartInterval</key>\n"
         f"    <integer>{seconds}</integer>\n"
         "    <key>RunAtLoad</key>\n"
@@ -146,14 +223,15 @@ def _timer_files(vault, platform: str) -> dict[str, str]:
     """Return ``{path: content}`` for every file the platform manages."""
     home = Path.home()
     argv = lexicon_argv(vault)
+    path = timer_path(home, argv)
     if platform == "systemd":
-        service_path, timer_path = systemd_paths(home, vault.vault_id)
+        service_path, timer = systemd_paths(home, vault.vault_id)
         return {
-            str(service_path): render_systemd_service(vault, argv),
-            str(timer_path): render_systemd_timer(vault),
+            str(service_path): render_systemd_service(vault, argv, path),
+            str(timer): render_systemd_timer(vault),
         }
     plist = launchd_path(home, vault.vault_id)
-    return {str(plist): render_launchd_plist(vault, argv)}
+    return {str(plist): render_launchd_plist(vault, argv, path)}
 
 
 def _run_step(argv: list[str]) -> subprocess.CompletedProcess:
@@ -215,6 +293,9 @@ def install_timer(vault, platform: str, dry_run: bool, enable: bool) -> dict:
             }
     else:
         (plist,) = files
+        # Unload any existing job so re-install is idempotent; ignore failure
+        # when nothing is loaded.
+        _run_step(["launchctl", "bootout", f"gui/{os.getuid()}", plist])
         boot = _run_step(["launchctl", "bootstrap", f"gui/{os.getuid()}", plist])
         if boot.returncode != 0:
             detail = boot.stderr.strip() or boot.stdout.strip()
