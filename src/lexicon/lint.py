@@ -15,6 +15,8 @@ The tier IS the directory, so every check routes by path:
                 carry their required sections and fit the lens cap.
   Synthesis/Objectives.md — cap, WIG, required fields, area link, and every
                 ``Evidence:`` path exists.
+  Synthesis/**/*.evidence.md — append-only evidence logs: link checks only,
+                no area-summary or direction rules.
 
 Plus, on every linted note: ``unresolved_link`` (a ``[[wikilink]]`` or
 relative Markdown link that resolves to no file) and, on area synthesis
@@ -792,6 +794,10 @@ def _route(rel: str) -> str:
     if top == "Evidence":
         return "evidence"
     if top == "Synthesis":
+        if rel.startswith("Synthesis/") and rel.endswith(".evidence.md"):
+            # Append-only evidence logs (e.g. Synthesis/Objectives.evidence.md):
+            # link checks only, no area-summary or direction rules.
+            return "synthesis_evidence_log"
         if rel == "Synthesis/Objectives.md":
             return "objectives"
         if len(parts) > 1 and parts[1] == "Direction":
@@ -846,7 +852,8 @@ def _lint_content(vault: Vault, rel: str, text: str, index: _LinkIndex) -> list[
         issues.extend(_lint_lens(vault, rel, text))
     elif route == "objectives":
         issues.extend(_lint_objectives(vault, rel, text))
-    # "light" (people/partners) and "other" carry no schema rules.
+    # "light" (people/partners), "synthesis_evidence_log" and "other" carry
+    # no schema rules — link and legacy checks above still apply.
 
     if _is_legacy_rel(rel):
         issues.append(
