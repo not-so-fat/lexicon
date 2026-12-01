@@ -21,7 +21,7 @@ Read top-down for current-state questions: Synthesis first, then Evidence, then 
 
 ## Sources (append-only)
 
-Sources are write-once captures. `lexicon capture` files chats under `Sources/Chats/<origin>/` and transcripts under `Sources/Transcripts/<origin>/`, deduplicated by origin, stable ID, and content hash. Ideas awaiting triage live under `Sources/Ideas/<area>/`; meeting notes under `Sources/Meetings/`; saved pages under `Sources/Clippings/`. Start hand-written ones from `lexicon template idea`, `lexicon template meeting`, and `lexicon template clipping`. Never edit a captured file to change its meaning — add a new file or revision so triage can trace every claim back to its origin.
+Sources are write-once captures. `lexicon capture` files chats under `Sources/Chats/<origin>/` and transcripts under `Sources/Transcripts/<Folder>/` (`fireflies` → `Fireflies/<account>/`, `hidock` → `HiDock/`, `manual` → `Manual/`, any other origin keeps its name), deduplicated by origin, stable ID, and content hash. Pass `--account <slug>` (or a record `account`) to file a transcript under `<Folder>/<account>/`. Ideas awaiting triage live under `Sources/Ideas/<area>/`; meeting notes under `Sources/Meetings/`; saved pages under `Sources/Clippings/`. Start hand-written ones from `lexicon template idea`, `lexicon template meeting`, and `lexicon template clipping`. Never edit a captured file to change its meaning — add a new file or revision so triage can trace every claim back to its origin.
 
 Every source note carries YAML frontmatter and a date (a `date:`, `created:`, or `published:` key, or a `YYYY-MM-DD` filename prefix).
 

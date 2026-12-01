@@ -31,7 +31,7 @@ Each recording becomes one record::
 
 `stable_id` is the recording signature from the organizer frontmatter when
 present, else a hash of the file name. Notes land under
-`Sources/Transcripts/hidock/`; rerunning dedupes through the engine.
+`Sources/Transcripts/HiDock/`; rerunning dedupes through the engine.
 
 Stdlib only.
 """

@@ -48,7 +48,7 @@ def _organizer(tmp_path: Path) -> Path:
 
 
 def _note_paths(vault: Path) -> list[Path]:
-    base = vault / "Sources" / "Transcripts" / "hidock"
+    base = vault / "Sources" / "Transcripts" / "HiDock"
     if not base.is_dir():
         return []
     return sorted(base.glob("*.md"))
@@ -100,11 +100,11 @@ def test_capture_dir_into_temp_vault_and_rerun_dedupes(vault, tmp_path, capsys):
     code = hd.main(["capture-dir", str(out), "--root", str(vault)])
     assert code == 0
     first_out = capsys.readouterr().out
-    assert "created Sources/Transcripts/hidock/sig-meeting-001.md" in first_out
+    assert "created Sources/Transcripts/HiDock/sig-meeting-001.md" in first_out
 
     notes = _note_paths(vault)
     assert len(notes) == 2
-    text = (vault / "Sources/Transcripts/hidock/sig-meeting-001.md").read_text(
+    text = (vault / "Sources/Transcripts/HiDock/sig-meeting-001.md").read_text(
         encoding="utf-8"
     )
     from lexicon.capture.store import parse_frontmatter
@@ -121,9 +121,10 @@ def test_capture_dir_into_temp_vault_and_rerun_dedupes(vault, tmp_path, capsys):
     rerun = hd.main(["capture-dir", str(out), "--root", str(vault)])
     assert rerun == 0
     second_out = capsys.readouterr().out
-    assert "exists Sources/Transcripts/hidock/sig-meeting-001.md" in second_out
+    assert "exists Sources/Transcripts/HiDock/sig-meeting-001.md" in second_out
     assert "created " not in second_out
     assert {p.name: p.read_bytes() for p in _note_paths(vault)} == before
+    assert not (vault / "Sources/Transcripts/hidock").exists()
 
 
 def test_lexicon_root_honored_without_flag(vault, tmp_path, capsys, monkeypatch):
@@ -134,7 +135,7 @@ def test_lexicon_root_honored_without_flag(vault, tmp_path, capsys, monkeypatch)
     )
     monkeypatch.setenv("LEXICON_ROOT", str(vault))
     assert hd.main(["capture-dir", str(out)]) == 0
-    assert (vault / "Sources/Transcripts/hidock/sig-meeting-001.md").is_file()
+    assert (vault / "Sources/Transcripts/HiDock/sig-meeting-001.md").is_file()
 
 
 def test_run_uses_temp_output_then_exports_and_captures(
@@ -167,7 +168,7 @@ def test_run_uses_temp_output_then_exports_and_captures(
     code = hd.main(["run", "--root", str(vault)])
     assert code == 0
     out = capsys.readouterr().out
-    assert "created Sources/Transcripts/hidock/sig-stub-001.md" in out
+    assert "created Sources/Transcripts/HiDock/sig-stub-001.md" in out
     # The organizer wrote to a temp dir, not its configured output.
     assert not real_output.exists()
 

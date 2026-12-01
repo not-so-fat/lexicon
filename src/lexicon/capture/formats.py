@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from lexicon.errors import LexiconError
 
 ORIGIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 @dataclass
@@ -36,6 +37,7 @@ class ParsedTranscript:
     area: str | None = None
     created: str | None = None
     origin: str | None = None
+    account: str | None = None
 
 
 def _invalid(message: str) -> LexiconError:
@@ -109,6 +111,8 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
     area = _opt_str(data.get("area"))
 
     if expected_kind == "chat":
+        if data.get("account") is not None:
+            raise _invalid("record field 'account' only supports --kind transcript")
         turns_raw = data.get("turns")
         if not isinstance(turns_raw, list) or not turns_raw:
             raise _invalid("record field 'turns' must be a non-empty list")
@@ -146,6 +150,13 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
     if not isinstance(body, str) or not body.strip():
         raise _invalid("record field 'body' is required")
     created = _date_of(data.get("timestamp"))
+    raw_account = data.get("account")
+    if raw_account is None:
+        account = None
+    elif not isinstance(raw_account, str) or not ACCOUNT_RE.fullmatch(raw_account):
+        raise _invalid(f"record field 'account' is invalid: {raw_account!r}")
+    else:
+        account = raw_account
     return ParsedTranscript(
         body=body,
         stable_id=stable_id,
@@ -153,6 +164,7 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         area=area,
         created=created,
         origin=record_origin,
+        account=account,
     )
 
 

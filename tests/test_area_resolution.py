@@ -30,7 +30,8 @@ def _capture(vault: Path, *args: str, capsys) -> dict:
 
 def test_area_of_ignores_chat_and_transcript_origins(open_vault: Vault):
     assert open_vault.area_of("Sources/Chats/claude-code/x.md") is None
-    assert open_vault.area_of("Sources/Transcripts/manual/y.md") is None
+    assert open_vault.area_of("Sources/Transcripts/Fireflies/kite/x.md") is None
+    assert open_vault.area_of("Sources/Transcripts/Manual/y.md") is None
 
 
 def test_area_of_keeps_other_source_kinds(open_vault: Vault):

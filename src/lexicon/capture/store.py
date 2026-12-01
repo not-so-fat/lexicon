@@ -7,6 +7,14 @@ import re
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
+# Transcript origin -> vault folder. Explicit mapping only; any other origin
+# keeps its origin string as the folder name. Chats are unchanged.
+TRANSCRIPT_ORIGIN_DIRS = {
+    "fireflies": "Fireflies",
+    "hidock": "HiDock",
+    "manual": "Manual",
+}
+
 
 def safe_id(stable_id: str) -> str:
     """Map a stable ID to a filename stem."""
@@ -18,6 +26,15 @@ def safe_id(stable_id: str) -> str:
 
 def tier_dir(kind: str) -> str:
     return "Sources/Chats" if kind == "chat" else "Sources/Transcripts"
+
+
+def transcript_dir(origin: str, account: str | None = None) -> str:
+    """Destination dir for a transcript: ``Sources/Transcripts/<Folder>[/<account>]``."""
+    folder = TRANSCRIPT_ORIGIN_DIRS.get(origin, origin)
+    base = f"{tier_dir('transcript')}/{folder}"
+    if account:
+        return f"{base}/{account}"
+    return base
 
 
 def quote(value: str) -> str:

@@ -87,8 +87,12 @@ CASES = [
 
 @pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
 def test_capture_lifecycle_creates_dedupes_revises(vault, capsys, case):
-    tier = "Chats" if case["kind"] == "chat" else "Transcripts"
-    expected = f"Sources/{tier}/{case['origin']}/{case['stable_id']}.md"
+    if case["kind"] == "chat":
+        expected = f"Sources/Chats/{case['origin']}/{case['stable_id']}.md"
+    else:
+        folder = {"fireflies": "Fireflies", "hidock": "HiDock",
+                  "manual": "Manual"}.get(case["origin"], case["origin"])
+        expected = f"Sources/Transcripts/{folder}/{case['stable_id']}.md"
     base_args = [
         "--kind", case["kind"],
         "--origin", case["origin"],
@@ -400,7 +404,7 @@ def test_capture_reads_stdin(vault, capsys, monkeypatch):
     )
     assert code == 0
     assert result["path"] == (
-        "Sources/Transcripts/manual/transcript-synthetic-001.md"
+        "Sources/Transcripts/Manual/transcript-synthetic-001.md"
     )
 
 
@@ -568,3 +572,170 @@ def test_cursor_stream_requires_init_session_id(vault, capsys, tmp_path):
     assert result["path"] == (
         "Sources/Chats/cursor-cli/cursor-cli-explicit-001.md"
     )
+
+
+@pytest.mark.parametrize(
+    "origin,folder",
+    [
+        ("fireflies", "Fireflies"),
+        ("hidock", "HiDock"),
+        ("manual", "Manual"),
+        ("otter", "otter"),
+    ],
+)
+def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folder):
+    record = {
+        "kind": "transcript",
+        "origin": origin,
+        "stable_id": f"map-{origin}-001",
+        "title": f"Mapping {origin}",
+        "body": f"# Mapping {origin}\n\nSynthetic body.\n",
+    }
+    path = tmp_path / f"{origin}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, result = _capture(
+        vault,
+        "--kind", "transcript",
+        "--origin", origin,
+        "--input", str(path),
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == (
+        f"Sources/Transcripts/{folder}/map-{origin}-001.md"
+    )
+    assert (vault / result["path"]).is_file()
+    for lower in ("fireflies", "hidock", "manual"):
+        assert not (vault / "Sources/Transcripts" / lower).exists()
+
+
+def test_transcript_account_from_record_cli_and_precedence(
+    vault, capsys, tmp_path
+):
+    def _write(name, origin, stable_id, account=None):
+        record = {
+            "kind": "transcript",
+            "origin": origin,
+            "stable_id": stable_id,
+            "title": stable_id,
+            "body": f"# {stable_id}\n\nSynthetic.\n",
+        }
+        if account is not None:
+            record["account"] = account
+        path = tmp_path / name
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return path
+
+    # Record account alone.
+    rec = _write("rec.json", "fireflies", "acct-rec-001", account="recacct")
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--input", str(rec), capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == (
+        "Sources/Transcripts/Fireflies/recacct/acct-rec-001.md"
+    )
+
+    # CLI --account alone.
+    cli = _write("cli.json", "fireflies", "acct-cli-001")
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--account", "kite", "--input", str(cli), capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == (
+        "Sources/Transcripts/Fireflies/kite/acct-cli-001.md"
+    )
+
+    # CLI wins over the record field.
+    both = _write("both.json", "fireflies", "acct-both-001", account="recacct")
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--account", "cliacct", "--input", str(both), capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == (
+        "Sources/Transcripts/Fireflies/cliacct/acct-both-001.md"
+    )
+
+
+def test_transcript_account_invalid_slug_rejected(vault, capsys, tmp_path):
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "acct-bad-001",
+        "title": "Bad account",
+        "body": "# Bad\n\nSynthetic.\n",
+    }
+    path = tmp_path / "ok.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, payload = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--account", "../x", "--input", str(path), capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+    bad_rec = dict(record, stable_id="acct-bad-002", account="../x")
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps(bad_rec), encoding="utf-8")
+    code, payload = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--input", str(bad_path), capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+def test_account_with_chat_rejected(vault, capsys):
+    code, payload = _capture(
+        vault, "--kind", "chat", "--origin", "manual",
+        "--account", "kite",
+        "--input", str(FIXTURES / "record_chat.json"),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "ff-acct-001",
+        "title": "Accounted meeting",
+        "body": "# Accounted meeting\n\nFirst version.\n",
+    }
+    path = tmp_path / "ff.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    args = [
+        "--kind", "transcript", "--origin", "fireflies",
+        "--account", "kite", "--input", str(path),
+    ]
+    code, first = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    expected = "Sources/Transcripts/Fireflies/kite/ff-acct-001.md"
+    assert first["path"] == expected
+    assert first["created"] is True
+    before = (vault / expected).read_bytes()
+
+    code, second = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert second["path"] == expected
+    assert second["created"] is False
+    assert (vault / expected).read_bytes() == before
+
+    changed = dict(record, body="# Accounted meeting\n\nSecond version.\n")
+    changed_path = tmp_path / "ff_changed.json"
+    changed_path.write_text(json.dumps(changed), encoding="utf-8")
+    code, rev2 = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--account", "kite", "--input", str(changed_path), capsys=capsys,
+    )
+    assert code == 0
+    assert rev2["path"] == (
+        "Sources/Transcripts/Fireflies/kite/ff-acct-001.r2.md"
+    )
+    assert rev2["revision"] == 2
+    assert rev2["revision_of"] == expected
