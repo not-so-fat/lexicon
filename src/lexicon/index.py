@@ -19,9 +19,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon.errors import LexiconError
+from lexicon.qmd_pin import QMD_VERSION
 
 QMD_BIN_ENV_VAR = "LEXICON_QMD_BIN"
-QMD_INSTALL_HINT = "npm install -g @tobilu/qmd@2.9.0"
+QMD_INSTALL_HINT = f"npm install -g @tobilu/qmd@{QMD_VERSION}"
 QMD_DIR_NAME = "qmd"
 INDEX_YML_NAME = "index.yml"
 INDEX_DB_NAME = "index.sqlite"

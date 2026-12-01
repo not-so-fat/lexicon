@@ -13,6 +13,10 @@ from lexicon.errors import LexiconError
 
 ROOT_ENV_VAR = "LEXICON_ROOT"
 
+USER_CONFIG_DIR_NAME = "lexicon"
+USER_CONFIG_FILE_NAME = "config.toml"
+DEFAULT_ROOT_KEY = "default_root"
+
 _TIERS = {
     "Sources": "sources",
     "Evidence": "evidence",
@@ -32,6 +36,79 @@ _FRONTMATTER_SCAN_CAP = 1000
 def _default_cache_base() -> Path:
     raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
     return Path(raw).expanduser()
+
+
+def user_config_path() -> Path:
+    """Return ``${XDG_CONFIG_HOME:-~/.config}/lexicon/config.toml``."""
+    raw = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return Path(raw).expanduser() / USER_CONFIG_DIR_NAME / USER_CONFIG_FILE_NAME
+
+
+def read_default_root() -> str | None:
+    """Return the recorded ``default_root``, or ``None`` when unusable.
+
+    Never raises: a missing file, invalid TOML, or a non-string value
+    all yield ``None``.
+    """
+    path = user_config_path()
+    if not path.is_file():
+        return None
+    try:
+        import tomllib
+
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get(DEFAULT_ROOT_KEY)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
+
+
+def _toml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def write_default_root(root: str | Path) -> tuple[Path, bool]:
+    """Record ``default_root`` in the user config.
+
+    Returns ``(path, changed)``; ``changed`` is False when the file
+    already recorded the same absolute path. Preserves unrelated lines.
+    """
+    target = Path(os.path.abspath(root))
+    path = user_config_path()
+    desired = f"{DEFAULT_ROOT_KEY} = {_toml_quote(str(target))}\n"
+    if path.is_file():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        else:
+            if read_default_root() == str(target):
+                return path, False
+            lines = text.splitlines(keepends=True)
+            replaced = False
+            for pos, line in enumerate(lines):
+                stripped = line.lstrip()
+                if stripped.startswith(f"{DEFAULT_ROOT_KEY}"):
+                    rest = stripped[len(DEFAULT_ROOT_KEY):].lstrip()
+                    if rest.startswith("="):
+                        lines[pos] = desired
+                        replaced = True
+                        break
+            if replaced:
+                path.write_text("".join(lines), encoding="utf-8")
+                return path, True
+            suffix = "" if not text or text.endswith("\n") else "\n"
+            path.write_text(f"{text}{suffix}{desired}", encoding="utf-8")
+            return path, True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(desired, encoding="utf-8")
+    return path, True
 
 
 def _read_frontmatter_area(path: Path) -> str | None:
@@ -187,7 +264,7 @@ class Vault:
 
     @staticmethod
     def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = None) -> Vault:
-        """Resolve the vault root: explicit, ``LEXICON_ROOT``, then walk-up."""
+        """Resolve the vault root: explicit, ``LEXICON_ROOT``, walk-up, default."""
         return resolve_root(explicit=explicit, cwd=cwd)
 
 
@@ -203,10 +280,12 @@ def _walk_up(start: Path) -> Path | None:
 
 
 def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = None) -> Vault:
-    """Resolve the vault from ``--root``, ``LEXICON_ROOT``, or walk-up.
+    """Resolve the vault from ``--root``, ``LEXICON_ROOT``, walk-up, default.
 
-    A selected root without a marker, or no marker found at all, raises
-    ``root_not_found``. An invalid marker raises ``invalid_marker``.
+    Falls back last to ``default_root`` in the user config recorded by
+    ``lexicon setup``. A selected root without a marker, or no marker
+    found at all, raises ``root_not_found``. An invalid marker raises
+    ``invalid_marker``.
     """
     if explicit is not None:
         return Vault(explicit)
@@ -215,6 +294,9 @@ def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = No
         return Vault(from_env)
     base = Path(os.path.abspath(cwd if cwd is not None else os.getcwd()))
     found = _walk_up(base)
-    if found is None:
-        raise LexiconError("root_not_found", f"no {MARKER_NAME} found above {base}")
-    return Vault(found)
+    if found is not None:
+        return Vault(found)
+    default = read_default_root()
+    if default:
+        return Vault(default)
+    raise LexiconError("root_not_found", f"no {MARKER_NAME} found above {base}")
