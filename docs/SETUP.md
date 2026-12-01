@@ -68,6 +68,8 @@ lexicon sync install-timer
 
 The timer runs `lexicon sync` every few minutes (see `sync.interval_minutes` in `.lexicon.toml`, default 3) through a systemd user timer on Linux or launchd on macOS, whether or not any editor is open. Preview the timer files without writing them with `lexicon sync install-timer --dry-run`.
 
+The installed timer records a PATH at install time: the directories containing `lexicon`, `qmd` and `node` (when found) followed by `~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, deduplicated. After installing or moving `qmd` or `node`, re-run `lexicon sync install-timer` to refresh the recorded PATH. A hand-made PATH drop-in (such as a systemd `path.conf` override) is no longer needed.
+
 Check the vault identity and approval policy at any time:
 
 ```bash
