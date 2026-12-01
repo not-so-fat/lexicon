@@ -3,15 +3,40 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lexicon"
-version = "0.1.0"
+name = "lexicon-kb"
+dynamic = ["version"]
 description = "Lexicon engine: local Markdown knowledge base for agents"
 readme = "README.md"
 requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "not-so-fat"}]
+keywords = ["knowledge-base", "markdown", "agents", "notes", "search"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Documentation",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/not-so-fat/lexicon"
+Repository = "https://github.com/not-so-fat/lexicon"
+Changelog = "https://github.com/not-so-fat/lexicon/blob/main/CHANGELOG.md"
 
 [project.scripts]
 lexicon = "lexicon.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "lexicon.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
