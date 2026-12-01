@@ -9,6 +9,7 @@ import pkgutil
 import sys
 
 import lexicon.commands
+from lexicon import __version__
 from lexicon.errors import LexiconError
 
 
@@ -31,6 +32,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     )
     parser.add_argument("--root", metavar="PATH", default=None, help="Vault root (explicit).")
     parser.add_argument("--json", action="store_true", help="Print the machine-readable result.")
+    parser.add_argument(
+        "--version", action="version", version=f"lexicon {__version__}"
+    )
     subparsers = parser.add_subparsers(dest="command", metavar="command")
     subparsers.required = True
     modules = _discover(subparsers)

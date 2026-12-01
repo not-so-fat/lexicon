@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-01
+
+First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
+PyPI (console script `lexicon`, import package `lexicon`), with single-sourced
+version `0.1.0`, `lexicon --version`, and a tag-triggered release pipeline.
+
+### Added
+
+- Capture agent chats into write-once `Sources/Chats/` notes: Claude Code
+  transcripts, Codex rollouts, and Cursor exports or CLI streams, plus
+  transcript records filed under `Sources/Transcripts/` by origin
+  (`Fireflies/<account>`, `HiDock`, `Manual`), all deduplicated by origin,
+  stable ID, and content hash.
+- Search with curated-first ranking over per-tier QMD BM25 collections
+  (`lexicon search`, `lexicon index`), with the QMD configuration and index
+  kept per machine outside the vault.
+- Triage queue and plan submission with per-change-type approval policy
+  (`lexicon triage queue|submit`), owner-only approval (`pending`, `approve`,
+  `reject`), monthly recaps, and idea lifecycle support.
+- Sync through private Git (`lexicon sync`: commit, pull with rebase, push),
+  serialized engine writes, and systemd/launchd timer installers that record
+  the install-time PATH.
+- MCP server (`lexicon mcp`): a thin stdio layer over engine operations with
+  search, read, capture, lint, sync, index, and triage tools; approval stays
+  on the owner-only CLI.
+- Vault lint (`lexicon lint`) with provenance and link checks, append-only
+  evidence-log handling, and warnings for engine artefacts inside a vault.
+- Packaged note templates (`lexicon template`, seven kinds) served by the
+  engine and never copied into the vault.
