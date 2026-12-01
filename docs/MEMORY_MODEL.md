@@ -21,7 +21,7 @@ Read top-down for current-state questions: Synthesis first, then Evidence, then 
 
 ## Sources (append-only)
 
-Sources are write-once captures. `lexicon capture` files chats under `Sources/Chats/<origin>/` and transcripts under `Sources/Transcripts/<origin>/`, deduplicated by origin, stable ID, and content hash. Ideas awaiting triage live under `Sources/Ideas/<area>/`; meeting notes under `Sources/Meetings/`; saved pages under `Sources/Clippings/`. Never edit a captured file to change its meaning — add a new file or revision so triage can trace every claim back to its origin.
+Sources are write-once captures. `lexicon capture` files chats under `Sources/Chats/<origin>/` and transcripts under `Sources/Transcripts/<origin>/`, deduplicated by origin, stable ID, and content hash. Ideas awaiting triage live under `Sources/Ideas/<area>/`; meeting notes under `Sources/Meetings/`; saved pages under `Sources/Clippings/`. Start hand-written ones from `lexicon template idea`, `lexicon template meeting`, and `lexicon template clipping`. Never edit a captured file to change its meaning — add a new file or revision so triage can trace every claim back to its origin.
 
 Every source note carries YAML frontmatter and a date (a `date:`, `created:`, or `published:` key, or a `YYYY-MM-DD` filename prefix).
 
@@ -36,15 +36,16 @@ Evidence files under `Evidence/<area>/` hold dated one-line statements, each cit
 
 ## Synthesis
 
-Each `Synthesis/<area>.md` note states what the evidence adds up to for one area. Triage rewrites it wholesale and stamps a `synthesized:` date in frontmatter on every rewrite. The note fits the synthesis cap ([lint] `synthesis_cap`, default 120 lines), links to evidence or sources, and uses only the allowed `## ` sections: People, Open decisions, Open hypotheses, and Direction candidates. Direction candidates are the only channel from triage into Direction and Objectives: triage proposes them, and only the objectives review promotes them.
+Each `Synthesis/<area>.md` note states what the evidence adds up to for one area. Start a new one from `lexicon template synthesis`. Triage rewrites it wholesale and stamps a `synthesized:` date in frontmatter on every rewrite. The note fits the synthesis cap ([lint] `synthesis_cap`, default 120 lines), links to evidence or sources, and uses only the allowed `## ` sections: People, Open decisions, Open hypotheses, and Direction candidates. Direction candidates are the only channel from triage into Direction and Objectives: triage proposes them, and only the objectives review promotes them.
 
 Supporting notes:
 
 - `Synthesis/Direction/<area>.md` states where you want the area to go: exactly the `## Purpose`, `## Principles`, and `## Standards` sections, with one-line ID'd dated items, a `direction_updated:` stamp, and the direction cap ([lint] `direction_cap`, default 60 lines). See [OBJECTIVES.md](OBJECTIVES.md) for the sections and the membership test.
-- `Synthesis/Direction/Lenses/` holds runnable protocols, each with `## When to run this`, `## Process`, and `## Failure-mode guards` sections under the lens cap ([lint] `lens_cap`, default 220 lines). A one-line Standard points at the lens; the lens carries the procedure.
+- `Synthesis/Direction/Lenses/` holds runnable protocols, each with `## When to run this`, `## Process`, and `## Failure-mode guards` sections under the lens cap ([lint] `lens_cap`, default 220 lines). A one-line Standard points at the lens; the lens carries the procedure. Start one from `lexicon template lens`.
 - `Synthesis/Objectives.md` holds the current objectives across areas under `## Active`, at most the objectives cap ([lint] `objectives_cap`, default 5) with exactly one `[WIG]`. See [OBJECTIVES.md](OBJECTIVES.md) for the schema and review.
 - `Synthesis/Objectives.evidence.md` is the append-only retirement log next to it: one dated line per retired objective, no frontmatter, link checks only. Generally, `Synthesis/**/*.evidence.md` files are evidence logs, not area summaries.
-- `Synthesis/<area>/decisions/<slug>.md` files track open decisions with a `decide-by:` date, a `status:` (`open`, `committed`, `killed`, or `held`), and a dated `## Acceptance test` section.
+- `Synthesis/<area>/decisions/<slug>.md` files track open decisions with a `decide-by:` date, a `status:` (`open`, `committed`, `killed`, or `held`), and a dated `## Acceptance test` section. Start one from `lexicon template decision`.
+- `Synthesis/<area>/resources.md` keeps pointers to the area's repos, environments, data, hardware, docs, and live channels with access routes and verification — never secrets. Start one from `lexicon template resources`.
 - `Synthesis/<area>/people/` and `Synthesis/<area>/partners/` notes keep light per-person reads with no cap or stamp.
 
 ## Metadata

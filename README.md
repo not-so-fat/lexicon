@@ -56,6 +56,10 @@ Direction and Objectives are Synthesis notes. The owner reviews them, and edits 
 
 Lexicon syncs the vault through private Git on a timer, even when Obsidian is closed. Captures and other engine writes sync immediately. Manual edits can take up to one timer interval to sync. If you use Obsidian, turn off the Git plugin's automatic commit, push, and pull, or remove it. Leave Obsidian Sync and other folder sync services disabled for this vault.
 
+## Commands
+
+The engine CLI covers the whole loop: `lexicon init`, `lexicon capture`, `lexicon search`, `lexicon read`, `lexicon triage`, `lexicon lint`, `lexicon sync`, `lexicon index`, `lexicon info`, and `lexicon mcp`. Start hand-written notes from a packaged template with `lexicon template <kind>` (`lexicon template --list` lists the seven kinds); templates are served by the engine and never copied into the vault.
+
 ## More details
 
 See [the redesign spec](docs/DESIGN.md) for the engine, search, and triage. [Setup](docs/SETUP.md) covers installing the engine and running your first triage pass; [Updating](docs/UPDATING.md) covers engine upgrades; [Memory model](docs/MEMORY_MODEL.md) covers the tiers and lint rules; [Objectives](docs/OBJECTIVES.md) covers the review ritual. [Adapters](adapters/README.md) are optional harness-side pointers into the engine.

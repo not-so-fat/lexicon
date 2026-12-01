@@ -22,6 +22,7 @@ from lexicon.commands import sync as sync_cmd
 from lexicon.commands.search import SCOPES
 from lexicon.errors import LexiconError
 from lexicon.lint import lint_paths
+from lexicon.note_templates import get_template, list_templates
 from lexicon.search import search_vault
 from lexicon.triage.approval import list_pending
 from lexicon.triage.queue import build_queue
@@ -155,6 +156,15 @@ def _tool_triage_pending(vault: Vault, args: dict) -> dict:
         vault, area=_opt_str(args, "area"), include_all=_opt_bool(args, "all"))
 
 
+def _tool_template_list(vault: Vault, args: dict) -> dict:
+    return {"ok": True, "templates": list_templates()}
+
+
+def _tool_template_get(vault: Vault, args: dict) -> dict:
+    kind = _need_str(args, "kind")
+    return {"ok": True, "kind": kind, "text": get_template(kind)}
+
+
 TOOLS: list[dict] = [
     {
         "name": "lexicon_search",
@@ -277,6 +287,23 @@ TOOLS: list[dict] = [
             },
         },
     },
+    {
+        "name": "lexicon_template_list",
+        "description": "List packaged note templates with suggested paths.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "lexicon_template_get",
+        "description": "Return one packaged note template by kind.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string",
+                         "description": "Template kind (see lexicon_template_list)."},
+            },
+            "required": ["kind"],
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -289,6 +316,8 @@ TOOL_HANDLERS = {
     "lexicon_triage_queue": _tool_triage_queue,
     "lexicon_triage_submit": _tool_triage_submit,
     "lexicon_triage_pending": _tool_triage_pending,
+    "lexicon_template_list": _tool_template_list,
+    "lexicon_template_get": _tool_template_get,
 }
 
 TOOL_NAMES = tuple(tool["name"] for tool in TOOLS)

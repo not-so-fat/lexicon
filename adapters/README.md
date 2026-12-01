@@ -8,7 +8,6 @@ Adapters are optional. Any authorized agent can drive the same operations throug
 
 - `cursor/` — Cursor project rules: search, capture, triage.
 - `claude-code/` — matching Claude Code skills: search, capture, triage.
-- `templates/` — starter frontmatter for clipping, decision, idea, lens, meeting, and synthesis notes.
 
 ## Install
 
@@ -27,4 +26,10 @@ cp -r adapters/claude-code/* "$HOME/.claude/skills/"
 cp -r adapters/claude-code/* "$HOME/vault/.claude/skills/"
 ```
 
-Templates are starting points for hand-written notes; copy the ones you use into your vault and adjust the fields. The engine only requires YAML frontmatter with a date on source notes — see `docs/MEMORY_MODEL.md` for what lint enforces.
+Note templates for hand-written notes ship inside the engine and are served on demand:
+
+```bash
+lexicon template --list
+```
+
+Print one with `lexicon template <kind>` and adjust the fields; nothing is copied into your vault. The engine only requires YAML frontmatter with a date on source notes — see `docs/MEMORY_MODEL.md` for what lint enforces.
