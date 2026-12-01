@@ -7,7 +7,8 @@ This repository ships the engine only: the `lexicon` CLI/MCP package, generic do
 - `src/lexicon/` — the engine: CLI, MCP server, capture, search, triage, sync, lint.
 - `tests/` — engine tests. Every test builds a temporary vault, never a real one.
 - `docs/` — engine docs. `DESIGN.md` is the spec; `SETUP.md`, `UPDATING.md`, `MEMORY_MODEL.md`, and `OBJECTIVES.md` describe the merged engine.
-- `adapters/` — optional thin harness pointers (Cursor rules, Claude Code skills, note templates).
+- `adapters/` — optional thin harness pointers (Cursor rules, Claude Code skills).
+- `src/lexicon/templates/notes/` — packaged note templates served by `lexicon template`.
 - `plugins/` — optional ingestion plugins (Fireflies, HiDock).
 
 ## Working here
