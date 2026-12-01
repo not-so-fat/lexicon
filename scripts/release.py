@@ -314,14 +314,14 @@ def cmd_prepare(
     current = read_version(root)
     target = resolve_target(current, spec)
     prev = previous_tag(root)
-    if prev is not None and _version_tuple(target) <= _version_tuple(prev[1:]):
-        raise ReleaseError(
-            f"target {target} is not newer than previous tag {prev}"
-        )
     if target == current and prev is not None:
         raise ReleaseError(
             f"version {target} is already current (previous tag {prev}); "
             "versions change only in a Ship commit"
+        )
+    if prev is not None and _version_tuple(target) <= _version_tuple(prev[1:]):
+        raise ReleaseError(
+            f"target {target} is not newer than previous tag {prev}"
         )
     rev_range = f"{prev}..HEAD" if prev is not None else "HEAD"
     lines = log_lines(root, rev_range)
