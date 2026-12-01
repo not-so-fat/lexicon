@@ -107,6 +107,62 @@ def test_check_fails_on_static_pyproject_version(tmp_path: Path) -> None:
     assert "pyproject.toml" in proc.stderr
 
 
+def test_check_rejects_dynamic_outside_project_table(tmp_path: Path) -> None:
+    root = copy_minimal_tree(tmp_path / "tree")
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "lexicon-kb"\n'
+        "\n[tool.other]\n"
+        'dynamic = ["version"]\n'
+        'version = {attr = "lexicon.__version__"}\n',
+        encoding="utf-8",
+    )
+    proc = run_check(root)
+    assert proc.returncode == 1
+    assert "pyproject.toml" in proc.stderr
+
+
+def test_check_rejects_attr_outside_setuptools_dynamic(tmp_path: Path) -> None:
+    root = copy_minimal_tree(tmp_path / "tree")
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "lexicon-kb"\ndynamic = ["version"]\n'
+        "\n[tool.other]\n"
+        'version = {attr = "lexicon.__version__"}\n',
+        encoding="utf-8",
+    )
+    proc = run_check(root)
+    assert proc.returncode == 1
+    assert "pyproject.toml" in proc.stderr
+
+
+def test_check_rejects_changelog_mention_without_heading(tmp_path: Path) -> None:
+    root = copy_minimal_tree(tmp_path / "tree")
+    changelog = root / "CHANGELOG.md"
+    changelog.write_text(
+        changelog.read_text(encoding="utf-8").replace(
+            f"## [{__version__}]",
+            f"notes mention ## [{__version__}] inline",
+        ),
+        encoding="utf-8",
+    )
+    proc = run_check(root)
+    assert proc.returncode == 1
+    assert "CHANGELOG.md" in proc.stderr
+
+
+def test_check_rejects_indented_changelog_heading(tmp_path: Path) -> None:
+    root = copy_minimal_tree(tmp_path / "tree")
+    changelog = root / "CHANGELOG.md"
+    changelog.write_text(
+        changelog.read_text(encoding="utf-8").replace(
+            f"## [{__version__}]", f"  ## [{__version__}]"
+        ),
+        encoding="utf-8",
+    )
+    proc = run_check(root)
+    assert proc.returncode == 1
+    assert "CHANGELOG.md" in proc.stderr
+
+
 def test_check_fails_on_pin_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

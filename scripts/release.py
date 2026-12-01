@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 INIT_REL = Path("src/lexicon/__init__.py")
@@ -116,23 +117,37 @@ def check_tree(root: Path) -> list[str]:
 
     pyproject_path = root / PYPROJECT_REL
     try:
-        pyproject = pyproject_path.read_text(encoding="utf-8")
+        with pyproject_path.open("rb") as handle:
+            pyproject_data = tomllib.load(handle)
     except FileNotFoundError:
         errors.append(f"missing {PYPROJECT_REL}")
-        pyproject = ""
-    if pyproject:
-        dynamic = re.search(
-            r"^dynamic\s*=\s*\[[^\]]*['\"]version['\"][^\]]*\]",
-            pyproject,
-            re.M,
+        pyproject_data = None
+    except tomllib.TOMLDecodeError as exc:
+        errors.append(f"{PYPROJECT_REL} is not valid TOML: {exc}")
+        pyproject_data = None
+    if pyproject_data is not None:
+        project = pyproject_data.get("project", {})
+        tool = pyproject_data.get("tool", {})
+        setuptools = tool.get("setuptools", {}) if isinstance(tool, dict) else {}
+        dynamic_table = (
+            setuptools.get("dynamic", {}) if isinstance(setuptools, dict) else {}
         )
-        attr = re.search(
-            r'^\s*version\s*=\s*\{\s*attr\s*=\s*["\']lexicon\.__version__["\']\s*\}',
-            pyproject,
-            re.M,
+        version_attr = (
+            dynamic_table.get("version") if isinstance(dynamic_table, dict) else None
         )
-        static = re.search(r"^version\s*=\s*[\"']", pyproject, re.M)
-        if dynamic is None or attr is None or static is not None:
+        dynamic_ok = (
+            isinstance(project, dict)
+            and isinstance(project.get("dynamic"), list)
+            and "version" in project["dynamic"]
+        )
+        attr_ok = (
+            isinstance(version_attr, dict)
+            and version_attr.get("attr") == "lexicon.__version__"
+        )
+        static_ok = not (
+            isinstance(project, dict) and "version" in project
+        )
+        if not (dynamic_ok and attr_ok and static_ok):
             errors.append(
                 f"{PYPROJECT_REL} must take version dynamically from "
                 'lexicon.__version__ (dynamic = ["version"] with '
@@ -146,7 +161,8 @@ def check_tree(root: Path) -> list[str]:
     except FileNotFoundError:
         errors.append(f"missing {CHANGELOG_REL}")
         changelog = ""
-    if changelog and f"## [{version}]" not in changelog:
+    section_re = re.compile(rf"^## \[{re.escape(version)}\]", re.M)
+    if changelog and section_re.search(changelog) is None:
         errors.append(f"{CHANGELOG_REL} has no '## [{version}]' section")
 
     for rel, pattern in PINNED_FILES:
@@ -244,7 +260,7 @@ def update_changelog(
     """Insert the ``## [version]`` section; return False when already present."""
     path = root / CHANGELOG_REL
     text = path.read_text(encoding="utf-8")
-    if f"## [{version}]" in text:
+    if re.search(rf"^## \[{re.escape(version)}\]", text, re.M) is not None:
         print(f"CHANGELOG already has a '## [{version}]' section; leaving it")
         return False
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
@@ -377,6 +393,10 @@ def cmd_finish(root: Path) -> str:
     tag = f"v{version}"
 
     state = gh(root, "pr", "view", "--json", "state", "--jq", ".state")
+    try:
+        pr_number = gh(root, "pr", "view", "--json", "number", "--jq", ".number")
+    except ReleaseError:
+        pr_number = ""
     if state == "MERGED":
         print("release PR is already merged; continuing at the tag step")
     else:
@@ -384,21 +404,48 @@ def cmd_finish(root: Path) -> str:
         gh(root, "pr", "checks", "--watch")
         print("+ gh pr merge --squash")
         gh(root, "pr", "merge", "--squash")
-    git(root, "checkout", "main")
-    git(root, "pull", "--ff-only", "origin", "main", capture=False)
-
-    existing = git(root, "tag", "--list", tag)
-    if existing == tag:
-        sha = git(root, "rev-parse", tag)
-        print(f"tag {tag} already exists at {sha}; pushing it")
-        git(root, "push", "origin", tag, capture=False)
-        return version
+    # Resolve the merge commit while still on the release branch, where
+    # `gh pr view` resolves the release PR. Tagging `origin/main` after the
+    # checkout would tag whatever landed latest, not the release merge.
+    if pr_number and pr_number != "null":
+        view_args: tuple[str, ...] = (
+            "pr",
+            "view",
+            pr_number,
+            "--json",
+            "mergeCommit",
+            "--jq",
+            ".mergeCommit.oid",
+        )
+    else:
+        view_args = ("pr", "view", "--json", "mergeCommit", "--jq", ".mergeCommit.oid")
     try:
-        oid = gh(root, "pr", "view", "--json", "mergeCommit", "--jq", ".mergeCommit.oid")
+        oid = gh(root, *view_args)
     except ReleaseError:
         oid = ""
     if not oid or oid == "null":
-        oid = git(root, "rev-parse", "origin/main")
+        raise ReleaseError(
+            "cannot resolve the release PR merge commit; refusing to tag "
+            "origin/main (re-run finish once the merge commit is available)"
+        )
+    git(root, "checkout", "main")
+    git(root, "pull", "--ff-only", "origin", "main", capture=False)
+
+    # Bring a remote tag into view so a re-run verifies it instead of
+    # duplicating it; ignore the fetch when the tag does not exist yet.
+    run(["git", "fetch", "origin", "tag", tag], cwd=root, check=False)
+    existing = git(root, "tag", "--list", tag)
+    if existing == tag:
+        actual = git(root, "rev-list", "-n", "1", tag)
+        expected = git(root, "rev-parse", oid)
+        if actual != expected:
+            raise ReleaseError(
+                f"tag {tag} already exists at {actual}, not the release "
+                f"merge commit {expected}; refusing to push it"
+            )
+        print(f"tag {tag} already exists at {actual}; pushing it")
+        git(root, "push", "origin", tag, capture=False)
+        return version
     git(root, "tag", "-a", tag, "-m", tag, oid)
     git(root, "push", "origin", tag, capture=False)
     print(f"tagged {tag} on {oid[:12]}; release.yml publishes from the tag")

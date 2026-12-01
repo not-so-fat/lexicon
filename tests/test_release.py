@@ -223,6 +223,8 @@ def test_finish_resumes_when_pr_already_merged(
         calls.append(args)
         if args[:2] == ("pr", "view") and "mergeCommit" in args:
             return oid
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "7"
         if args[:2] == ("pr", "view"):
             return "MERGED"
         raise AssertionError(f"unexpected gh call: {args}")
@@ -252,6 +254,8 @@ def test_finish_merges_open_pr_then_tags(
         calls.append(args)
         if args[:2] == ("pr", "view") and "mergeCommit" in args:
             return git_run(root, "rev-parse", "origin/main")
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "8"
         if args[:2] == ("pr", "view"):
             return "OPEN"
         if args[:2] == ("pr", "checks"):
@@ -266,3 +270,134 @@ def test_finish_merges_open_pr_then_tags(
     assert ("pr", "checks", "--watch") in calls
     assert ("pr", "merge", "--squash") in calls
     assert "refs/tags/v0.1.1" in remote_refs(root)
+
+
+@needs_git
+def test_finish_tags_merge_commit_not_later_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    git_run(root, "checkout", "-qb", "release/0.1.1")
+    (root / "notes.txt").write_text("ship\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "Ship 0.1.1: fixes")
+    # Simulate the squash merge landing on main, then an unrelated commit.
+    git_run(root, "checkout", "-q", "main")
+    (root / "merge.txt").write_text("squash merge\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "Ship 0.1.1: fixes (#7)")
+    merge_oid = git_run(root, "rev-parse", "HEAD")
+    git_run(root, "push", "-q", "origin", "main")
+    (root / "later.txt").write_text("later\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "unrelated later commit")
+    git_run(root, "push", "-q", "origin", "main")
+    assert git_run(root, "rev-parse", "origin/main") != merge_oid
+    git_run(root, "checkout", "-q", "release/0.1.1")
+    queried_branch: list[str] = []
+
+    def _gh(root_arg: Path, *args: str) -> str:
+        if args[:2] == ("pr", "view") and "mergeCommit" in args:
+            queried_branch.append(git_run(root, "branch", "--show-current"))
+            assert "7" in args, f"mergeCommit query must name the PR: {args}"
+            return merge_oid
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "7"
+        if args[:2] == ("pr", "view"):
+            return "MERGED"
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(release, "gh", _gh)
+
+    assert release.cmd_finish(root) == "0.1.1"
+    assert queried_branch == ["release/0.1.1"]
+    assert git_run(root, "rev-list", "-n", "1", "v0.1.1") == merge_oid
+    assert "refs/tags/v0.1.1" in remote_refs(root)
+
+
+@needs_git
+def test_finish_refuses_existing_tag_at_wrong_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    git_run(root, "checkout", "-qb", "release/0.1.0")
+    (root / "notes.txt").write_text("ship\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "Ship 0.1.0: first")
+    oid = git_run(root, "rev-parse", "HEAD")
+    wrong = git_run(root, "rev-parse", "main")
+    assert wrong != oid
+    git_run(root, "tag", "-a", "v0.1.0", "-m", "v0.1.0", wrong)
+
+    def _gh(root_arg: Path, *args: str) -> str:
+        if args[:2] == ("pr", "view") and "mergeCommit" in args:
+            return oid
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "7"
+        if args[:2] == ("pr", "view"):
+            return "MERGED"
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(release, "gh", _gh)
+
+    with pytest.raises(release.ReleaseError, match="already exists"):
+        release.cmd_finish(root)
+    assert "refs/tags/v0.1.0" not in remote_refs(root)
+
+
+@needs_git
+def test_finish_reuses_matching_existing_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    git_run(root, "checkout", "-qb", "release/0.1.0")
+    (root / "notes.txt").write_text("ship\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "Ship 0.1.0: first")
+    oid = git_run(root, "rev-parse", "HEAD")
+    git_run(root, "tag", "-a", "v0.1.0", "-m", "v0.1.0", oid)
+
+    def _gh(root_arg: Path, *args: str) -> str:
+        if args[:2] == ("pr", "view") and "mergeCommit" in args:
+            return oid
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "7"
+        if args[:2] == ("pr", "view"):
+            return "MERGED"
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(release, "gh", _gh)
+
+    assert release.cmd_finish(root) == "0.1.0"
+    assert git_run(root, "rev-list", "-n", "1", "v0.1.0") == oid
+    assert "refs/tags/v0.1.0" in remote_refs(root)
+
+
+@needs_git
+def test_finish_refuses_without_merge_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    git_run(root, "checkout", "-qb", "release/0.1.0")
+    (root / "notes.txt").write_text("ship\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "Ship 0.1.0: first")
+
+    def _gh(root_arg: Path, *args: str) -> str:
+        if args[:2] == ("pr", "view") and "mergeCommit" in args:
+            return "null"
+        if args[:2] == ("pr", "view") and "number" in args:
+            return "7"
+        if args[:2] == ("pr", "view"):
+            return "MERGED"
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    monkeypatch.setattr(release, "gh", _gh)
+
+    with pytest.raises(release.ReleaseError, match="refusing to tag"):
+        release.cmd_finish(root)
+    assert git_run(root, "tag", "--list", "v0.1.0") == ""
