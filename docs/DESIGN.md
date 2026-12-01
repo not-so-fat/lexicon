@@ -17,7 +17,7 @@ Lexicon gives agents a shared, searchable record of what the owner knows, backed
 
 This spec supersedes the runtime and tier design below the principles in the [November 30 README](https://github.com/not-so-fat/lexicon/blob/e0b559c/README.md), the [previous memory model](MEMORY_MODEL.md), and the [objectives tier](OBJECTIVES.md). It carries forward the November 19 vault decision. Migration is out of scope.
 
-The personal vault already uses area-specific Ideas and Evidence, area summaries and supporting Synthesis notes, a separate Direction tree, and an Objectives review loop. The generic repo provides queue and lint scripts, a Cursor workflow, and a Claude Code projection. The new engine keeps the Markdown workflow and centralizes the rules now spread across those scripts and adapters. See [triage queue](../scripts/triage_queue.py), [vault lint](../scripts/lint_vault.py), and [existing search rules](../.cursor/rules/search.mdc).
+The personal vault already used area-specific Ideas and Evidence, area summaries and supporting Synthesis notes, a separate Direction tree, and an Objectives review loop. The generic repo provided queue and lint scripts, a Cursor workflow, and a Claude Code projection. The new engine keeps the Markdown workflow and centralizes the rules that were spread across those scripts and adapters. See [triage queue](https://github.com/not-so-fat/lexicon/blob/e0b559c/scripts/triage_queue.py), [vault lint](https://github.com/not-so-fat/lexicon/blob/e0b559c/scripts/lint_vault.py), and [existing search rules](https://github.com/not-so-fat/lexicon/blob/e0b559c/.cursor/rules/search.mdc).
 
 ## Vault and engine
 
