@@ -67,6 +67,10 @@ def make_repo(base: Path, *, version: str = "0.1.0", section: bool = True) -> Pa
         changelog += f"## [{version}] - 2026-12-01\n\nEarlier release.\n"
     (root / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
     git_run(root, "init", "-b", "main", "-q", ".")
+    # Persistent local identity: release.py runs plain `git commit` / `git tag`,
+    # which fail on machines without a global git identity (e.g. CI runners).
+    git_run(root, "config", "user.email", "test@example.com")
+    git_run(root, "config", "user.name", "test")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-qm", "seed")
     remote = base / "remote.git"
