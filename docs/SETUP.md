@@ -50,7 +50,7 @@ git remote add origin <your-private-repo-url>
 
 Note templates are served on demand by `lexicon template` and are never copied into the vault.
 
-Resolve the vault root by running commands from inside the vault. Outside the vault, pass `--root`, or set `LEXICON_ROOT`. The engine also walks up from the working directory to the nearest `.lexicon.toml` marker.
+Resolve the vault root by running commands from inside the vault. Outside the vault, pass `--root`, or set `LEXICON_ROOT`. The engine also walks up from the working directory to the nearest `.lexicon.toml` marker. If none of those find a vault, the engine falls back to `default_root` in `${XDG_CONFIG_HOME:-~/.config}/lexicon/config.toml` recorded by `lexicon setup`.
 
 Commit the fresh vault and set the upstream once:
 
