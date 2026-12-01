@@ -45,7 +45,7 @@ Memory = Knowledge (facts about the world) + Operational insights (how to work, 
 | --- | --- | --- |
 | Sources | `Sources/Chats/`, `Sources/Ideas/`, `Sources/Meetings/`, `Sources/Transcripts/`, `Sources/Clippings/` | Keep raw agent chats, ideas to review, meeting notes, transcripts, and web clippings. |
 | Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
-| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
+| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, `Synthesis/Objectives.evidence.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
 | Metadata | `Metadata/pending/<id>.json` | Track triage approval items and outcomes in private Git. |
 | Metadata | `Metadata/recap/<area>/YYYY-MM.md` | Track monthly triage recaps by area in private Git. |
 | Metadata | `Metadata/review/YYYY-Www.md` | Track periodic objectives reviews by ISO week in private Git. |

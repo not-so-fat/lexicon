@@ -10,7 +10,7 @@ You collect everything into `Sources/` without judging it. Agents curate by appe
 | --- | --- | --- |
 | Sources | `Sources/Chats/`, `Sources/Ideas/`, `Sources/Meetings/`, `Sources/Transcripts/`, `Sources/Clippings/` | Keep raw agent chats, ideas to review, meeting notes, transcripts, and web clippings. |
 | Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
-| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
+| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, `Synthesis/Objectives.evidence.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
 | Metadata | `Metadata/pending/<id>.json` | Track triage approval items and outcomes in private Git. |
 | Metadata | `Metadata/recap/<area>/YYYY-MM.md` | Track monthly triage recaps by area in private Git. |
 | Metadata | `Metadata/review/YYYY-Www.md` | Track periodic objectives reviews by ISO week in private Git. |
@@ -43,6 +43,7 @@ Supporting notes:
 - `Synthesis/Direction/<area>.md` states where you want the area to go: exactly the `## Purpose`, `## Principles`, and `## Standards` sections, with one-line ID'd dated items, a `direction_updated:` stamp, and the direction cap ([lint] `direction_cap`, default 60 lines). See [OBJECTIVES.md](OBJECTIVES.md) for the sections and the membership test.
 - `Synthesis/Direction/Lenses/` holds runnable protocols, each with `## When to run this`, `## Process`, and `## Failure-mode guards` sections under the lens cap ([lint] `lens_cap`, default 220 lines). A one-line Standard points at the lens; the lens carries the procedure.
 - `Synthesis/Objectives.md` holds the current objectives across areas under `## Active`, at most the objectives cap ([lint] `objectives_cap`, default 5) with exactly one `[WIG]`. See [OBJECTIVES.md](OBJECTIVES.md) for the schema and review.
+- `Synthesis/Objectives.evidence.md` is the append-only retirement log next to it: one dated line per retired objective, no frontmatter, link checks only. Generally, `Synthesis/**/*.evidence.md` files are evidence logs, not area summaries.
 - `Synthesis/<area>/decisions/<slug>.md` files track open decisions with a `decide-by:` date, a `status:` (`open`, `committed`, `killed`, or `held`), and a dated `## Acceptance test` section.
 - `Synthesis/<area>/people/` and `Synthesis/<area>/partners/` notes keep light per-person reads with no cap or stamp.
 
@@ -65,9 +66,9 @@ Triage plans carry typed operations. The owner sets a policy per change type in 
 | `idea_create` | `Sources/Ideas/<area>/…` | `auto_approve` |
 | `idea_status` | `Sources/Ideas/<area>/…` | `require_approval` |
 | `direction_edit` | `Synthesis/Direction/<area>.md` | `require_approval` |
-| `objectives_edit` | `Synthesis/Objectives.md` | `require_approval` |
+| `objectives_edit` | `Synthesis/Objectives.md`, `Synthesis/Objectives.evidence.md` | `require_approval` |
 
-The engine classifies edits to `Synthesis/Direction/<area>.md` and `Synthesis/Objectives.md` by target path as `direction_edit` and `objectives_edit`. An `auto_approve` change applies after validation once its dependencies have applied; a `require_approval` change waits until you approve that specific revision with `lexicon triage approve`. Plans may also carry `decline` operations, which close a source with a reason and apply no knowledge change.
+The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is an append-only retirement log alongside the objectives note; generally `Synthesis/**/*.evidence.md` files are evidence logs). An `auto_approve` change applies after validation once its dependencies have applied; a `require_approval` change waits until you approve that specific revision with `lexicon triage approve`. Plans may also carry `decline` operations, which close a source with a reason and apply no knowledge change.
 
 ## Provenance rules
 
