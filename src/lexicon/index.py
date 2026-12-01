@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon.errors import LexiconError
-from lexicon.qmd_pin import QMD_VERSION
+from lexicon.qmd_pin import QMD_VERSION, qmd_local_bin
 
 QMD_BIN_ENV_VAR = "LEXICON_QMD_BIN"
 QMD_INSTALL_HINT = f"npm install -g @tobilu/qmd@{QMD_VERSION}"
@@ -64,9 +64,12 @@ def state_path(vault) -> Path:
 
 
 def resolve_qmd_bin(vault) -> str:
-    """Resolve the QMD binary: env, then marker config, then PATH.
+    """Resolve the QMD binary: env, then marker config, then PATH,
+    then the user-level install at ``~/.local/bin/qmd``.
 
-    Raises ``qmd_unavailable`` when no usable binary is found.
+    The last fallback keeps a fresh ``lexicon setup`` usable when
+    ``~/.local/bin`` is not yet on PATH. Raises ``qmd_unavailable``
+    when no usable binary is found.
     """
     for candidate in (os.environ.get(QMD_BIN_ENV_VAR), vault.config.search_qmd_bin):
         if not candidate:
@@ -79,12 +82,15 @@ def resolve_qmd_bin(vault) -> str:
             )
         return resolved
     found = shutil.which("qmd")
-    if found is None:
-        raise LexiconError(
-            "qmd_unavailable",
-            f"qmd binary not found on PATH (hint: {QMD_INSTALL_HINT})",
-        )
-    return found
+    if found is not None:
+        return found
+    local = qmd_local_bin()
+    if local.is_file():
+        return str(local)
+    raise LexiconError(
+        "qmd_unavailable",
+        f"qmd binary not found on PATH (hint: {QMD_INSTALL_HINT})",
+    )
 
 
 def qmd_env(vault) -> dict:

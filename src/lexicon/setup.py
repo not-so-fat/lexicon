@@ -21,6 +21,7 @@ from lexicon.commands import sync as sync_cmd
 from lexicon.config import MARKER_NAME
 from lexicon.errors import LexiconError
 from lexicon.qmd_pin import QMD_VERSION
+from lexicon.qmd_pin import qmd_local_bin as pinned_qmd_local_bin
 from lexicon.vault import Vault, read_default_root, resolve_root, user_config_path
 
 MIN_PYTHON = (3, 11)
@@ -169,7 +170,7 @@ def qmd_prefix() -> Path:
 
 def qmd_local_bin() -> Path:
     """Return the expected user-level QMD binary."""
-    return qmd_prefix() / "bin" / "qmd"
+    return pinned_qmd_local_bin()
 
 
 def npm_install_argv() -> list[str]:
@@ -588,13 +589,13 @@ def check_obsidian_git(
 def _lexicon_exe_candidates(explicit: str | None = None) -> list[str]:
     if explicit:
         return [explicit]
-    found = shutil.which("lexicon")
-    if found:
-        return [found]
     argv0 = sys.argv[0] if sys.argv else ""
     base = os.path.basename(argv0)
     if os.sep in argv0 and base in ("lexicon", "lexicon.exe"):
         return [argv0]
+    found = shutil.which("lexicon")
+    if found:
+        return [found]
     return []
 
 
@@ -629,6 +630,48 @@ def check_path(
 # Orchestration
 
 
+def _planned_post_clone_steps(
+    directory: Path,
+    no_timer: bool = False,
+    no_index: bool = False,
+) -> list[dict]:
+    """Report the vault-dependent steps for a planned dry-run clone.
+
+    The vault does not exist yet, so these records describe what a
+    real run would do after cloning instead of inspecting anything.
+    """
+    desired = str(directory)
+    config = user_config_path()
+    if read_default_root() == desired:
+        default_step = _step(
+            "default_vault", "ok", f"default_root already {desired}"
+        )
+    else:
+        default_step = _step(
+            "default_vault", "changed",
+            f'would record default_root = "{desired}" in {config}',
+        )
+    if no_index:
+        index_step = _step("index", "skipped", "skipped (--no-index)")
+    else:
+        index_step = _step(
+            "index", "changed",
+            f"would build the search index after cloning to {directory}",
+        )
+    if no_timer:
+        timer_step = _step("timer", "skipped", "skipped (--no-timer)")
+    else:
+        timer_step = _step(
+            "timer", "changed",
+            f"would install the sync timer after cloning to {directory}",
+        )
+    obsidian_step = _step(
+        "obsidian_git", "skipped",
+        f"vault not present yet; would inspect after cloning to {directory}",
+    )
+    return [default_step, index_step, timer_step, obsidian_step]
+
+
 def run_setup(
     vault_url: str | None = None,
     path: str | None = None,
@@ -660,6 +703,23 @@ def run_setup(
     vault_step, vault = check_vault(vault_url, path, dry_run=dry_run)
     steps.append(vault_step)
     if vault is None:
+        if dry_run and vault_step["status"] != "fail" and vault_url and path:
+            planned = Path(os.path.abspath(path))
+            steps.extend(
+                _planned_post_clone_steps(
+                    planned, no_timer=no_timer, no_index=no_index
+                )
+            )
+            steps.append(check_path(lexicon_exe=lexicon_exe))
+            failed = any(step["status"] == "fail" for step in steps)
+            return {
+                "ok": not failed,
+                "dry_run": dry_run,
+                "steps": steps,
+                "root": str(planned),
+                "vault_id": None,
+                "version": __version__,
+            }
         steps.append(check_path(lexicon_exe=lexicon_exe))
         failed = any(step["status"] == "fail" for step in steps)
         return {

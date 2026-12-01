@@ -487,6 +487,9 @@ def test_missing_binary_exits_2(vault, monkeypatch, capsys, tmp_path):
     empty = tmp_path / "empty-path"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
 
     code, payload = _run_json(vault, "index", capsys=capsys)
 
@@ -504,6 +507,9 @@ def test_search_with_missing_binary_exits_2(vault, qmd_env, monkeypatch,
     empty = tmp_path / "empty-path"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
 
     code, payload = _run_json(vault, "search", "widgets", capsys=capsys)
 

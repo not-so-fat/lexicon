@@ -338,6 +338,72 @@ def test_qmd_installs_once_then_skips(setup_env, capsys, monkeypatch):
     assert [argv for argv in calls_after if "install" in argv] == installs
 
 
+def _strip_qmd_dirs_from_path(env: dict, monkeypatch) -> None:
+    """Leave no ``qmd`` on PATH, including ``~/.local/bin``.
+
+    Simulates a machine where ``~/.local/bin`` is not yet on PATH and
+    keeps the test hermetic on boxes with a system-wide ``qmd`` (which
+    would otherwise shadow the fixture through the real PATH).
+    """
+    kept: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry == f"{env['home']}/.local/bin":
+            continue
+        if entry and (Path(entry) / "qmd").exists():
+            continue
+        kept.append(entry)
+    monkeypatch.setenv("PATH", os.pathsep.join(kept))
+
+
+def test_resolve_qmd_bin_falls_back_to_user_install(setup_env, monkeypatch):
+    from lexicon.errors import LexiconError
+    from lexicon.index import resolve_qmd_bin
+    from lexicon.vault import Vault
+
+    env = setup_env
+    local = env["tmp"] / "fallback-vault"
+    init_vault(local, "fallback-vault")
+    vault = Vault(local)
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    with pytest.raises(LexiconError) as excinfo:
+        resolve_qmd_bin(vault)
+    assert excinfo.value.code == "qmd_unavailable"
+
+    planted = env["home"] / ".local" / "bin" / "qmd"
+    planted.write_text("#!/bin/sh\necho qmd\n", encoding="utf-8")
+    assert resolve_qmd_bin(vault) == str(planted)
+
+
+def test_fresh_qmd_install_works_without_local_bin_on_path(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _write_exe(env["bin"] / "node", _fake_node("v22.14.0"))
+    _write_exe(env["bin"] / "npm", _fake_npm_recording())
+    _write_exe(env["bin"] / "systemctl", _fake_systemctl())
+    _strip_qmd_dirs_from_path(env, monkeypatch)
+    assert shutil.which("qmd") is None
+    bare, _ = _make_bare(env)
+    target = env["tmp"] / "clone"
+
+    first, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(target), capsys=capsys,
+    )
+    assert code == 0
+    assert _step(first, "qmd")["status"] == "changed"
+    assert _step(first, "index")["status"] == "changed"
+    assert _step(first, "timer")["status"] == "changed"
+    head_before = _git(["rev-parse", "HEAD"], cwd=target).stdout.strip()
+
+    second, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(target), capsys=capsys,
+    )
+    assert code == 0
+    assert [step["status"] for step in second["steps"]].count("changed") == 0
+    assert _git(["rev-parse", "HEAD"], cwd=target).stdout.strip() == head_before
+    assert _git(["status", "--porcelain"], cwd=target).stdout == ""
+
+
 def test_qmd_wrong_version_installs_and_warns_shadow(setup_env, monkeypatch):
     env = setup_env
     _write_exe(env["bin"] / "node", _fake_node("v22.14.0"))
@@ -651,6 +717,21 @@ def test_path_warns_when_lexicon_dir_missing():
     assert ok["status"] == "ok"
 
 
+def test_path_prefers_invoked_executable_over_path_copy(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["/opt/lexicon/bin/lexicon"])
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *a, **k: (
+            "/usr/bin/lexicon" if name == "lexicon"
+            else real_which(name, *a, **k)
+        ),
+    )
+    step = setup_mod.check_path(path_env="/usr/bin:/bin")
+    assert step["status"] == "warn"
+    assert "/opt/lexicon/bin" in step["detail"]
+
+
 def test_second_run_is_noop(setup_env, capsys, monkeypatch):
     env = setup_env
     _install_basics(env)
@@ -723,6 +804,56 @@ def test_dry_run_does_not_clone_or_call_npm(setup_env, capsys, monkeypatch):
     assert not (env["home"] / ".local" / "bin" / "qmd").exists()
     if npm_log.exists():
         assert "install" not in npm_log.read_text(encoding="utf-8")
+
+
+def test_clone_dry_run_reports_all_planned_steps(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, _ = _make_bare(env)
+    target = env["tmp"] / "would-clone"
+    before_home = _tree(env["home"])
+    before_config = _tree(env["config"])
+    before_cache = _tree(env["cache"])
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(target),
+        "--dry-run", capsys=capsys,
+    )
+    assert code == 0
+    assert result["dry_run"] is True
+    assert [step["name"] for step in result["steps"]] == [
+        "prereqs", "qmd", "vault", "default_vault",
+        "index", "timer", "obsidian_git", "path",
+    ]
+    assert _step(result, "vault")["status"] == "changed"
+    assert "would clone" in _step(result, "vault")["detail"]
+    assert _step(result, "default_vault")["status"] == "changed"
+    assert _step(result, "index")["status"] == "changed"
+    assert _step(result, "timer")["status"] == "changed"
+    assert _step(result, "obsidian_git")["status"] == "skipped"
+    assert result["root"] == str(target)
+    assert result["vault_id"] is None
+    assert not target.exists()
+    assert _tree(env["home"]) == before_home
+    assert _tree(env["config"]) == before_config
+    assert _tree(env["cache"]) == before_cache
+
+
+def test_clone_dry_run_respects_skip_flags(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, _ = _make_bare(env)
+    target = env["tmp"] / "would-clone"
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(target),
+        "--dry-run", "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "index")["status"] == "skipped"
+    assert _step(result, "timer")["status"] == "skipped"
 
 
 def test_human_render_lists_steps_vault_and_next(setup_env, capsys, monkeypatch):
