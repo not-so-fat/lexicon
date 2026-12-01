@@ -603,3 +603,85 @@ def test_cli_reports_errors_as_json(vault: Path, capsys):
 def test_cli_rejects_outside_and_missing_paths(vault: Path):
     assert main(["--root", str(vault), "lint", "../escape.md"]) == 2
     assert main(["--root", str(vault), "lint", "Evidence/nope.md"]) == 2
+
+
+# ------------------------------------------------- Engine artefacts (NOT-715) ---
+
+
+@pytest.mark.parametrize(
+    ("seed", "expected"),
+    [
+        ("scripts/x.py", "scripts/"),
+        (".cursor/rules/a.mdc", ".cursor/rules/"),
+        (".cursor/skills/my-skill/SKILL.md", ".cursor/skills/"),
+        (".cursor/templates/t.md", ".cursor/templates/"),
+        ("requirements.txt", "requirements.txt"),
+        (".env.example", ".env.example"),
+        ("docs/SETUP.md", "docs/"),
+        ("docs/UPDATING.md", "docs/"),
+        ("docs/MEMORY_MODEL.md", "docs/"),
+        ("docs/OBJECTIVES.md", "docs/"),
+        ("docs/DESIGN.md", "docs/"),
+    ],
+)
+def test_engine_artifact_in_vault_warns_per_kind(
+    vault: Path, open_vault: Vault, seed: str, expected: str
+):
+    _write(vault, seed, "# artefact\n")
+    report = lint_paths(open_vault)
+    found = _by_code(report["warnings"], "engine_artifact_in_vault")
+    assert len(found) == 1
+    issue = found[0]
+    assert issue["path"] == expected
+    assert issue["level"] == "warning"
+    assert issue["line"] is None
+    assert "engine artefact" in issue["message"]
+    assert "not-so-fat/lexicon" in issue["message"]
+    assert "remove it from the vault" in issue["message"]
+    assert "git history keeps it" in issue["message"]
+
+
+def test_engine_artifact_in_vault_ignores_non_artefacts(vault: Path, open_vault: Vault):
+    _write(vault, "docs/notes.md", "# Notes\n")
+    _write(vault, "scripts/notes.txt", "not python\n")
+    _write(vault, "Templates/x.md", "# Template\n")
+    _write(vault, ".obsidian/app.json", "{}\n")
+    _write(vault, ".cursor/mcp.json", "{}\n")
+    _write(vault, "README.md", "# Vault\n")
+    _write(vault, ".gitignore", "*.pyc\n")
+    _write(vault, ".gitattributes", "* text=auto\n")
+    assert (vault / ".lexicon.toml").is_file()  # vault config is not an artefact
+    report = lint_paths(open_vault)
+    assert _by_code([*report["errors"], *report["warnings"]], "engine_artifact_in_vault") == []
+
+
+def test_engine_artifact_in_vault_is_warning_only(vault: Path, open_vault: Vault):
+    _write(vault, "Evidence/acme/log.md", "# Evidence (append-only)\n- undated bullet\n")
+    before = lint_paths(open_vault)
+    assert before["errors"] and not before["ok"]
+    before_exit = main(["--root", str(vault), "lint"])
+    # Non-.md artefacts only: a docs/ artefact is itself a linted note, so it
+    # legitimately grows `checked` via the pre-existing *.md sweep.
+    seeds = ["scripts/x.py", ".cursor/rules/a.mdc", "requirements.txt", ".env.example"]
+    for seed in seeds:
+        _write(vault, seed, "# artefact\n")
+    after = lint_paths(open_vault)
+    assert after["ok"] == before["ok"]
+    assert after["errors"] == before["errors"]
+    assert after["checked"] == before["checked"]
+    assert main(["--root", str(vault), "lint"]) == before_exit
+    new_warnings = [w for w in after["warnings"] if w not in before["warnings"]]
+    assert len(new_warnings) == len(seeds)
+    assert all(w["code"] == "engine_artifact_in_vault" for w in new_warnings)
+    assert after["warnings"] == sorted(after["warnings"], key=_issue_key)
+
+
+def test_engine_artifact_in_vault_skipped_for_explicit_paths(vault: Path, open_vault: Vault):
+    for seed in ("scripts/x.py", ".cursor/rules/a.mdc", "docs/SETUP.md"):
+        _write(vault, seed, "# artefact\n")
+    assert _by_code(lint_paths(open_vault)["warnings"], "engine_artifact_in_vault")
+    # Whole-vault lint with an area filter still reports vault-root artefacts.
+    assert _by_code(lint_paths(open_vault, area="acme")["warnings"], "engine_artifact_in_vault")
+    for rels in (["Sources"], ["docs/SETUP.md"]):
+        report = lint_paths(open_vault, rels)
+        assert _by_code([*report["errors"], *report["warnings"]], "engine_artifact_in_vault") == []

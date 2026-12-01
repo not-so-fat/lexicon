@@ -56,6 +56,10 @@ LEGACY_DIR_ROOTS = (
 )
 LEGACY_FILE_RELS = ("Objectives.md",)
 
+ENGINE_DOC_NAMES = frozenset({"SETUP.md", "UPDATING.md", "MEMORY_MODEL.md", "OBJECTIVES.md", "DESIGN.md"})
+ENGINE_CURSOR_DIRS = (".cursor/rules/", ".cursor/skills/", ".cursor/templates/")
+ENGINE_ROOT_FILES = ("requirements.txt", ".env.example")
+
 DIRECTION_ALLOWED_SECTIONS = ("purpose", "principles", "standards")
 LENS_REQUIRED_SECTIONS = ("when to run this", "process", "failure-mode guards")
 SYNTHESIS_ALLOWED_SECTIONS = (
@@ -873,6 +877,71 @@ def _sort_key(issue: dict) -> tuple:
     return (issue["path"], line, issue["code"], issue["message"])
 
 
+def _engine_artifact_message(rel: str) -> str:
+    return (
+        f"engine artefact `{rel}` — the engine lives in "
+        "not-so-fat/lexicon; remove it from the vault (git history keeps it)"
+    )
+
+
+def _lint_engine_artifacts(vault: Vault) -> list[dict]:
+    """One warning per engine artefact at the vault root (whole-vault lint only).
+
+    A vault holds knowledge and vault config; the engine lives in
+    ``not-so-fat/lexicon``. Pre-split copies of engine scripts, docs, Cursor
+    rules/skills and scaffolding left in a vault warn here so drift stays
+    visible. Lint only reports — it never deletes.
+    """
+    issues: list[dict] = []
+    root = vault.root
+    try:
+        scripts = root / "scripts"
+        if scripts.is_dir():
+            try:
+                has_py = any(
+                    entry.is_file() and entry.suffix == ".py"
+                    for entry in scripts.iterdir()
+                )
+            except OSError:
+                has_py = False
+            if has_py:
+                issues.append(
+                    _issue("warning", "scripts/", "engine_artifact_in_vault", _engine_artifact_message("scripts/"))
+                )
+    except OSError:
+        pass
+    for rel in ENGINE_CURSOR_DIRS:
+        try:
+            if (root / rel.rstrip("/")).is_dir():
+                issues.append(
+                    _issue("warning", rel, "engine_artifact_in_vault", _engine_artifact_message(rel))
+                )
+        except OSError:
+            continue
+    for rel in ENGINE_ROOT_FILES:
+        try:
+            if (root / rel).is_file():
+                issues.append(
+                    _issue("warning", rel, "engine_artifact_in_vault", _engine_artifact_message(rel))
+                )
+        except OSError:
+            continue
+    try:
+        docs = root / "docs"
+        if docs.is_dir():
+            try:
+                names = {entry.name for entry in docs.iterdir() if entry.is_file()}
+            except OSError:
+                names = set()
+            if names & ENGINE_DOC_NAMES:
+                issues.append(
+                    _issue("warning", "docs/", "engine_artifact_in_vault", _engine_artifact_message("docs/"))
+                )
+    except OSError:
+        pass
+    return issues
+
+
 # ------------------------------------------------------------------ API -----
 
 
@@ -931,6 +1000,8 @@ def lint_paths(vault: Vault, rels=None, area: str | None = None) -> dict:
     for rel in files:
         for found in _lint_content(vault, rel, read_text(vault.root / rel), index):
             (errors if found["level"] == "error" else warnings).append(found)
+    if rels is None:
+        warnings.extend(_lint_engine_artifacts(vault))
     errors.sort(key=_sort_key)
     warnings.sort(key=_sort_key)
     return {"ok": not errors, "errors": errors, "warnings": warnings, "checked": len(files)}

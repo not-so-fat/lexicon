@@ -114,3 +114,4 @@ The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objec
 | [`missing_evidence_path`](../src/lexicon/lint.py) | An objective's `Evidence:` path does not exist on disk. |
 | [`unresolved_link`](../src/lexicon/lint.py) | A wikilink or relative Markdown link resolves to no file. |
 | [`legacy_path`](../src/lexicon/lint.py) | Content sits under a retired top-level path such as `Direction/` or `Objectives.md`. |
+| [`engine_artifact_in_vault`](../src/lexicon/lint.py) | Warning: an engine artefact sits in the vault — `scripts/` with `*.py`, `.cursor/rules/`, `.cursor/skills/`, `.cursor/templates/`, `requirements.txt`, `.env.example`, or `docs/` with engine docs. The engine lives in `not-so-fat/lexicon`; remove it from the vault (git history keeps it). |
