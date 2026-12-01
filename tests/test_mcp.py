@@ -659,3 +659,83 @@ def test_template_get_unknown_kind_is_error(mcp_env: dict):
             "invalid_params"
     finally:
         client.close()
+
+
+def _transcript_record(stable_id: str, account=None) -> str:
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": stable_id,
+        "title": stable_id,
+        "body": f"# {stable_id}\n\nSynthetic.\n",
+    }
+    if account is not None:
+        record["account"] = account
+    return json.dumps(record)
+
+
+def test_capture_account_via_mcp(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+
+        listed = client.request("tools/list")
+        capture_tool = next(
+            tool for tool in listed["result"]["tools"]
+            if tool["name"] == "lexicon_capture"
+        )
+        assert "account" in capture_tool["inputSchema"]["properties"]
+
+        # MCP account alone.
+        alone = client.call("lexicon_capture", {
+            "kind": "transcript", "origin": "fireflies",
+            "input": _transcript_record("mcp-acct-001"),
+            "account": "kite",
+        })
+        assert alone["isError"] is False
+        assert alone["structuredContent"]["path"] == (
+            "Sources/Transcripts/Fireflies/kite/mcp-acct-001.md"
+        )
+
+        # Record account alone.
+        rec = client.call("lexicon_capture", {
+            "kind": "transcript", "origin": "fireflies",
+            "input": _transcript_record("mcp-acct-002", account="recacct"),
+        })
+        assert rec["isError"] is False
+        assert rec["structuredContent"]["path"] == (
+            "Sources/Transcripts/Fireflies/recacct/mcp-acct-002.md"
+        )
+
+        # MCP account wins over the record field.
+        both = client.call("lexicon_capture", {
+            "kind": "transcript", "origin": "fireflies",
+            "input": _transcript_record("mcp-acct-003", account="recacct"),
+            "account": "mcpacct",
+        })
+        assert both["isError"] is False
+        assert both["structuredContent"]["path"] == (
+            "Sources/Transcripts/Fireflies/mcpacct/mcp-acct-003.md"
+        )
+
+        # Invalid slug rejected.
+        bad = client.call("lexicon_capture", {
+            "kind": "transcript", "origin": "fireflies",
+            "input": _transcript_record("mcp-acct-004"),
+            "account": "../x",
+        })
+        assert bad["isError"] is True
+        assert bad["structuredContent"]["error"]["code"] == "invalid_params"
+
+        # Account with chat rejected.
+        chat = (CAPTURE_FIXTURES / "claude.jsonl").read_text(encoding="utf-8")
+        chat_bad = client.call("lexicon_capture", {
+            "kind": "chat", "origin": "claude-code", "input": chat,
+            "account": "kite",
+        })
+        assert chat_bad["isError"] is True
+        assert chat_bad["structuredContent"]["error"]["code"] == "invalid_params"
+    finally:
+        client.close()

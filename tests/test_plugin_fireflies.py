@@ -162,8 +162,8 @@ def creds(monkeypatch, tmp_path):
     return empty_config
 
 
-def _note_paths(vault: Path) -> list[Path]:
-    base = vault / "Sources" / "Transcripts" / "fireflies"
+def _note_paths(vault: Path, account: str = ACCOUNT) -> list[Path]:
+    base = vault / "Sources" / "Transcripts" / "Fireflies" / account
     if not base.is_dir():
         return []
     return sorted(base.glob("*.md"))
@@ -179,9 +179,9 @@ def test_fetch_date_captures_deduped_records(vault, capsys, graphql, creds):
     notes = _note_paths(vault)
     assert [p.name for p in notes] == ["ff-other-004.md", "ff-own-001.md"]
 
-    text = (vault / "Sources/Transcripts/fireflies/ff-own-001.md").read_text(
-        encoding="utf-8"
-    )
+    text = (
+        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
+    ).read_text(encoding="utf-8")
     from lexicon.capture.store import parse_frontmatter
 
     front = parse_frontmatter(text)
@@ -210,8 +210,8 @@ def test_second_run_dedupes_without_rewrite(vault, capsys, graphql, creds):
     )
     assert second == 0
     out = capsys.readouterr().out
-    assert "exists Sources/Transcripts/fireflies/ff-own-001.md" in out
-    assert "exists Sources/Transcripts/fireflies/ff-other-004.md" in out
+    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md" in out
+    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/ff-other-004.md" in out
     assert "created " not in out
     assert {p.name: p.read_bytes() for p in _note_paths(vault)} == before
 
@@ -221,7 +221,7 @@ def test_lexicon_root_honored_without_flag(vault, capsys, graphql, creds, monkey
     code = ff.main(["fetch-date", "2026-03-10", "--account", ACCOUNT])
     assert code == 0
     assert (
-        vault / "Sources/Transcripts/fireflies/ff-own-001.md"
+        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
     ).is_file()
 
 
@@ -247,6 +247,7 @@ def test_emit_only_prints_json_lines_and_writes_nothing(
         assert record["kind"] == "transcript"
         assert record["origin"] == "fireflies"
         assert record["area"] == AREA
+        assert record["account"] == ACCOUNT
         assert record["timestamp"].startswith("2026-03-10T")
         assert record["title"]
         assert record["body"].strip()
@@ -254,6 +255,7 @@ def test_emit_only_prints_json_lines_and_writes_nothing(
         "Owner: Let us review the outline.\nGuest: The draft looks good."
     )
     assert _note_paths(vault) == []
+    assert not (vault / "Sources/Transcripts/fireflies").exists()
 
 
 def test_fetch_single_transcript(vault, capsys, graphql, creds):
@@ -261,7 +263,7 @@ def test_fetch_single_transcript(vault, capsys, graphql, creds):
     assert code == 0
     assert graphql == ["ff-own-001"]
     assert (
-        vault / "Sources/Transcripts/fireflies/ff-own-001.md"
+        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
     ).is_file()
 
     capsys.readouterr()
@@ -328,3 +330,42 @@ def test_credentials_never_read_from_or_written_to_vault(
     for path in vault.rglob("*"):
         if path.is_file() and path.name != ".env":
             assert API_KEY not in path.read_text(encoding="utf-8", errors="replace")
+
+
+def test_build_record_sets_account_default_personal():
+    record = ff.build_record(DETAILS["ff-own-001"], AREA)
+    assert record is not None
+    assert record["account"] == "personal"
+    kite = ff.build_record(DETAILS["ff-own-001"], AREA, "kite")
+    assert kite is not None
+    assert kite["account"] == "kite"
+
+
+def test_fetch_with_account_kite_lands_under_kite(
+    vault, capsys, graphql, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("FIREFLIES_API_KEY_kite", API_KEY)
+    monkeypatch.setenv("EMAIL_kite", EMAIL)
+    monkeypatch.setenv("AREA_kite", AREA)
+    empty_config = tmp_path / "xdg"
+    empty_config.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(empty_config))
+
+    code = ff.main(
+        ["fetch", "ff-own-001", "--account", "kite", "--root", str(vault)]
+    )
+    assert code == 0
+    assert (vault / "Sources/Transcripts/Fireflies/kite/ff-own-001.md").is_file()
+    assert not (vault / "Sources/Transcripts/fireflies").exists()
+
+    capsys.readouterr()
+    code = ff.main(
+        [
+            "fetch", "ff-own-001", "--account", "kite",
+            "--emit-only", "--root", str(vault),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    record = json.loads([line for line in out.splitlines() if line.strip()][0])
+    assert record["account"] == "kite"

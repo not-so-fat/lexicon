@@ -20,6 +20,9 @@ def register(subparsers) -> None:
     parser.add_argument("--area", default=None, help="Area hint.")
     parser.add_argument("--title", default=None, help="Note title.")
     parser.add_argument(
+        "--account", default=None, help="Transcript account subfolder."
+    )
+    parser.add_argument(
         "--redact", action="append", default=None, help="Extra redaction regex."
     )
     parser.set_defaults(func=run)
@@ -47,6 +50,7 @@ def run(args) -> tuple[dict, int]:
         area=args.area,
         title=args.title,
         redact=args.redact,
+        account=getattr(args, "account", None),
     )
     return result, 0
 

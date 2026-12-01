@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 
 from lexicon.capture import formats
-from lexicon.capture.formats import ORIGIN_RE
+from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
 from lexicon.capture.sanitize import (
     compile_redactions,
     hash_chat,
@@ -16,7 +16,7 @@ from lexicon.capture.sanitize import (
 )
 from lexicon.capture.store import parse_frontmatter, quote, render_chat_body, render_note
 from lexicon.capture.store import safe_id as _safe_id
-from lexicon.capture.store import scan_existing, tier_dir
+from lexicon.capture.store import scan_existing, tier_dir, transcript_dir
 from lexicon.errors import LexiconError
 from lexicon.vault import Vault
 from lexicon.writes import write_session
@@ -85,12 +85,20 @@ def capture(
     title: str | None = None,
     redact: list[str] | None = None,
     now: str | None = None,
+    account: str | None = None,
 ) -> dict:
     """Capture an export into the vault, deduplicating by content hash."""
     if kind not in ("chat", "transcript"):
         raise LexiconError("invalid_kind", f"unknown kind: {kind}")
     if not ORIGIN_RE.fullmatch(origin):
         raise LexiconError("invalid_origin", f"invalid origin: {origin!r}")
+    if account is not None:
+        if kind == "chat":
+            raise LexiconError(
+                "invalid_params", "--account only supports --kind transcript"
+            )
+        if not isinstance(account, str) or not ACCOUNT_RE.fullmatch(account):
+            raise LexiconError("invalid_params", f"invalid account: {account!r}")
     resolved = resolve_format(kind, origin, fmt)
 
     if resolved == "record":
@@ -167,7 +175,12 @@ def capture(
     created = parsed.created or captured[:10]
 
     safe = _safe_id(stable_id)
-    dir_rel = f"{tier_dir(kind)}/{origin}"
+    if kind == "transcript":
+        assert isinstance(parsed, formats.ParsedTranscript)
+        final_account = account if account is not None else parsed.account
+        dir_rel = transcript_dir(origin, final_account)
+    else:
+        dir_rel = f"{tier_dir(kind)}/{origin}"
 
     # Scan, dedupe decision, revision allocation, and write all happen inside
     # one serialized write session so concurrent captures cannot pick the

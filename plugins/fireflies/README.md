@@ -49,7 +49,8 @@ Fetch rules:
 
 Each transcript becomes one record
 `{kind: "transcript", origin: "fireflies", stable_id, timestamp, title,
-area?, body}`, piped to
+area?, account, body}`, piped to
 `lexicon capture --kind transcript --origin fireflies --format record
---input -`. Notes land under `Sources/Transcripts/fireflies/`; rerunning
-dedupes through the engine.
+--input -`. Notes land under `Sources/Transcripts/Fireflies/<account>/`
+(`--account` defaults to `personal`); rerunning dedupes through the
+engine.

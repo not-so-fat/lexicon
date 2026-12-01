@@ -36,6 +36,6 @@ capture; otherwise the engine resolves `LEXICON_ROOT` or walks up.
 
 ## Notes
 
-Notes land under `Sources/Transcripts/hidock/`; rerunning dedupes
+Notes land under `Sources/Transcripts/HiDock/`; rerunning dedupes
 through the engine. Pending transcripts are listed by the triage queue,
 not by a plugin command.

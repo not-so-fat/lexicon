@@ -115,6 +115,7 @@ def _tool_capture(vault: Vault, args: dict) -> dict:
         area=_opt_str(args, "area"),
         title=_opt_str(args, "title"),
         redact=redact,
+        account=_opt_str(args, "account"),
     )
 
 
@@ -214,6 +215,10 @@ TOOLS: list[dict] = [
                        "description": "Stable ID override."},
                 "area": {"type": "string", "description": "Area hint."},
                 "title": {"type": "string", "description": "Note title."},
+                "account": {
+                    "type": "string",
+                    "description": "Transcript account subfolder (transcripts only).",
+                },
                 "redact": {
                     "type": "array", "items": {"type": "string"},
                     "description": "Extra redaction patterns.",

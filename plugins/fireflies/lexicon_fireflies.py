@@ -33,11 +33,14 @@ Fetch rules (kept from the original collector):
 Each transcript becomes one record::
 
   {"kind": "transcript", "origin": "fireflies", "stable_id": <id>,
-   "timestamp": <ISO UTC>, "title": <title>, "area": <area>?, "body": <markdown>}
+   "timestamp": <ISO UTC>, "title": <title>, "area": <area>?,
+   "account": <account>, "body": <markdown>}
 
 Without --emit-only, each record is piped to::
 
   lexicon capture --kind transcript --origin fireflies --format record --input -
+
+Notes land under `Sources/Transcripts/Fireflies/<account>/`.
 
 Requires: requests (see requirements.txt).
 """
@@ -199,7 +202,9 @@ def dedup_transcripts(
     return chosen, ignored
 
 
-def build_record(detail: dict, area: str) -> dict | None:
+def build_record(
+    detail: dict, area: str, account: str = "personal"
+) -> dict | None:
     """Build a transcript capture record from a full transcript object."""
     sentences = detail.get("sentences") or []
     lines = [
@@ -218,6 +223,7 @@ def build_record(detail: dict, area: str) -> dict | None:
         "timestamp": timestamp,
         "title": detail["title"],
         "body": body,
+        "account": account,
     }
     if area:
         record["area"] = area
@@ -353,7 +359,7 @@ def fetch_date_command(
                 file=sys.stderr,
             )
             continue
-        record = build_record(detail, config["area"])
+        record = build_record(detail, config["area"], config["name"])
         if record is None:
             skipped_empty += 1
             continue
@@ -380,7 +386,7 @@ def fetch_command(
     if detail is None:
         print(f"Transcript not found: {meeting_id}", file=sys.stderr)
         return 1
-    record = build_record(detail, config["area"])
+    record = build_record(detail, config["area"], config["name"])
     if record is None:
         print(f"Transcript {meeting_id} has no sentences.", file=sys.stderr)
         return 1
