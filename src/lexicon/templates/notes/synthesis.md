@@ -7,7 +7,9 @@ synthesized: YYYY-MM-DD
 
 <!-- What the evidence adds up to — capped narrative, cite [[sources]].
      Rewritten wholesale each triage; [lint] synthesis_cap in .lexicon.toml,
-     120 lines by default. -->
+     120 lines by default.
+     Area with a deliverable (a project hub) — lead with these, every line dated + sourced: ### Goal  ### Next milestone  ### Timeline  ### Open items
+     Link [[Synthesis/<area>/resources]] for repos/envs/data/hardware/channels; don't repeat it. -->
 
 ## People
 
