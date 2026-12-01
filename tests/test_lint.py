@@ -385,6 +385,64 @@ def test_objectives_missing_evidence_path_is_an_error(open_vault: Vault):
     assert len(found) == 1 and found[0]["level"] == "error"
 
 
+# ----------------------------------------- Synthesis evidence logs (NOT-706) ---
+
+EVIDENCE_LOG_SHAPE = (
+    "# Retired objectives (append-only)\n"
+    "\n"
+    "*Append-only: retire an objective by appending one line; never edit history.*\n"
+    "\n"
+    "<!-- - YYYY-MM-DD — <title> — **Outcome:** <outcome> — Area: <area>, opened YYYY-MM-DD -->\n"
+    "\n"
+    "- 2026-11-01 — Ship the pilot — **Outcome:** shipped to three buyers"
+    " — Area: acme, opened 2026-07-01\n"
+)
+
+
+def test_objectives_evidence_log_has_no_area_summary_errors(vault: Path, open_vault: Vault):
+    _write(vault, "Synthesis/Objectives.evidence.md", EVIDENCE_LOG_SHAPE)
+    report = lint_paths(open_vault, ["Synthesis/Objectives.evidence.md"])
+    assert report["errors"] == []
+    assert report["ok"]
+    for code in ("missing_synthesized", "synthesis_over_cap", "disallowed_section"):
+        assert _by_code(report["errors"], code) == []
+
+
+def test_objectives_evidence_log_over_synthesis_cap_has_no_errors(open_vault: Vault):
+    retirements = "".join(
+        f"- 2026-10-{(n % 28) + 1:02d} — Retired push {n} — **Outcome:** superseded"
+        " — Area: acme, opened 2026-07-01\n"
+        for n in range(130)
+    )
+    text = EVIDENCE_LOG_SHAPE + retirements
+    assert len(text.splitlines()) > 120  # default synthesis_cap
+    issues = lint_text(open_vault, "Synthesis/Objectives.evidence.md", text)
+    assert [i for i in issues if i["level"] == "error"] == []
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["Synthesis/kite/Notes.evidence.md", "Synthesis/Direction/kite.evidence.md"],
+)
+def test_nested_synthesis_evidence_logs_skip_schema_rules(open_vault: Vault, rel: str):
+    # No frontmatter, a section no schema allows here, and an unshaped item:
+    # an area summary would report missing_synthesized/disallowed_section and
+    # a direction note bad_direction_item.
+    text = "# Kite notes (append-only)\n\n## Principles\n\n- an unshaped item\n"
+    issues = lint_text(open_vault, rel, text)
+    assert [i for i in issues if i["level"] == "error"] == []
+    for code in ("missing_synthesized", "disallowed_section", "bad_direction_item"):
+        assert _by_code(issues, code) == []
+
+
+def test_synthesis_evidence_log_link_checks_still_apply(open_vault: Vault):
+    text = EVIDENCE_LOG_SHAPE + "\nSee [[Nope]] for context.\n"
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/Objectives.evidence.md", text), "unresolved_link"
+    )
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
 # ----------------------------------------------------------------- Links ---
 
 

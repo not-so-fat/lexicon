@@ -99,7 +99,7 @@ objectives_edit = "require_approval"
 interval_minutes = 3
 ```
 
-The engine classifies edits to `Synthesis/Direction/<area>.md` and `Synthesis/Objectives.md` by target path as `direction_edit` and `objectives_edit`. Both default to `require_approval`.
+The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is the append-only objectives retirement log; generally `Synthesis/**/*.evidence.md` files are evidence logs). Both default to `require_approval`.
 
 An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains blocked until the owner approves that specific revision. Store pending items in the engine-managed queue described below. Dependent changes wait and independent changes can proceed.
 

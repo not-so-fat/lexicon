@@ -19,6 +19,7 @@ import pytest
 from lexicon.cli import main
 from lexicon.errors import LexiconError
 from lexicon.triage import apply_record, build_queue, load_records, submit_plan
+from lexicon.triage.plan import _check_target_root, _classify_by_path
 from lexicon.triage.records import record_rel
 from lexicon.vault import Vault
 from lexicon.writes import write_session
@@ -67,6 +68,21 @@ IDEA_NEW = (
     "\n# Pilot hunch\n\nThe pilot may expand.\n"
 )
 BULLET = "- 2026-11-28 — decided to pilot — Source: [[chat1]]"
+OBJECTIVES_EVIDENCE_PATH = "Synthesis/Objectives.evidence.md"
+OBJECTIVES_EVIDENCE = (
+    "# Retired objectives (append-only)\n"
+    "\n"
+    "*Append-only: retire an objective by appending one line; never edit history.*\n"
+    "\n"
+    "<!-- - YYYY-MM-DD — <title> — **Outcome:** <outcome> — Area: <area>, opened YYYY-MM-DD -->\n"
+    "\n"
+    "- 2026-11-01 — Ship the pilot — **Outcome:** shipped to three buyers"
+    " — Area: acme, opened 2026-07-01\n"
+)
+OBJECTIVES_EVIDENCE_NEW = OBJECTIVES_EVIDENCE + (
+    "- 2026-11-28 — Expand the pilot — **Outcome:** folded into phase two"
+    " — Area: acme, opened 2026-08-01\n"
+)
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -323,6 +339,56 @@ def test_objectives_edit_pending_under_default_policy(open_vault: Vault):
     assert [entry["id"] for entry in result["pending"]] == ["op-obj-1"]
     assert (root / "Synthesis/Objectives.md").read_text(encoding="utf-8") == OBJECTIVES
     assert _record(root, "op-obj-1")["status"] == "pending"
+
+
+def test_objectives_evidence_log_edit_pending_under_default_policy(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, OBJECTIVES_EVIDENCE_PATH, OBJECTIVES_EVIDENCE)
+    vault = _set_policy(root, None)  # omitted types require approval
+    op = {
+        "id": "op-objev-1",
+        "type": "objectives_edit",
+        "summary": "retire the pilot objective",
+        "sources": [CHAT_PATH],
+        "target": OBJECTIVES_EVIDENCE_PATH,
+        "expected_revision": vault.revision(OBJECTIVES_EVIDENCE_PATH),
+        "content": OBJECTIVES_EVIDENCE_NEW,
+    }
+    result, code = submit_plan(vault, _plan(vault, [op]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-objev-1"]
+    assert (root / OBJECTIVES_EVIDENCE_PATH).read_text(encoding="utf-8") == OBJECTIVES_EVIDENCE
+    assert _record(root, "op-objev-1")["status"] == "pending"
+
+
+def test_synthesis_edit_on_objectives_evidence_log_is_type_mismatch(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, OBJECTIVES_EVIDENCE_PATH, OBJECTIVES_EVIDENCE)
+    op = _synthesis_op(
+        open_vault,
+        target=OBJECTIVES_EVIDENCE_PATH,
+        expected_revision=open_vault.revision(OBJECTIVES_EVIDENCE_PATH),
+        content=SYNTHESIS_NEW,
+    )
+    result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW)
+    assert code == 1
+    assert result["ok"] is False
+    assert [entry["id"] for entry in result["invalid"]] == ["op-syn-1"]
+    assert "type_mismatch" in _error_codes(_record(root, "op-syn-1"))
+
+
+def test_objectives_evidence_log_path_classification():
+    assert _classify_by_path("Synthesis/Objectives.evidence.md") == "objectives_edit"
+    assert _check_target_root("acme", "objectives_edit", "Synthesis/Objectives.evidence.md") is None
+    assert (
+        _check_target_root("acme", "synthesis_edit", "Synthesis/Objectives.evidence.md")
+        is not None
+    )
+    # Other evidence logs keep their current classification.
+    assert _classify_by_path("Synthesis/Direction/kite.evidence.md") == "direction_edit"
+    assert _classify_by_path("Synthesis/kite/Notes.evidence.md") == "synthesis_edit"
 
 
 def test_direction_edit_classified_by_path(open_vault: Vault):

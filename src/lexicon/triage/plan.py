@@ -181,21 +181,21 @@ def _check_target_root(area: str, change_type: str, target: str) -> str | None:
         if (
             not target.startswith("Synthesis/")
             or target.startswith("Synthesis/Direction/")
-            or target == "Synthesis/Objectives.md"
+            or target in ("Synthesis/Objectives.md", "Synthesis/Objectives.evidence.md")
         ):
             return f"target {target} is not a general Synthesis note"
     elif change_type == "direction_edit":
         if not target.startswith("Synthesis/Direction/"):
             return f"target {target} is outside Synthesis/Direction/"
     elif change_type == "objectives_edit":
-        if target != "Synthesis/Objectives.md":
-            return f"target {target} is not Synthesis/Objectives.md"
+        if target not in ("Synthesis/Objectives.md", "Synthesis/Objectives.evidence.md"):
+            return f"target {target} is not Synthesis/Objectives.md or its evidence log"
     return None
 
 
 def _classify_by_path(target: str) -> str | None:
     """The edit type a Synthesis target path implies, or ``None``."""
-    if target == "Synthesis/Objectives.md":
+    if target in ("Synthesis/Objectives.md", "Synthesis/Objectives.evidence.md"):
         return "objectives_edit"
     if target.startswith("Synthesis/Direction/"):
         return "direction_edit"
