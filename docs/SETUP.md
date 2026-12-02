@@ -4,18 +4,17 @@ Lexicon turns scattered notes, chats, meetings, and clippings into a searchable 
 
 The flow has three stages. First you **collect**: dump everything raw into `Sources/`, including agent chats, meeting notes, and web clippings. Then **AI curation** distills sources into dated `Evidence/` statements and proposes `Synthesis/` updates through triage. Finally **owner curation**: you review and approve the proposed synthesis changes, so the curated record only changes when you say so.
 
-This page takes you from an empty machine to that loop with one command. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
+This page takes you from an empty machine to that loop in a few commands. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
 
 ## Requirements
 
 - macOS or Linux.
-- git.
-- Node 22 (Python comes via uv, which the installer fetches for you).
+- git, Node 22, gh, uv.
 
 On macOS:
 
 ```bash
-brew install git node@22
+brew install git node@22 gh uv
 export PATH="$(brew --prefix node@22)/bin:$PATH"
 ```
 
@@ -23,29 +22,27 @@ On Debian/Ubuntu:
 
 ```bash
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y git nodejs
+sudo apt-get install -y git nodejs gh
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-`lexicon setup` checks these prerequisites and prints the fix when one is missing.
+`lexicon setup` re-checks the toolchain and prints the fix when one is missing.
 
 ## Install
 
-Run the one-liner with your private vault's git URL:
+With the Requirements installed:
+
+```bash
+uv tool install lexicon-kb
+lexicon setup --vault <your-private-vault-git-url> --path "$HOME/vault"
+```
+
+`lexicon setup` checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup).
+
+Without uv, use the fallback one-liner instead. It installs uv if it is missing, then installs the pinned `lexicon-kb` tool and runs `lexicon setup`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault"
-```
-
-The one-liner installs uv if it is missing, installs the pinned `lexicon-kb` tool, then runs `lexicon setup`, which checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault" --fix-obsidian-git
-```
-
-If you already have the `lexicon` tool, skip the one-liner and run setup directly:
-
-```bash
-lexicon setup --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
 Then confirm the machine is healthy:
@@ -79,21 +76,18 @@ git push -u origin main
 
 Note templates are served on demand by `lexicon template` and are never copied into the vault. The first `lexicon sync` commits locally and reports `no_upstream`; after the manual push, later syncs commit, pull with rebase, and push on their own. Engine writes such as captures and approvals commit and sync immediately, so a manual `lexicon sync` mostly matters after you edit files by hand.
 
-Then run the one-liner above (or `lexicon setup --path "$HOME/vault"`) to finish the machine setup: prerequisites, QMD backend, index, and timer.
+Then run `lexicon setup --path "$HOME/vault"` (or the fallback one-liner above) to finish the machine setup: prerequisites, QMD backend, index, and timer.
 
 ## Upgrade
 
-Re-run the one-liner; it is a no-op when the pinned release is already installed:
+```bash
+uv tool upgrade lexicon-kb && lexicon setup --path "$HOME/vault"
+```
+
+Without uv, re-run the fallback one-liner; it is a no-op when the pinned release is already installed:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault"
-```
-
-Or upgrade the tool and re-run setup yourself:
-
-```bash
-uv tool upgrade lexicon-kb
-lexicon setup --path "$HOME/vault"
 ```
 
 Then check health:
@@ -302,7 +296,7 @@ The default search mode is BM25 keyword retrieval over per-tier QMD collections,
 
 ## Appendix: manual install
 
-If you cannot pipe the installer to `sh`, do by hand what the one-liner automates. Install the [Requirements](#requirements) above, then install uv itself — the Requirements rely on the one-liner to fetch it, which this path skips — without piping to `sh`:
+If you cannot pipe the installer to `sh`, do by hand what the fallback one-liner automates. Install the [Requirements](#requirements) above, installing uv from a package manager where piping to `sh` is blocked:
 
 ```bash
 brew install uv   # macOS
