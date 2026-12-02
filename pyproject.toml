@@ -42,7 +42,7 @@ version = {attr = "lexicon.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-lexicon = ["templates/vault/*.md", "templates/vault/gitignore", "templates/notes/*.md"]
+lexicon = ["templates/vault/*.md", "templates/vault/gitignore", "templates/notes/*.md", "templates/guides/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

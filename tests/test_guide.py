@@ -1,0 +1,211 @@
+"""``lexicon guide``: serve packaged workflow guides without a vault."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from importlib import resources
+from pathlib import Path
+
+import pytest
+
+from lexicon.cli import main
+from lexicon.guides import NAMES
+
+EXPECTED = {
+    "process_meeting": "Turn Fireflies/HiDock/manual transcripts into meeting notes and evidence",
+    "triage_area": "Recap one area, rewrite its synthesis, and clean the Ideas queue",
+    "weekly_review": "Review objectives and Direction across all areas",
+}
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _packaged_text(name: str) -> str:
+    return (
+        resources.files("lexicon") / "templates" / "guides" / f"{name}.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_names_are_exactly_the_three():
+    assert NAMES == tuple(sorted(EXPECTED))
+    assert [name for name in NAMES] == [
+        "process_meeting", "triage_area", "weekly_review"]
+
+
+def test_list_prints_one_line_per_name_sorted(capsys):
+    assert main(["guide", "--list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split("  ")[0] for line in lines] == sorted(EXPECTED)
+    for line, name in zip(lines, sorted(EXPECTED)):
+        assert line == f"{name}  {EXPECTED[name]}"
+
+
+def test_list_json_returns_guides(capsys):
+    assert main(["--json", "guide", "--list"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert [entry["name"] for entry in payload["guides"]] == sorted(EXPECTED)
+    for entry in payload["guides"]:
+        assert set(entry) == {"name", "description"}
+        assert entry["description"] == EXPECTED[entry["name"]]
+        assert entry["description"].strip()
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED))
+def test_get_prints_packaged_file_byte_for_byte(
+    name, tmp_path, monkeypatch, capsys
+):
+    """Works outside any vault and ignores ``--root``/``LEXICON_ROOT``."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)  # not a vault
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    assert main(["guide", name]) == 0
+    assert capsys.readouterr().out == _packaged_text(name)
+    # An explicit root (even a bogus one) must not matter either.
+    assert main(["--root", str(elsewhere), "guide", name]) == 0
+    assert capsys.readouterr().out == _packaged_text(name)
+    monkeypatch.setenv("LEXICON_ROOT", str(elsewhere))
+    assert main(["guide", name]) == 0
+    assert capsys.readouterr().out == _packaged_text(name)
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED))
+def test_get_json_returns_name_and_text(name, capsys):
+    assert main(["--json", "guide", name]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"ok": True, "name": name, "text": _packaged_text(name)}
+
+
+def test_unknown_name_exits_2_and_names_valid_names(capsys):
+    assert main(["guide", "nope"]) == 2
+    err = capsys.readouterr().err
+    assert "unknown_guide" in err
+    for name in sorted(EXPECTED):
+        assert name in err
+
+
+def test_unknown_name_json_reports_error_code(capsys):
+    assert main(["--json", "guide", "nope"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unknown_guide"
+    for name in sorted(EXPECTED):
+        assert name in payload["error"]["message"]
+
+
+def test_neither_name_nor_list_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main(["guide"])
+    assert excinfo.value.code == 2
+    assert "expected a guide NAME or --list" in capsys.readouterr().err
+
+
+# Content: each guide keeps its source paths and the engine contracts.
+
+
+def test_process_meeting_keeps_ingestion_paths_and_engine_flow():
+    text = _packaged_text("process_meeting")
+    for needle in (
+        "Sources/Transcripts/Fireflies/<account>/",
+        "Sources/Transcripts/HiDock/",
+        "Sources/Transcripts/Manual/",
+        "Sources/Meetings/<area>/",
+        "Evidence/<area>/",
+        "lexicon fireflies fetch-date",
+        "lexicon hidock run",
+        "lexicon capture --kind meeting",
+        "lexicon capture --kind transcript --origin manual",
+        "lexicon triage queue",
+        "lexicon triage submit",
+        "lexicon triage pending",
+        "new_evidence",
+        "Synthesis/Direction/",
+        "Synthesis/Objectives.md",
+        "lexicon lint",
+        "lexicon triage approve",
+        "lexicon triage reject",
+    ):
+        assert needle in text, needle
+    # Owner boundary: agents never approve.
+    assert "never run `lexicon triage approve`" in text
+
+
+def test_triage_area_keeps_submit_pending_and_review_boundary():
+    text = _packaged_text("triage_area")
+    for needle in (
+        "Synthesis/<area>.md",
+        "synthesized:",
+        "lexicon triage queue",
+        "lexicon triage submit",
+        "lexicon triage pending",
+        "synthesis_edit",
+        "idea_create",
+        "idea_status",
+        "Direction candidates",
+        "Synthesis/Direction/",
+        "Synthesis/Objectives.md",
+        "Metadata/recap/<area>/YYYY-MM.md",
+        "lexicon lint",
+        "lexicon triage approve",
+        "lexicon triage reject",
+    ):
+        assert needle in text, needle
+    assert "never run `lexicon triage approve`" in text
+
+
+def test_weekly_review_keeps_review_schema_and_kind_review():
+    text = _packaged_text("weekly_review")
+    for needle in (
+        "Synthesis/Objectives.md",
+        "Synthesis/Objectives.evidence.md",
+        "Synthesis/Direction/<area>.md",
+        '"kind": "review"',
+        "lexicon triage submit",
+        "lexicon triage pending",
+        "moving",
+        "stalled",
+        "drifting",
+        "[WIG]",
+        "Done when",
+        "Obstacle",
+        "direction_edit",
+        "objectives_edit",
+        "Metadata/review/YYYY-Www.md",
+        "lexicon lint",
+        "lexicon index",
+        "lexicon triage approve",
+        "lexicon triage reject",
+    ):
+        assert needle in text, needle
+    assert "never run `lexicon triage approve`" in text
+    assert "numeric score" in text
+
+
+def test_guides_never_reference_legacy_top_level_paths():
+    """Engine layout only: no bare ``Direction/`` or ``Objectives.md``."""
+    import re
+
+    for name in EXPECTED:
+        text = _packaged_text(name)
+        for match in re.finditer(r"`(Direction/[^`]*|Objectives\.md[^`]*)`", text):
+            snippet = match.group(1)
+            assert False, f"{name}: legacy path `{snippet}`"
+
+
+def test_pyproject_packages_guides_in_the_wheel():
+    """The ``templates/guides/*.md`` glob must cover all three guides."""
+    import fnmatch
+
+    with (ROOT / "pyproject.toml").open("rb") as fh:
+        data = tomllib.load(fh)
+    patterns = data["tool"]["setuptools"]["package-data"]["lexicon"]
+    assert "templates/guides/*.md" in patterns
+    base = ROOT / "src" / "lexicon"
+    for name in EXPECTED:
+        rel = f"templates/guides/{name}.md"
+        assert (base / rel).is_file(), rel
+        assert any(
+            fnmatch.fnmatch(rel, pattern) for pattern in patterns
+        ), rel
