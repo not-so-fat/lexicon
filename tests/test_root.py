@@ -201,3 +201,54 @@ def test_invalid_default_config_ignored(tmp_path, monkeypatch):
     with pytest.raises(LexiconError) as excinfo:
         resolve_root(cwd=str(empty))
     assert excinfo.value.code == "root_not_found"
+
+
+def test_write_default_root_inserts_before_table(tmp_path, monkeypatch):
+    import tomllib
+
+    config = _isolate_config(tmp_path, monkeypatch)
+    target = _init_raw(tmp_path / "target", "target-vault")
+    from lexicon.vault import read_default_root, write_default_root
+
+    seeded = config / "lexicon" / "config.toml"
+    seeded.parent.mkdir(parents=True, exist_ok=True)
+    seeded.write_text('[other]\nkey = "keep"\n', encoding="utf-8")
+
+    path, changed = write_default_root(target)
+
+    assert changed is True
+    assert read_default_root() == str(target)
+    with path.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(target)
+    assert data["other"]["key"] == "keep"
+
+    _, again = write_default_root(target)
+    assert again is False
+
+
+def test_write_default_root_replaces_top_level_before_table(
+    tmp_path, monkeypatch
+):
+    import tomllib
+
+    config = _isolate_config(tmp_path, monkeypatch)
+    first = _init_raw(tmp_path / "first", "first-vault")
+    second = _init_raw(tmp_path / "second", "second-vault")
+    from lexicon.vault import read_default_root, write_default_root
+
+    seeded = config / "lexicon" / "config.toml"
+    seeded.parent.mkdir(parents=True, exist_ok=True)
+    seeded.write_text(
+        f'default_root = "{first}"\n[other]\nkey = "keep"\n',
+        encoding="utf-8",
+    )
+
+    _, changed = write_default_root(second)
+
+    assert changed is True
+    assert read_default_root() == str(second)
+    with seeded.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(second)
+    assert data["other"]["key"] == "keep"

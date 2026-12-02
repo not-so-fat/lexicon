@@ -362,6 +362,41 @@ def _read_git_origin(directory: Path) -> str | None:
     return None
 
 
+def _is_git_worktree_root(directory: Path) -> bool:
+    """Return True when ``directory`` is itself a git worktree root.
+
+    Filesystem-only (no git subprocess): a ``.git`` directory means a
+    checkout root, and a ``.git`` file with a ``gitdir:`` pointer to an
+    existing directory covers linked worktrees. A directory merely
+    nested under an unrelated checkout has no ``.git`` of its own and
+    yields False. Absent ``origin`` still counts as a checkout.
+    """
+    dot_git = directory / ".git"
+    try:
+        if dot_git.is_dir():
+            return True
+        if dot_git.is_file():
+            try:
+                text = dot_git.read_text(encoding="utf-8").strip()
+            except OSError:
+                return False
+            if not text.startswith("gitdir:"):
+                return False
+            gitdir = text[len("gitdir:"):].strip()
+            if not gitdir:
+                return False
+            base = Path(gitdir)
+            if not base.is_absolute():
+                base = directory / gitdir
+            try:
+                return base.is_dir()
+            except OSError:
+                return False
+        return False
+    except OSError:
+        return False
+
+
 def _vault_from(directory: Path) -> Vault:
     return Vault(directory)
 
@@ -412,6 +447,16 @@ def check_vault(
                 return (_step("vault", "fail", exc.message), None)
             return (_step("vault", "changed", f"cloned {url} to {directory}"), vault)
         if (directory / MARKER_NAME).is_file():
+            if not _is_git_worktree_root(directory):
+                return (
+                    _step(
+                        "vault", "fail",
+                        f"{directory} has {MARKER_NAME} but is not a git checkout;"
+                        f" clone {url} to an empty directory or adopt a git checkout",
+                        f"git clone {url} <empty-dir>",
+                    ),
+                    None,
+                )
             try:
                 vault = _vault_from(directory)
             except LexiconError as exc:

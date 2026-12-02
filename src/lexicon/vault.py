@@ -73,11 +73,28 @@ def _toml_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _is_toml_table_header(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    return stripped.startswith("[")
+
+
+def _is_default_root_line(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith(DEFAULT_ROOT_KEY):
+        return False
+    rest = stripped[len(DEFAULT_ROOT_KEY):].lstrip()
+    return rest.startswith("=")
+
+
 def write_default_root(root: str | Path) -> tuple[Path, bool]:
     """Record ``default_root`` in the user config.
 
     Returns ``(path, changed)``; ``changed`` is False when the file
     already recorded the same absolute path. Preserves unrelated lines.
+    The key is always written at TOML top level (before any table
+    header) so ``read_default_root`` can find it.
     """
     target = Path(os.path.abspath(root))
     path = user_config_path()
@@ -91,20 +108,29 @@ def write_default_root(root: str | Path) -> tuple[Path, bool]:
             if read_default_root() == str(target):
                 return path, False
             lines = text.splitlines(keepends=True)
-            replaced = False
+            first_header: int | None = None
             for pos, line in enumerate(lines):
-                stripped = line.lstrip()
-                if stripped.startswith(f"{DEFAULT_ROOT_KEY}"):
-                    rest = stripped[len(DEFAULT_ROOT_KEY):].lstrip()
-                    if rest.startswith("="):
-                        lines[pos] = desired
-                        replaced = True
-                        break
-            if replaced:
+                if _is_toml_table_header(line):
+                    first_header = pos
+                    break
+            top_end = first_header if first_header is not None else len(lines)
+            top_matches = [
+                pos for pos in range(top_end) if _is_default_root_line(lines[pos])
+            ]
+            if top_matches:
+                lines[top_matches[0]] = desired
+                for pos in reversed(top_matches[1:]):
+                    del lines[pos]
                 path.write_text("".join(lines), encoding="utf-8")
                 return path, True
-            suffix = "" if not text or text.endswith("\n") else "\n"
-            path.write_text(f"{text}{suffix}{desired}", encoding="utf-8")
+            if first_header is None:
+                suffix = "" if not text or text.endswith("\n") else "\n"
+                path.write_text(f"{text}{suffix}{desired}", encoding="utf-8")
+                return path, True
+            if first_header > 0 and not lines[first_header - 1].endswith("\n"):
+                lines[first_header - 1] = lines[first_header - 1] + "\n"
+            lines.insert(first_header, desired)
+            path.write_text("".join(lines), encoding="utf-8")
             return path, True
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(desired, encoding="utf-8")

@@ -1232,3 +1232,148 @@ def test_index_missing_qmd_version_rebuilds(setup_env, capsys):
     assert _step(second, "index")["status"] == "changed"
     refreshed = json.loads(state_file.read_text(encoding="utf-8"))
     assert QMD_VERSION in refreshed["qmd_version"]
+
+
+# Shadowed PATH qmd: pinned local stays effective and idempotent
+
+
+def test_shadowed_path_qmd_uses_pinned_local_and_stays_fresh(
+    setup_env, capsys
+):
+    from lexicon.index import resolve_qmd_bin
+    from lexicon.vault import Vault
+
+    env = setup_env
+    _install_basics(env)
+    _write_exe(env["bin"] / "qmd", _fake_qmd_full("qmd 2.8.0 (old)"))
+    local_bin = _plant_local_pinned_qmd(env)
+    local = env["tmp"] / "shadow-vault"
+    init_vault(local, "shadow-vault")
+    state_file = (
+        env["cache"] / "lexicon" / "shadow-vault" / "qmd" / "state.json"
+    )
+
+    first, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    qmd_step = _step(first, "qmd")
+    assert qmd_step["status"] == "warn"
+    assert "shadows" in qmd_step["detail"]
+    assert _step(first, "index")["status"] == "changed"
+    recorded = json.loads(state_file.read_text(encoding="utf-8"))
+    assert QMD_VERSION in recorded["qmd_version"]
+    assert resolve_qmd_bin(Vault(local)) == str(local_bin)
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "qmd")["status"] == "warn"
+    assert _step(second, "index")["status"] == "skipped"
+    assert [step["status"] for step in second["steps"]].count("changed") == 0
+    again = json.loads(state_file.read_text(encoding="utf-8"))
+    assert QMD_VERSION in again["qmd_version"]
+
+
+# --vault adoption requires a git checkout
+
+
+def test_vault_with_marker_but_no_git_fails(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, _ = _make_bare(env)
+    plain = env["tmp"] / "marker-only"
+    init_vault(plain, "marker-only")
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(plain),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "vault")
+    assert step["status"] == "fail"
+    assert "not a git checkout" in step["detail"]
+    assert "git clone" in step["fix"]
+
+
+def test_vault_nested_under_unrelated_checkout_fails(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, _ = _make_bare(env)
+    outer = env["tmp"] / "outer-repo"
+    outer.mkdir()
+    _git(["init", "-b", "main"], cwd=outer)
+    nested = outer / "nested-vault"
+    init_vault(nested, "nested-vault")
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(nested),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "vault")
+    assert step["status"] == "fail"
+    assert "not a git checkout" in step["detail"]
+
+
+def test_vault_linked_worktree_adopts(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, src = _make_bare(env, vault_id="linked-vault")
+    linked = env["tmp"] / "linked"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+    assert (linked / ".git").is_file()
+    assert (linked / ".lexicon.toml").is_file()
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(linked),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "vault")["status"] in ("skipped", "warn")
+
+
+def test_default_root_seeded_table_config_stays_noop(
+    setup_env, capsys, monkeypatch
+):
+    import tomllib
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    (env["tmp"] / "canned.json").write_text("{}", encoding="utf-8")
+    config_file = env["config"] / "lexicon" / "config.toml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text('[other]\nkey = "keep"\n', encoding="utf-8")
+    local = env["tmp"] / "table-vault"
+    init_vault(local, "table-vault")
+
+    first, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(first, "default_vault")["status"] == "changed"
+    with config_file.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(local)
+    assert data["other"]["key"] == "keep"
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "default_vault")["status"] == "ok"
+    assert [step["status"] for step in second["steps"]].count("changed") == 0
+    with config_file.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(local)
+    assert data["other"]["key"] == "keep"

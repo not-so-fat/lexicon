@@ -73,13 +73,45 @@ def state_path(vault) -> Path:
     return qmd_dir(vault) / STATE_NAME
 
 
-def resolve_qmd_bin(vault) -> str:
-    """Resolve the QMD binary: env, then marker config, then PATH,
-    then the user-level install at ``~/.local/bin/qmd``.
+def _probe_qmd_version(binary: str) -> str | None:
+    """Return the parsed ``X.Y.Z`` for a binary, or ``None`` on failure."""
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_qmd_version((proc.stdout or "") + (proc.stderr or ""))
 
-    The last fallback keeps a fresh ``lexicon setup`` usable when
-    ``~/.local/bin`` is not yet on PATH. Raises ``qmd_unavailable``
-    when no usable binary is found.
+
+def _same_binary(first: str, second: str) -> bool:
+    try:
+        if os.path.abspath(first) == os.path.abspath(second):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def resolve_qmd_bin(vault) -> str:
+    """Resolve the QMD binary: env, then marker config, then PATH/local.
+
+    When no explicit override wins and both a PATH ``qmd`` and the
+    user-level install at ``~/.local/bin/qmd`` exist, the verified
+    pinned local binary wins over a non-pinned PATH binary. This keeps
+    ``build_index``/``search`` on the pinned engine even when an older
+    ``qmd`` shadows it on PATH (``lexicon setup`` still warns about
+    the shadow). The local fallback also keeps a fresh setup usable
+    when ``~/.local/bin`` is not yet on PATH. Raises
+    ``qmd_unavailable`` when no usable binary is found.
     """
     for candidate in (os.environ.get(QMD_BIN_ENV_VAR), vault.config.search_qmd_bin):
         if not candidate:
@@ -92,10 +124,17 @@ def resolve_qmd_bin(vault) -> str:
             )
         return resolved
     found = shutil.which("qmd")
+    local = qmd_local_bin()
+    local_exists = local.is_file()
+    if found is not None and local_exists and not _same_binary(found, str(local)):
+        if _probe_qmd_version(str(local)) == QMD_VERSION and _probe_qmd_version(
+            found
+        ) != QMD_VERSION:
+            return str(local)
+        return found
     if found is not None:
         return found
-    local = qmd_local_bin()
-    if local.is_file():
+    if local_exists:
         return str(local)
     raise LexiconError(
         "qmd_unavailable",
