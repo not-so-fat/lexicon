@@ -20,6 +20,7 @@ from lexicon import obsidian_git
 from lexicon.commands import sync as sync_cmd
 from lexicon.config import MARKER_NAME
 from lexicon.errors import LexiconError
+from lexicon.plugins import plugins_dir
 from lexicon.qmd_pin import QMD_VERSION
 from lexicon.qmd_pin import qmd_local_bin as pinned_qmd_local_bin
 from lexicon.vault import Vault, read_default_root, resolve_root, user_config_path
@@ -648,6 +649,112 @@ def check_obsidian_git(
     )
 
 
+# Optional plugins
+
+
+FIREFLIES_ENV_TEMPLATE = """\
+# Lexicon Fireflies plugin credentials (per account).
+# Fill in one triplet per account; add more suffixes (e.g. _acme) as needed.
+# Environment variables win over this file. Keep this file out of any vault.
+FIREFLIES_API_KEY_personal=
+EMAIL_personal=
+AREA_personal=
+"""
+
+KNOWN_PLUGINS = ("fireflies", "hidock")
+
+
+def check_plugin_fireflies(dry_run: bool = False) -> dict:
+    """Create the plugins dir (0700) and a fireflies.env template (0600).
+
+    Never overwrites an existing file and never touches the vault.
+    """
+    directory = plugins_dir()
+    env_file = directory / "fireflies.env"
+    if env_file.is_file():
+        return _step(
+            "plugin_fireflies", "skipped",
+            f"{env_file} already present; leaving untouched",
+        )
+    if dry_run:
+        return _step(
+            "plugin_fireflies", "changed",
+            f"would create {env_file} (0600)",
+        )
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError as exc:
+        return _step(
+            "plugin_fireflies", "fail", f"cannot create {directory}: {exc}"
+        )
+    try:
+        fd = os.open(str(env_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return _step(
+            "plugin_fireflies", "skipped",
+            f"{env_file} already present; leaving untouched",
+        )
+    except OSError as exc:
+        return _step(
+            "plugin_fireflies", "fail", f"cannot write {env_file}: {exc}"
+        )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(FIREFLIES_ENV_TEMPLATE)
+        os.chmod(env_file, 0o600)
+    except OSError as exc:
+        try:
+            env_file.unlink()
+        except OSError:
+            pass
+        return _step(
+            "plugin_fireflies", "fail", f"cannot write {env_file}: {exc}"
+        )
+    return _step(
+        "plugin_fireflies", "changed",
+        f"created {env_file} (0600); fill in credentials, then run"
+        " `lexicon fireflies fetch-date --help`",
+    )
+
+
+def check_plugin_hidock() -> dict:
+    """Report whether HIDOCK_ORGANIZER_ROOT is set. Never writes anything."""
+    root = (os.environ.get("HIDOCK_ORGANIZER_ROOT") or "").strip()
+    if root:
+        return _step(
+            "plugin_hidock", "ok",
+            f"HIDOCK_ORGANIZER_ROOT={root}; next: lexicon hidock run",
+        )
+    return _step(
+        "plugin_hidock", "warn",
+        "HIDOCK_ORGANIZER_ROOT is not set; next: lexicon hidock run",
+        "export HIDOCK_ORGANIZER_ROOT=<hinotes_organizer checkout>",
+    )
+
+
+def _plugin_steps(
+    with_plugins: list[str] | None, dry_run: bool = False
+) -> list[dict]:
+    steps: list[dict] = []
+    seen: set[str] = set()
+    for name in with_plugins or []:
+        if name in seen:
+            continue
+        seen.add(name)
+        if name == "fireflies":
+            steps.append(check_plugin_fireflies(dry_run=dry_run))
+        elif name == "hidock":
+            steps.append(check_plugin_hidock())
+        else:
+            steps.append(
+                _step(
+                    f"plugin_{name}", "fail", f"unknown plugin: {name}",
+                    "lexicon setup --with fireflies  # or: --with hidock",
+                )
+            )
+    return steps
+
+
 # PATH
 
 
@@ -747,6 +854,7 @@ def run_setup(
     python_version: tuple[int, ...] | None = None,
     platform: str | None = None,
     lexicon_exe: str | None = None,
+    with_plugins: list[str] | None = None,
 ) -> dict:
     """Run every setup step in order and return the machine-readable report."""
     steps: list[dict] = []
@@ -767,6 +875,9 @@ def run_setup(
 
     vault_step, vault = check_vault(vault_url, path, dry_run=dry_run)
     steps.append(vault_step)
+    # Plugin preparation is vault-independent (XDG config only), so it runs
+    # in every path past prereqs, including vault failures and dry runs.
+    steps.extend(_plugin_steps(with_plugins, dry_run=dry_run))
     if vault is None:
         if dry_run and vault_step["status"] != "fail" and vault_url and path:
             planned = Path(os.path.abspath(path))

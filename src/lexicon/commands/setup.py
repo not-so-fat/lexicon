@@ -25,6 +25,11 @@ def register(subparsers) -> None:
         "--dry-run", action="store_true",
         help="Report what would change without writing.",
     )
+    parser.add_argument(
+        "--with", dest="with_plugins", action="append", default=None,
+        choices=("fireflies", "hidock"), metavar="PLUGIN",
+        help="Prepare an optional plugin (repeatable): fireflies, hidock.",
+    )
     parser.set_defaults(func=run)
 
 
@@ -37,6 +42,7 @@ def run(args) -> tuple[dict, int]:
         no_timer=bool(getattr(args, "no_timer", False)),
         no_index=bool(getattr(args, "no_index", False)),
         dry_run=bool(getattr(args, "dry_run", False)),
+        with_plugins=getattr(args, "with_plugins", None),
     )
     return result, 0 if result["ok"] else 1
 
