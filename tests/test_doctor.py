@@ -1353,8 +1353,8 @@ _FAKE_AUDIO_DOCTOR = """\
 #!/usr/bin/env python3
 import os
 import sys
-if sys.argv[1:] == ["--version"]:
-    print("audio-transcribe 1.2.3 (fake)")
+if sys.argv[1:] == ["--help"]:
+    print("usage: audio-transcribe FILE [--format json] (fake)")
 elif sys.argv[1:] == ["--check-key"]:
     if os.environ.get("ASSEMBLYAI_API_KEY"):
         print("key ok")
@@ -1374,7 +1374,7 @@ def _hide_audio(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
 def test_audio_checks_skip_when_optional_missing(
     doctor_env, capsys, monkeypatch
 ):
-    _hide_audio(monkeypatch, "ffmpeg", "audio-transcribe")
+    _hide_audio(monkeypatch, "ffmpeg", "ffprobe", "audio-transcribe")
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     assert _check(result, "audio_ffmpeg")["status"] == "skip"
     assert _check(result, "audio_processor")["status"] == "skip"
@@ -1387,10 +1387,33 @@ def test_audio_checks_skip_when_optional_missing(
 def test_audio_ffmpeg_ok(doctor_env, capsys, monkeypatch):
     _hide_audio(monkeypatch, "audio-transcribe")
     _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "audio_ffmpeg")
     assert check["status"] == "ok"
     assert "ffmpeg at" in check["detail"]
+    assert "ffprobe at" in check["detail"]
+
+
+def test_audio_ffmpeg_missing_ffprobe_warns(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe", "ffprobe")
+    _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_ffmpeg")
+    assert check["status"] == "warn"
+    assert "ffprobe not found" in check["detail"]
+    assert "ffmpeg at" in check["detail"]
+    assert "fix" in check
+
+
+def test_audio_ffmpeg_missing_ffmpeg_warns(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe", "ffmpeg")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_ffmpeg")
+    assert check["status"] == "warn"
+    assert "ffmpeg not found" in check["detail"]
+    assert "ffprobe at" in check["detail"]
 
 
 def test_audio_processor_ok_warn_and_missing(doctor_env, capsys, monkeypatch):
@@ -1399,13 +1422,13 @@ def test_audio_processor_ok_warn_and_missing(doctor_env, capsys, monkeypatch):
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "audio_processor")
     assert check["status"] == "ok"
-    assert "audio-transcribe 1.2.3 (fake)" in check["detail"]
+    assert "usage: audio-transcribe FILE [--format json] (fake)" in check["detail"]
 
     _write_exe(doctor_env["bin"] / "audio-transcribe", "#!/bin/sh\nexit 1\n")
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "audio_processor")
     assert check["status"] == "warn"
-    assert "did not report a version" in check["detail"]
+    assert "did not respond to --help" in check["detail"]
 
     _hide_audio(monkeypatch, "audio-transcribe")
     result, _ = _run_doctor(doctor_env, capsys=capsys)
@@ -1452,7 +1475,7 @@ def test_audio_key_skipped_without_processor(doctor_env, capsys, monkeypatch):
 
 def test_audio_missing_does_not_fail_core_doctor(doctor_env, capsys, monkeypatch):
     _make_healthy(doctor_env, capsys)
-    _hide_audio(monkeypatch, "ffmpeg", "audio-transcribe")
+    _hide_audio(monkeypatch, "ffmpeg", "ffprobe", "audio-transcribe")
     result, code = _run_doctor(doctor_env, capsys=capsys)
     assert code == 0
     assert result["ok"] is True
@@ -1463,6 +1486,7 @@ def test_audio_probes_use_argv_without_shell_and_no_provider(
 ):
     exe = _write_exe(doctor_env["bin"] / "audio-transcribe", _FAKE_AUDIO_DOCTOR)
     _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
     monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "secret-key-abc")
     seen: list = []
@@ -1484,4 +1508,4 @@ def test_audio_probes_use_argv_without_shell_and_no_provider(
     for argv, kwargs in audio_calls:
         assert isinstance(argv, list)
         assert kwargs.get("shell") in (None, False)
-        assert argv[1:] in (["--version"], ["--check-key"])
+        assert argv[1:] in (["--help"], ["--check-key"])

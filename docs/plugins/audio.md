@@ -54,9 +54,10 @@ lexicon doctor
 
 The `audio_key` check runs `audio-transcribe --check-key` only, and the
 report never quotes processor output, so no credential material can
-leak. `audio_ffmpeg` and `audio_processor` report the other two
-prerequisites; all three skip or warn, so a machine without them still
-reports a healthy core install.
+leak. `audio_ffmpeg` reports the ffmpeg/ffprobe media pair (an
+incomplete pair warns) and `audio_processor` probes the binary with the
+offline `--help` flag; all three skip or warn, so a machine without them
+still reports a healthy core install.
 
 ## Usage
 

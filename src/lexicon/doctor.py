@@ -494,19 +494,45 @@ def check_approval_deny() -> dict:
 
 
 def check_audio_ffmpeg() -> dict:
-    """ffmpeg must be present for ``lexicon audio transcribe`` (optional)."""
+    """ffmpeg and ffprobe must be present for ``lexicon audio transcribe``.
+
+    Optional: every processor media path needs both tools, so a missing
+    pair skips, an incomplete pair warns, and neither fails core doctor.
+    """
     ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
+    ffprobe = shutil.which("ffprobe")
+    if ffmpeg is None and ffprobe is None:
         return _check(
             "audio_ffmpeg", "skip",
-            "ffmpeg not found (needed only for `lexicon audio transcribe`)",
+            "ffmpeg and ffprobe not found"
+            " (needed only for `lexicon audio transcribe`)",
         )
-    return _check("audio_ffmpeg", "ok", f"ffmpeg at {ffmpeg}")
+    if ffmpeg is None or ffprobe is None:
+        if ffmpeg is None:
+            present, missing = "ffprobe", "ffmpeg"
+            present_path = ffprobe
+        else:
+            present, missing = "ffmpeg", "ffprobe"
+            present_path = ffmpeg
+        return _check(
+            "audio_ffmpeg", "warn",
+            f"{present} at {present_path} but {missing} not found"
+            " (both needed only for `lexicon audio transcribe`)",
+            "install ffmpeg (provides ffmpeg and ffprobe)",
+        )
+    return _check(
+        "audio_ffmpeg", "ok", f"ffmpeg at {ffmpeg}, ffprobe at {ffprobe}"
+    )
 
 
-def _probe_audio_version(executable: str) -> str | None:
+def _probe_audio_help(executable: str) -> str | None:
+    """Probe the processor with ``--help`` (it has no ``--version``).
+
+    Returns the first help line on success, else None. Read-only and
+    offline like every other doctor probe.
+    """
     try:
-        proc = _run([executable, "--version"])
+        proc = _run([executable, "--help"])
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -533,14 +559,14 @@ def check_audio_processor() -> dict:
             "audio-transcribe not found"
             " (needed only for `lexicon audio transcribe`)",
         )
-    version = _probe_audio_version(exe)
-    if version:
+    help_line = _probe_audio_help(exe)
+    if help_line:
         return _check(
-            "audio_processor", "ok", f"audio-transcribe at {exe} ({version})"
+            "audio_processor", "ok", f"audio-transcribe at {exe} ({help_line})"
         )
     return _check(
         "audio_processor", "warn",
-        f"audio-transcribe at {exe} did not report a version",
+        f"audio-transcribe at {exe} did not respond to --help",
         "lexicon setup --with audio",
     )
 
