@@ -2559,6 +2559,62 @@ def test_setup_agent_preserves_existing_and_backs_up(
     assert len(_claude_calls(env)) == calls_before
 
 
+def test_setup_agent_backups_preserve_private_permissions(
+    setup_env, capsys, monkeypatch
+):
+    """Backups of 0600 configs stay owner-only on every agent path."""
+    import stat
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-perms"
+    init_vault(local, "agent-perms")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    claude_path.write_text(
+        json.dumps({
+            "mcpServers": {"other": {"command": "other", "args": []}},
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "[mcp_servers.other]\ncommand = \"other\"\nargs = []\n",
+        encoding="utf-8",
+    )
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({"mcpServers": {}}) + "\n", encoding="utf-8",
+    )
+    paths = (claude_path, codex_path, cursor_path)
+    for path in paths:
+        path.chmod(0o600)
+        # A stale permissive backup from an older version must be both
+        # overwritten and tightened, not left world-readable.
+        stale = Path(f"{path}.lexicon-bak")
+        stale.write_bytes(b"stale")
+        stale.chmod(0o644)
+    before = tuple(path.read_bytes() for path in paths)
+    old_umask = os.umask(0o022)
+    try:
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+            capsys=capsys,
+        )
+    finally:
+        os.umask(old_umask)
+    assert code == 0
+    assert _step(result, "agent_claude")["status"] == "changed"
+    assert _step(result, "agent_codex")["status"] == "changed"
+    assert _step(result, "agent_cursor")["status"] == "changed"
+    for path, original in zip(paths, before):
+        backup = Path(f"{path}.lexicon-bak")
+        assert backup.read_bytes() == original, path
+        assert stat.S_IMODE(backup.stat().st_mode) == 0o600, path
+
+
 def test_setup_agent_spaced_vault_path(setup_env, capsys, monkeypatch):
     env = setup_env
     _install_basics(env)
