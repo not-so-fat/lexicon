@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -19,9 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon.errors import LexiconError
+from lexicon.qmd_pin import QMD_VERSION, qmd_local_bin
 
 QMD_BIN_ENV_VAR = "LEXICON_QMD_BIN"
-QMD_INSTALL_HINT = "npm install -g @tobilu/qmd@2.9.0"
+QMD_INSTALL_HINT = f"npm install -g @tobilu/qmd@{QMD_VERSION}"
 QMD_DIR_NAME = "qmd"
 INDEX_YML_NAME = "index.yml"
 INDEX_DB_NAME = "index.sqlite"
@@ -43,6 +45,15 @@ COLLECTION_IGNORE: tuple[str, ...] = (
 )
 
 _QMD_TIMEOUT_SECONDS = 120
+_QMD_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
+
+
+def parse_qmd_version(output: str | None) -> str | None:
+    """Extract ``X.Y.Z`` from ``qmd --version`` output or recorded state."""
+    if not output:
+        return None
+    match = _QMD_VERSION_RE.search(output)
+    return match.group(1) if match else None
 
 
 def qmd_dir(vault) -> Path:
@@ -62,10 +73,45 @@ def state_path(vault) -> Path:
     return qmd_dir(vault) / STATE_NAME
 
 
-def resolve_qmd_bin(vault) -> str:
-    """Resolve the QMD binary: env, then marker config, then PATH.
+def _probe_qmd_version(binary: str) -> str | None:
+    """Return the parsed ``X.Y.Z`` for a binary, or ``None`` on failure."""
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_qmd_version((proc.stdout or "") + (proc.stderr or ""))
 
-    Raises ``qmd_unavailable`` when no usable binary is found.
+
+def _same_binary(first: str, second: str) -> bool:
+    try:
+        if os.path.abspath(first) == os.path.abspath(second):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def resolve_qmd_bin(vault) -> str:
+    """Resolve the QMD binary: env, then marker config, then PATH/local.
+
+    When no explicit override wins and both a PATH ``qmd`` and the
+    user-level install at ``~/.local/bin/qmd`` exist, the verified
+    pinned local binary wins over a non-pinned PATH binary. This keeps
+    ``build_index``/``search`` on the pinned engine even when an older
+    ``qmd`` shadows it on PATH (``lexicon setup`` still warns about
+    the shadow). The local fallback also keeps a fresh setup usable
+    when ``~/.local/bin`` is not yet on PATH. Raises
+    ``qmd_unavailable`` when no usable binary is found.
     """
     for candidate in (os.environ.get(QMD_BIN_ENV_VAR), vault.config.search_qmd_bin):
         if not candidate:
@@ -78,12 +124,22 @@ def resolve_qmd_bin(vault) -> str:
             )
         return resolved
     found = shutil.which("qmd")
-    if found is None:
-        raise LexiconError(
-            "qmd_unavailable",
-            f"qmd binary not found on PATH (hint: {QMD_INSTALL_HINT})",
-        )
-    return found
+    local = qmd_local_bin()
+    local_exists = local.is_file()
+    if found is not None and local_exists and not _same_binary(found, str(local)):
+        if _probe_qmd_version(str(local)) == QMD_VERSION and _probe_qmd_version(
+            found
+        ) != QMD_VERSION:
+            return str(local)
+        return found
+    if found is not None:
+        return found
+    if local_exists:
+        return str(local)
+    raise LexiconError(
+        "qmd_unavailable",
+        f"qmd binary not found on PATH (hint: {QMD_INSTALL_HINT})",
+    )
 
 
 def qmd_env(vault) -> dict:
@@ -208,13 +264,19 @@ def index_exists(vault) -> bool:
 def compute_freshness(vault) -> dict:
     """Report index freshness without running QMD.
 
-    ``stale`` is True when the index is missing, the root changed, or any
-    tier ``.md`` file is newer than ``indexed_at``.
+    ``stale`` is True when the index is missing, the root changed, the
+    recorded QMD version is missing or not the pin, or any tier ``.md``
+    file is newer than ``indexed_at``.
     """
     state = read_state(vault)
     exists = index_exists(vault)
     indexed_at = state.get("indexed_at") if state else None
     if not exists or state is None or state.get("root") != str(vault.root):
+        return {"exists": exists, "indexed_at": indexed_at, "stale": True,
+                "stale_files": []}
+    recorded = state.get("qmd_version")
+    recorded_str = recorded if isinstance(recorded, str) else ""
+    if parse_qmd_version(recorded_str) != QMD_VERSION:
         return {"exists": exists, "indexed_at": indexed_at, "stale": True,
                 "stale_files": []}
     indexed_ts = _parse_indexed_at(indexed_at)

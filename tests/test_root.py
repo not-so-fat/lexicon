@@ -1,4 +1,4 @@
-"""Root resolution: ``--root`` beats ``LEXICON_ROOT`` beats walk-up."""
+"""Root resolution: ``--root`` beats ``LEXICON_ROOT`` beats walk-up beats default."""
 
 from __future__ import annotations
 
@@ -137,3 +137,118 @@ def test_cache_dir_defaults_to_home_cache(tmp_path, monkeypatch):
     target = _init_raw(tmp_path / "target", "target-vault")
     vault = Vault(target)
     assert vault.cache_dir == Path("~/.cache").expanduser() / "lexicon" / "target-vault"
+
+
+def _isolate_config(tmp_path, monkeypatch) -> Path:
+    config = tmp_path / "config"
+    config.mkdir(exist_ok=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    return config
+
+
+def test_default_root_used_when_no_other(tmp_path, monkeypatch):
+    _isolate_config(tmp_path, monkeypatch)
+    target = _init_raw(tmp_path / "default-target", "default-vault")
+    from lexicon.vault import write_default_root
+
+    write_default_root(target)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    vault = resolve_root(cwd=str(empty))
+    assert vault.root == target
+    assert vault.vault_id == "default-vault"
+
+
+def test_explicit_beats_default(tmp_path, monkeypatch):
+    _isolate_config(tmp_path, monkeypatch)
+    first = _init_raw(tmp_path / "first", "first-vault")
+    second = _init_raw(tmp_path / "second", "second-vault")
+    from lexicon.vault import write_default_root
+
+    write_default_root(second)
+    assert resolve_root(explicit=str(first)).vault_id == "first-vault"
+
+
+def test_env_beats_default(tmp_path, monkeypatch):
+    _isolate_config(tmp_path, monkeypatch)
+    first = _init_raw(tmp_path / "first", "first-vault")
+    second = _init_raw(tmp_path / "second", "second-vault")
+    from lexicon.vault import write_default_root
+
+    write_default_root(second)
+    monkeypatch.setenv("LEXICON_ROOT", str(first))
+    assert resolve_root(cwd=str(second)).vault_id == "first-vault"
+
+
+def test_walkup_beats_default(tmp_path, monkeypatch):
+    _isolate_config(tmp_path, monkeypatch)
+    inner = _init_raw(tmp_path / "outer" / "inner", "inner-vault")
+    elsewhere = _init_raw(tmp_path / "elsewhere", "elsewhere-vault")
+    from lexicon.vault import write_default_root
+
+    write_default_root(elsewhere)
+    assert resolve_root(cwd=str(inner)).vault_id == "inner-vault"
+
+
+def test_invalid_default_config_ignored(tmp_path, monkeypatch):
+    config = _isolate_config(tmp_path, monkeypatch)
+    bad = config / "lexicon" / "config.toml"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("default_root = [oops\n", encoding="utf-8")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(LexiconError) as excinfo:
+        resolve_root(cwd=str(empty))
+    assert excinfo.value.code == "root_not_found"
+
+
+def test_write_default_root_inserts_before_table(tmp_path, monkeypatch):
+    import tomllib
+
+    config = _isolate_config(tmp_path, monkeypatch)
+    target = _init_raw(tmp_path / "target", "target-vault")
+    from lexicon.vault import read_default_root, write_default_root
+
+    seeded = config / "lexicon" / "config.toml"
+    seeded.parent.mkdir(parents=True, exist_ok=True)
+    seeded.write_text('[other]\nkey = "keep"\n', encoding="utf-8")
+
+    path, changed = write_default_root(target)
+
+    assert changed is True
+    assert read_default_root() == str(target)
+    with path.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(target)
+    assert data["other"]["key"] == "keep"
+
+    _, again = write_default_root(target)
+    assert again is False
+
+
+def test_write_default_root_replaces_top_level_before_table(
+    tmp_path, monkeypatch
+):
+    import tomllib
+
+    config = _isolate_config(tmp_path, monkeypatch)
+    first = _init_raw(tmp_path / "first", "first-vault")
+    second = _init_raw(tmp_path / "second", "second-vault")
+    from lexicon.vault import read_default_root, write_default_root
+
+    seeded = config / "lexicon" / "config.toml"
+    seeded.parent.mkdir(parents=True, exist_ok=True)
+    seeded.write_text(
+        f'default_root = "{first}"\n[other]\nkey = "keep"\n',
+        encoding="utf-8",
+    )
+
+    _, changed = write_default_root(second)
+
+    assert changed is True
+    assert read_default_root() == str(second)
+    with seeded.open("rb") as fh:
+        data = tomllib.load(fh)
+    assert data["default_root"] == str(second)
+    assert data["other"]["key"] == "keep"

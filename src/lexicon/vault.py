@@ -13,6 +13,10 @@ from lexicon.errors import LexiconError
 
 ROOT_ENV_VAR = "LEXICON_ROOT"
 
+USER_CONFIG_DIR_NAME = "lexicon"
+USER_CONFIG_FILE_NAME = "config.toml"
+DEFAULT_ROOT_KEY = "default_root"
+
 _TIERS = {
     "Sources": "sources",
     "Evidence": "evidence",
@@ -32,6 +36,105 @@ _FRONTMATTER_SCAN_CAP = 1000
 def _default_cache_base() -> Path:
     raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
     return Path(raw).expanduser()
+
+
+def user_config_path() -> Path:
+    """Return ``${XDG_CONFIG_HOME:-~/.config}/lexicon/config.toml``."""
+    raw = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return Path(raw).expanduser() / USER_CONFIG_DIR_NAME / USER_CONFIG_FILE_NAME
+
+
+def read_default_root() -> str | None:
+    """Return the recorded ``default_root``, or ``None`` when unusable.
+
+    Never raises: a missing file, invalid TOML, or a non-string value
+    all yield ``None``.
+    """
+    path = user_config_path()
+    if not path.is_file():
+        return None
+    try:
+        import tomllib
+
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get(DEFAULT_ROOT_KEY)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value
+
+
+def _toml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _is_toml_table_header(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    return stripped.startswith("[")
+
+
+def _is_default_root_line(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith(DEFAULT_ROOT_KEY):
+        return False
+    rest = stripped[len(DEFAULT_ROOT_KEY):].lstrip()
+    return rest.startswith("=")
+
+
+def write_default_root(root: str | Path) -> tuple[Path, bool]:
+    """Record ``default_root`` in the user config.
+
+    Returns ``(path, changed)``; ``changed`` is False when the file
+    already recorded the same absolute path. Preserves unrelated lines.
+    The key is always written at TOML top level (before any table
+    header) so ``read_default_root`` can find it.
+    """
+    target = Path(os.path.abspath(root))
+    path = user_config_path()
+    desired = f"{DEFAULT_ROOT_KEY} = {_toml_quote(str(target))}\n"
+    if path.is_file():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        else:
+            if read_default_root() == str(target):
+                return path, False
+            lines = text.splitlines(keepends=True)
+            first_header: int | None = None
+            for pos, line in enumerate(lines):
+                if _is_toml_table_header(line):
+                    first_header = pos
+                    break
+            top_end = first_header if first_header is not None else len(lines)
+            top_matches = [
+                pos for pos in range(top_end) if _is_default_root_line(lines[pos])
+            ]
+            if top_matches:
+                lines[top_matches[0]] = desired
+                for pos in reversed(top_matches[1:]):
+                    del lines[pos]
+                path.write_text("".join(lines), encoding="utf-8")
+                return path, True
+            if first_header is None:
+                suffix = "" if not text or text.endswith("\n") else "\n"
+                path.write_text(f"{text}{suffix}{desired}", encoding="utf-8")
+                return path, True
+            if first_header > 0 and not lines[first_header - 1].endswith("\n"):
+                lines[first_header - 1] = lines[first_header - 1] + "\n"
+            lines.insert(first_header, desired)
+            path.write_text("".join(lines), encoding="utf-8")
+            return path, True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(desired, encoding="utf-8")
+    return path, True
 
 
 def _read_frontmatter_area(path: Path) -> str | None:
@@ -187,7 +290,7 @@ class Vault:
 
     @staticmethod
     def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = None) -> Vault:
-        """Resolve the vault root: explicit, ``LEXICON_ROOT``, then walk-up."""
+        """Resolve the vault root: explicit, ``LEXICON_ROOT``, walk-up, default."""
         return resolve_root(explicit=explicit, cwd=cwd)
 
 
@@ -203,10 +306,12 @@ def _walk_up(start: Path) -> Path | None:
 
 
 def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = None) -> Vault:
-    """Resolve the vault from ``--root``, ``LEXICON_ROOT``, or walk-up.
+    """Resolve the vault from ``--root``, ``LEXICON_ROOT``, walk-up, default.
 
-    A selected root without a marker, or no marker found at all, raises
-    ``root_not_found``. An invalid marker raises ``invalid_marker``.
+    Falls back last to ``default_root`` in the user config recorded by
+    ``lexicon setup``. A selected root without a marker, or no marker
+    found at all, raises ``root_not_found``. An invalid marker raises
+    ``invalid_marker``.
     """
     if explicit is not None:
         return Vault(explicit)
@@ -215,6 +320,9 @@ def resolve_root(explicit: str | Path | None = None, cwd: str | Path | None = No
         return Vault(from_env)
     base = Path(os.path.abspath(cwd if cwd is not None else os.getcwd()))
     found = _walk_up(base)
-    if found is None:
-        raise LexiconError("root_not_found", f"no {MARKER_NAME} found above {base}")
-    return Vault(found)
+    if found is not None:
+        return Vault(found)
+    default = read_default_root()
+    if default:
+        return Vault(default)
+    raise LexiconError("root_not_found", f"no {MARKER_NAME} found above {base}")
