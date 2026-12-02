@@ -66,7 +66,7 @@ See [Setup](docs/SETUP.md) for requirements, new vaults, and upgrades.
 
 ## Commands
 
-The engine CLI covers the whole loop: `lexicon setup`, `lexicon doctor`, `lexicon init`, `lexicon capture`, `lexicon search`, `lexicon read`, `lexicon triage`, `lexicon lint`, `lexicon sync`, `lexicon index`, `lexicon info`, `lexicon mcp`, `lexicon fireflies`, and `lexicon hidock`. Start hand-written notes from a packaged template with `lexicon template <kind>` (`lexicon template --list` lists the seven kinds); templates are served by the engine and never copied into the vault.
+The engine CLI covers the whole loop: `lexicon setup`, `lexicon doctor`, `lexicon init`, `lexicon capture`, `lexicon search`, `lexicon read`, `lexicon triage`, `lexicon lint`, `lexicon sync`, `lexicon index`, `lexicon info`, `lexicon mcp`, `lexicon fireflies`, `lexicon hidock`, and `lexicon guide`. Start hand-written notes from a packaged template with `lexicon template <kind>` (`lexicon template --list` lists the seven kinds); follow a packaged workflow with `lexicon guide <name>` (`process_meeting`, `triage_area`, `weekly_review`); templates and guides are served by the engine and never copied into the vault.
 
 ## More details
 

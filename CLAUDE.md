@@ -10,6 +10,7 @@ This repository ships the engine only: the `lexicon` CLI/MCP package (including 
 - `docs/` — engine docs. `DESIGN.md` is the spec; `SETUP.md`, `UPDATING.md`, `MEMORY_MODEL.md`, and `OBJECTIVES.md` describe the merged engine; `docs/plugins/` documents the ingestion subcommands.
 - `adapters/` — optional thin harness pointers (Cursor rules, Claude Code skills).
 - `src/lexicon/templates/notes/` — packaged note templates served by `lexicon template`.
+- `src/lexicon/templates/guides/` — packaged workflow guides served by `lexicon guide`, `lexicon_guide`, and MCP prompts.
 
 ## Working here
 
