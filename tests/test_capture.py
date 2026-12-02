@@ -12,6 +12,7 @@ import pytest
 
 from lexicon.cli import main
 from lexicon.capture import capture as capture_api
+from lexicon.capture.areas import load_registered_areas
 from lexicon.capture.store import parse_frontmatter
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "capture"
@@ -24,6 +25,11 @@ def _capture(vault, *args, capsys) -> tuple[int, dict]:
 
 def _read(vault, rel, capsys) -> tuple[int, dict]:
     code = main(["--root", str(vault), "--json", "read", rel])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def _lint(vault, rel, capsys) -> tuple[int, dict]:
+    code = main(["--root", str(vault), "--json", "lint", rel])
     return code, json.loads(capsys.readouterr().out)
 
 
@@ -739,3 +745,761 @@ def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
     )
     assert rev2["revision"] == 2
     assert rev2["revision_of"] == expected
+
+
+# ---------------------------------------------------------------------------
+# meeting / idea / clipping capture (NOT-730)
+# ---------------------------------------------------------------------------
+
+
+def _write_registry(vault: Path, areas: list[str]) -> Path:
+    reg = vault / "Metadata" / "area_registry.md"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(
+        "# Area registry\n\n" + "".join(f"- {area}\n" for area in areas),
+        encoding="utf-8",
+    )
+    return reg
+
+
+def _write_text_input(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _vault_files(vault: Path) -> set[str]:
+    return {
+        path.relative_to(vault).as_posix()
+        for path in vault.rglob("*")
+        if path.is_file()
+    }
+
+
+SIMPLE_CASES = [
+    {"kind": "meeting", "area_dir": "Sources/Meetings/acme", "extra": []},
+    {"kind": "idea", "area_dir": "Sources/Ideas/acme", "extra": []},
+    {
+        "kind": "clipping",
+        "area_dir": "Sources/Clippings",
+        "extra": ["--source", "Example", "--url", "https://example.com/x"],
+    },
+]
+
+
+def _simple_args(
+    tmp_path: Path, case: dict, title: str, body: str, name: str = "note.md"
+) -> list[str]:
+    input_path = _write_text_input(tmp_path, name, body)
+    return [
+        "--kind", case["kind"],
+        "--input", str(input_path),
+        "--title", title,
+        "--area", "acme",
+        *case["extra"],
+    ]
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_fills_template_and_places_note(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(
+        tmp_path, case, "Quarterly Review", "Discussed the pilot rollout.\n"
+    )
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["ok"] is True
+    assert result["created"] is True
+    assert result["revision"] == 1
+    assert result["revision_of"] is None
+    assert result["origin"] is None  # origin is optional for the new kinds
+    assert result["stable_id"]
+    assert result["path"].startswith(case["area_dir"] + "/")
+    assert result["path"].endswith(".md")
+    assert result["sync"]["status"] == "not_a_repo"
+    assert result["index"] == {"status": "skipped", "reason": "no_index"}
+
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    front = parse_frontmatter(text)
+    assert front["kind"] == case["kind"]
+    assert front["title"] == "Quarterly Review"
+    assert front["area"] == "acme"
+    assert front["content_sha256"] == result["content_sha256"]
+    assert front["captured"]
+    body = text.split("---", 2)[2]
+    assert "Discussed the pilot rollout." in body
+    assert "# Quarterly Review" in body
+    if case["kind"] == "meeting":
+        assert front["date"]
+        for section in (
+            "# Context",
+            "# Summary (factual)",
+            "# Decisions",
+            "# Action Items",
+            "# Unresolved Points",
+            "# Distilled",
+        ):
+            assert section in body
+    else:
+        assert front["created"]
+        assert f"  - {case['kind']}" in text  # the template's tag
+        assert "<!--" not in body  # the placeholder comment is filled
+    if case["kind"] == "clipping":
+        assert front["source"] == "Example"
+        assert front["url"] == "https://example.com/x"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_dedupes_and_never_clobbers(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "Same Title", "First version.\n")
+    code, first = _capture(vault, *args, capsys=capsys)
+    assert code == 0 and first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+
+    # Repeating unchanged content returns the existing path untouched.
+    code, second = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert second["path"] == first["path"]
+    assert second["created"] is False
+    assert second["content_sha256"] == first["content_sha256"]
+    assert (vault / first["path"]).read_bytes() == before
+
+    # Changed content under the same title lands in a new file.
+    changed = _simple_args(
+        tmp_path, case, "Same Title", "Second version.\n", name="note2.md"
+    )
+    code, third = _capture(vault, *changed, capsys=capsys)
+    assert code == 0
+    assert third["created"] is True
+    assert third["path"] != first["path"]
+    assert third["path"].startswith(case["area_dir"] + "/")
+    assert (vault / first["path"]).read_bytes() == before
+    assert "Second version." in (vault / third["path"]).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_unknown_area_leaves_vault_unchanged(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    args[args.index("--area") + 1] = "unregistered"
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_missing_registry_leaves_vault_unchanged(
+    vault, capsys, tmp_path, case
+):
+    (vault / "Metadata" / "area_registry.md").unlink()
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_pristine_init_ignores_commented_example(
+    vault, capsys, tmp_path, case
+):
+    """The packaged registry's commented ``- acme`` example registers nothing.
+
+    A freshly initialized vault rejects the example slug with
+    ``unknown_area`` (no note, and the failure precedes any commit), and
+    the same capture succeeds only after an active entry is added.
+    """
+    reg = vault / "Metadata" / "area_registry.md"
+    assert "- acme" in reg.read_text(encoding="utf-8")  # still the packaged file
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Pristine Note", "Body text.\n")
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+    _write_registry(vault, ["acme"])
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["created"] is True
+    assert result["path"].startswith(case["area_dir"] + "/")
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["../x", "..", ".", "a/b", "a\\b", "", "has space", "README.md"]
+)
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_unsafe_area_rejected_without_mutation(
+    vault, capsys, tmp_path, case, unsafe
+):
+    _write_registry(vault, ["acme"])
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    args[args.index("--area") + 1] = unsafe
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+    assert _vault_files(vault) == before
+    # Nothing escaped the vault next to it either.
+    assert not (vault.parent / "x.md").exists()
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_requires_title_and_area(vault, capsys, tmp_path, case):
+    _write_registry(vault, ["acme"])
+    no_title = _simple_args(tmp_path, case, "T", "Body.\n")
+    del no_title[no_title.index("--title") : no_title.index("--title") + 2]
+    code, payload = _capture(vault, *no_title, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+    no_area = _simple_args(tmp_path, case, "T", "Body.\n", name="b.md")
+    del no_area[no_area.index("--area") : no_area.index("--area") + 2]
+    code, payload = _capture(vault, *no_area, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_optional_origin_is_validated_and_stored(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "Origin Note", "Body.\n")
+    args += ["--origin", "claude-code"]
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["origin"] == "claude-code"
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["origin"] == "claude-code"
+
+    bad = _simple_args(tmp_path, case, "Bad Origin", "Body.\n", name="c.md")
+    bad += ["--origin", "Bad Origin!"]
+    code, payload = _capture(vault, *bad, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_origin"
+
+
+def test_simple_capture_reads_stdin(vault, capsys, monkeypatch):
+    _write_registry(vault, ["acme"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Stdin body.\n"))
+    code, result = _capture(
+        vault,
+        "--kind", "idea", "--input", "-",
+        "--title", "Stdin Idea", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"].startswith("Sources/Ideas/acme/")
+    assert "Stdin body." in (vault / result["path"]).read_text(encoding="utf-8")
+
+
+def test_simple_capture_custom_date_and_id(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(tmp_path, "m.md", "Dated body.\n")
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Dated Meeting", "--area", "acme", "--date", "2026-01-15",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == "Sources/Meetings/acme/2026-01-15-dated-meeting.md"
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["date"] == "2026-01-15"
+
+    bad = _write_text_input(tmp_path, "bad.md", "Body.\n")
+    code, payload = _capture(
+        vault,
+        "--kind", "idea", "--input", str(bad),
+        "--title", "Bad Date", "--area", "acme", "--date", "15.01.2026",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+    with_id = _write_text_input(tmp_path, "i.md", "ID body.\n")
+    code, result = _capture(
+        vault,
+        "--kind", "idea", "--input", str(with_id),
+        "--title", "ID Idea", "--area", "acme", "--id", "my-idea",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == "Sources/Ideas/acme/my-idea.md"
+
+
+def test_simple_capture_empty_input_rejected(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    empty = _write_text_input(tmp_path, "empty.md", "  \n\n")
+    code, payload = _capture(
+        vault,
+        "--kind", "idea", "--input", str(empty),
+        "--title", "Empty", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+@pytest.mark.parametrize("kind", ["meeting", "idea"])
+def test_simple_capture_source_url_only_for_clipping(
+    vault, capsys, tmp_path, kind
+):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(tmp_path, "n.md", "Body.\n")
+    code, payload = _capture(
+        vault,
+        "--kind", kind, "--input", str(input_path),
+        "--title", "T", "--area", "acme", "--source", "S",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_rejects_account(vault, capsys, tmp_path, case):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "T", "Body.\n")
+    args += ["--account", "kite"]
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("kind", ["chat", "transcript"])
+def test_chat_and_transcript_still_require_origin(vault, capsys, kind):
+    fixture = "record_chat.json" if kind == "chat" else "record_transcript.json"
+    code, payload = _capture(
+        vault, "--kind", kind, "--input", str(FIXTURES / fixture),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+def test_chat_area_hint_ignores_registry(vault, capsys):
+    # Chat/transcript keep their contract: --area is an unvalidated hint.
+    code, result = _capture(
+        vault,
+        "--kind", "chat", "--origin", "claude-code",
+        "--input", str(FIXTURES / "claude.jsonl"),
+        "--area", "never-registered",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["created"] is True
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["area"] == "never-registered"
+
+
+def test_simple_capture_time_change_does_not_duplicate(open_vault, vault):
+    _write_registry(vault, ["acme"])
+    first = capture_api(
+        open_vault,
+        kind="idea",
+        raw="Timeless body.\n",
+        title="Timeless",
+        area="acme",
+        now="2026-11-22T08:00:00Z",
+    )
+    assert first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+    second = capture_api(
+        open_vault,
+        kind="idea",
+        raw="Timeless body.\n",
+        title="Timeless",
+        area="acme",
+        now="2026-11-23T09:30:00Z",
+    )
+    assert second["created"] is False
+    assert second["path"] == first["path"]
+    assert (vault / first["path"]).read_bytes() == before
+
+
+def test_simple_capture_registry_accepts_plain_lines(vault, capsys, tmp_path):
+    (vault / "Metadata" / "area_registry.md").write_text(
+        "# Areas\n\nacme\n\n- beta\n", encoding="utf-8"
+    )
+    for area in ("acme", "beta"):
+        input_path = _write_text_input(tmp_path, f"{area}.md", "Body.\n")
+        code, result = _capture(
+            vault,
+            "--kind", "idea", "--input", str(input_path),
+            "--title", f"Idea {area}", "--area", area,
+            capsys=capsys,
+        )
+        assert code == 0, area
+        assert result["path"].startswith(f"Sources/Ideas/{area}/")
+
+
+def test_init_creates_area_registry(vault):
+    reg = vault / "Metadata" / "area_registry.md"
+    assert reg.is_file()
+    assert "area" in reg.read_text(encoding="utf-8").lower()
+
+
+def test_registry_strips_html_comment_variants(open_vault, vault):
+    """Only active lines register slugs; comments never do.
+
+    Multi-line, chained, inline, and unclosed ``<!--`` spans are all
+    stripped before parsing, while ordinary bullets, tables, and
+    ``areas:`` lines keep working.
+    """
+    (vault / "Metadata" / "area_registry.md").write_text(
+        "# Area registry\n"
+        "\n"
+        "<!-- Example:\n"
+        "- acme\n"
+        "-->\n"
+        "<!-- one --> <!-- two -->\n"
+        "- beta <!-- inline note -->\n"
+        "| delta | Team Delta |\n"
+        "areas: epsilon\n"
+        "<!-- trailing unclosed comment\n"
+        "- gamma\n",
+        encoding="utf-8",
+    )
+    assert load_registered_areas(open_vault) == {"beta", "delta", "epsilon"}
+
+
+def test_simple_capture_commits_and_syncs_all_kinds(
+    tmp_path, monkeypatch, capsys
+):
+    import subprocess
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Lexicon Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "lexicon-test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Lexicon Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "lexicon-test@example.com")
+
+    def git(*args: str, cwd: Path) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
+        return proc.stdout.strip()
+
+    bare = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    clone = tmp_path / "v"
+    git("clone", str(bare), str(clone), cwd=tmp_path)
+    assert main(["init", str(clone), "--vault-id", "sync-test"]) == 0
+    capsys.readouterr()
+    _write_registry(clone, ["acme"])
+
+    # An unrelated change is present before the first capture.
+    unrelated = clone / "Evidence" / "acme" / "keep.md"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("# keep\n", encoding="utf-8")
+
+    kinds = [
+        ("meeting", []),
+        ("idea", []),
+        ("clipping", ["--source", "S", "--url", "https://example.com"]),
+    ]
+    for kind, extra in kinds:
+        input_path = _write_text_input(tmp_path, f"{kind}.md", f"{kind} body.\n")
+        code = main([
+            "--root", str(clone), "--json", "capture",
+            "--kind", kind, "--input", str(input_path),
+            "--title", f"{kind} title", "--area", "acme", *extra,
+        ])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0, payload
+        assert payload["created"] is True
+        assert payload["sync"]["status"] == "no_upstream"
+        assert payload["sync"]["committed"] is True
+
+    git("push", "-u", "origin", "main", cwd=clone)
+    followup = _write_text_input(tmp_path, "followup.md", "Followup body.\n")
+    code = main([
+        "--root", str(clone), "--json", "capture",
+        "--kind", "idea", "--input", str(followup),
+        "--title", "Followup", "--area", "acme",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert payload["sync"]["status"] == "pushed"
+    assert payload["sync"]["pushed"] is True
+
+    # The unrelated change is preserved byte-for-byte.
+    assert unrelated.read_text(encoding="utf-8") == "# keep\n"
+    # The pushed note reached the remote.
+    proc = subprocess.run(
+        ["git", "--git-dir", str(bare), "show", f"HEAD:{payload['path']}"],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Followup body." in proc.stdout
+
+
+MEETING_TEMPLATE_HEADINGS = (
+    "# Context",
+    "# Atmosphere",
+    "# Summary (factual)",
+    "# Decisions",
+    "# Action Items",
+    "# Unresolved Points",
+    "# Signals (neutral)",
+    "# Transcript Link",
+    "# AI Evaluation (for the user)",
+    "# Distilled",
+)
+
+MEETING_PLACEHOLDERS = (
+    "Brief notes on tone",
+    "What the user did well",
+    "What they could improve",
+    "One concrete experiment",
+    "- Goal:",
+    "- Background:",
+)
+
+
+def _heading_lines(body: str) -> list[str]:
+    return [line.strip() for line in body.splitlines()]
+
+
+def _section_between(body: str, heading: str, next_heading: str | None) -> str:
+    start = body.index(heading) + len(heading)
+    end = body.index(next_heading, start) if next_heading else len(body)
+    return body[start:end]
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_lints_clean(vault, capsys, tmp_path, case):
+    """Each new kind captures through the CLI and lints clean."""
+    _write_registry(vault, ["acme"])
+    args = _simple_args(
+        tmp_path, case, f"Lintable {case['kind']}", f"{case['kind']} body.\n"
+    )
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["created"] is True
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+    assert linted["errors"] == []
+    assert linted["checked"] == 1
+
+
+def test_meeting_capture_merges_sections_without_duplicates(
+    vault, capsys, tmp_path
+):
+    _write_registry(vault, ["acme"])
+    structured = (
+        "Intro line before any heading.\n"
+        "\n"
+        "# Context\n"
+        "Pilot kickoff with acme.\n"
+        "\n"
+        "## Summary\n"
+        "We agreed to start Monday.\n"
+        "\n"
+        "# Decisions\n"
+        "- Start Monday\n"
+        "\n"
+        "# Action Items\n"
+        "- Alice ships notes\n"
+    )
+    input_path = _write_text_input(tmp_path, "structured.md", structured)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Structured Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # Every template heading appears exactly once: no duplicated sections.
+    for heading in MEETING_TEMPLATE_HEADINGS:
+        assert lines.count(heading) == 1, heading
+
+    # Supplied content merged into its section, in template order.
+    context = _section_between(body, "# Context", "# Atmosphere")
+    assert "Pilot kickoff with acme." in context
+    assert "(None)" not in context
+    summary = _section_between(body, "# Summary (factual)", "# Decisions")
+    assert "Intro line before any heading." in summary
+    assert "We agreed to start Monday." in summary
+    assert summary.index("Intro line before any heading.") < summary.index(
+        "We agreed to start Monday."
+    )
+    assert "(None)" not in summary
+    decisions = _section_between(body, "# Decisions", "# Action Items")
+    assert "- Start Monday" in decisions
+    assert "(None)" not in decisions
+    actions = _section_between(body, "# Action Items", "# Unresolved Points")
+    assert "- Alice ships notes" in actions
+    assert "(None)" not in actions
+
+    # Empty sections stay neutral; instructional prompts never ship.
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body
+    atmosphere = _section_between(body, "# Atmosphere", "# Summary (factual)")
+    assert atmosphere.strip() == "- (None)"
+    ai_eval = _section_between(
+        body, "# AI Evaluation (for the user)", "# Distilled"
+    )
+    assert ai_eval.strip() == "- (None)"
+
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+
+
+def test_meeting_capture_unstructured_goes_to_summary(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(
+        tmp_path, "plain.md", "Discussed the pilot rollout.\n"
+    )
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Plain Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+    for heading in MEETING_TEMPLATE_HEADINGS:
+        assert lines.count(heading) == 1, heading
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body
+
+    # Unstructured input lives inside Summary, not before Context.
+    assert body.index("# Context") < body.index("# Summary (factual)")
+    assert body.index("# Summary (factual)") < body.index(
+        "Discussed the pilot rollout."
+    ) < body.index("# Decisions")
+    assert body.index("Discussed the pilot rollout.") > body.index("# Context")
+
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+
+
+def test_meeting_capture_stray_title_dedupes_and_extras_append(
+    vault, capsys, tmp_path
+):
+    _write_registry(vault, ["acme"])
+    raw = (
+        "# Plain Sync\n"
+        "\n"
+        "Hallway note.\n"
+        "\n"
+        "# Context\n"
+        "First context.\n"
+        "\n"
+        "# Context\n"
+        "Second context.\n"
+        "\n"
+        "# Risks\n"
+        "Risk body.\n"
+    )
+    input_path = _write_text_input(tmp_path, "stray.md", raw)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Plain Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # The stray H1 title drops its heading; only the note title remains.
+    assert lines.count("# Plain Sync") == 1
+    # Duplicate Context sections merge under one heading.
+    assert lines.count("# Context") == 1
+    context = _section_between(body, "# Context", "# Atmosphere")
+    assert "First context." in context
+    assert "Second context." in context
+    # The stray title body becomes unstructured Summary input.
+    summary = _section_between(body, "# Summary (factual)", "# Decisions")
+    assert "Hallway note." in summary
+    # Unrecognized sections after the first recognized one are preserved.
+    assert lines.count("# Risks") == 1
+    assert "Risk body." in body
+    assert body.index("# Distilled") < body.index("# Risks")
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body
+
+
+def test_meeting_capture_preserves_colliding_extra_headings_verbatim(
+    vault, capsys, tmp_path
+):
+    """Unrecognized sections with colliding normalized keys stay distinct.
+
+    ``### Risks (technical):`` and ``## Risks (legal):`` both normalize
+    to ``risks``, but each must keep its own original heading line
+    (level markers and label intact), body, and order after ``Distilled``.
+    """
+    _write_registry(vault, ["acme"])
+    raw = (
+        "# Context\n"
+        "Kickoff context.\n"
+        "\n"
+        "### Risks (technical):\n"
+        "Latency risk.\n"
+        "\n"
+        "## Risks (legal):\n"
+        "Contract risk.\n"
+    )
+    input_path = _write_text_input(tmp_path, "colliding.md", raw)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Colliding Risks", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # Both headings survive verbatim: level markers, labels, and order.
+    assert lines.count("### Risks (technical):") == 1
+    assert lines.count("## Risks (legal):") == 1
+    assert "# Risks" not in lines
+    tech_at = body.index("### Risks (technical):")
+    legal_at = body.index("## Risks (legal):")
+    assert body.index("# Distilled") < tech_at < legal_at
+    # Bodies stay with their own headings, not concatenated.
+    tech_body = body[tech_at:legal_at]
+    assert "Latency risk." in tech_body
+    assert "Contract risk." not in tech_body
+    legal_body = body[legal_at:]
+    assert "Contract risk." in legal_body
+    assert "Latency risk." not in legal_body
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body

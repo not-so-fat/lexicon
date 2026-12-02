@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+
+from lexicon.errors import LexiconError
+from lexicon.note_templates import get_template
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
@@ -147,6 +151,360 @@ def render_chat_body(turns: list[tuple[str, str, str | None]]) -> str:
             head += f" ({at})"
         blocks.append(f"{head}\n\n{text}")
     return "\n\n".join(blocks) + "\n"
+
+
+def slugify_title(title: str) -> str:
+    """Map a note title to a safe filename slug (unicode-aware)."""
+    slug = re.sub(r"[^\w]+", "-", title.strip().lower(), flags=re.UNICODE)
+    slug = slug.strip("-_")
+    if not slug:
+        return "note"
+    return slug[:60].strip("-_") or "note"
+
+
+def note_dir(kind: str, area: str) -> str:
+    """Destination dir for a meeting, idea, or clipping note."""
+    if kind == "meeting":
+        return f"Sources/Meetings/{area}"
+    if kind == "idea":
+        return f"Sources/Ideas/{area}"
+    if kind == "clipping":
+        return "Sources/Clippings"
+    raise LexiconError("invalid_kind", f"unknown kind: {kind}")
+
+
+def hash_simple_note(
+    kind: str,
+    title: str,
+    area: str,
+    body: str,
+    source: str | None = None,
+    url: str | None = None,
+) -> str:
+    """Hash the semantic content of a meeting/idea/clipping note.
+
+    Capture time and filename are excluded, so repeating unchanged
+    content on another day still dedupes to the existing path.
+    """
+    canonical = json.dumps(
+        {
+            "kind": kind,
+            "title": title,
+            "area": area,
+            "body": body,
+            "source": source or "",
+            "url": url or "",
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _template_body(kind: str) -> str:
+    """Return the packaged template's Markdown body (after frontmatter)."""
+    lines = get_template(kind).splitlines(keepends=True)
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            return "".join(lines[index + 1 :])
+    return "".join(lines)
+
+
+_MEETING_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MEETING_TEMPLATE_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+_MEETING_PAREN_RE = re.compile(r"\s*\(.*?\)")
+_MEETING_NEUTRAL_DEFAULTS = frozenset({"- (None)", "(Triage distills this later)"})
+
+
+def _normalize_meeting_heading(name: str) -> str:
+    """Canonical key for matching input sections to template sections.
+
+    Case-insensitive; parenthetical qualifiers (``(factual)``), extra
+    whitespace, and a trailing colon are ignored so ``Summary``,
+    ``summary (factual)``, and ``## Summary:`` all match the template's
+    ``Summary (factual)`` section.
+    """
+    base = _MEETING_PAREN_RE.sub("", name).strip()
+    base = base.rstrip(":").strip()
+    return re.sub(r"\s+", " ", base).lower()
+
+
+def _parse_template_meeting_sections(template_body: str) -> list[tuple[str, str]]:
+    """Split the packaged meeting template into ``(heading, default)`` pairs."""
+    sections: list[tuple[str, str]] = []
+    current: str | None = None
+    lines: list[str] = []
+    for line in template_body.splitlines():
+        match = _MEETING_TEMPLATE_HEADING_RE.match(line)
+        if match:
+            if current is not None:
+                sections.append((current, "\n".join(lines).strip()))
+            current = match.group(1).strip()
+            lines = []
+        elif current is not None:
+            lines.append(line)
+    if current is not None:
+        sections.append((current, "\n".join(lines).strip()))
+    return sections
+
+
+def _parse_meeting_input(body: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split meeting input into a preamble plus sections.
+
+    Returns ``(preamble, [(heading, content, heading_line), ...])`` where
+    ``heading`` is the stripped heading text used for template matching and
+    ``heading_line`` is the original heading line (level markers intact) so
+    unrecognized sections can be appended verbatim. Headings at any level
+    (``#`` through ``######``) start a section; text before the first
+    heading is the preamble.
+    """
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, str, str]] = []
+    current: str | None = None
+    current_line: str = ""
+    current_lines: list[str] = []
+    in_section = False
+    for line in body.splitlines():
+        match = _MEETING_HEADING_RE.match(line)
+        if match:
+            if in_section and current is not None:
+                sections.append(
+                    (current, "\n".join(current_lines).strip(), current_line)
+                )
+                current_lines = []
+            in_section = True
+            current = match.group(2).strip()
+            current_line = line.strip()
+        elif in_section:
+            current_lines.append(line)
+        else:
+            preamble_lines.append(line)
+    if in_section and current is not None:
+        sections.append(
+            (current, "\n".join(current_lines).strip(), current_line)
+        )
+    return "\n".join(preamble_lines).strip(), sections
+
+
+def _neutral_meeting_default(default: str) -> str:
+    """Neutral content for a meeting section with no supplied input.
+
+    The packaged template's instructional prompts (Atmosphere guidance, AI
+    Evaluation bullets, ``Goal:``/``Background:`` scaffolding, empty bullets)
+    must never ship as captured content, so anything that is not already the
+    neutral ``- (None)`` marker or the triage ``Distilled`` marker collapses
+    to ``- (None)``.
+    """
+    stripped = default.strip()
+    if stripped in _MEETING_NEUTRAL_DEFAULTS:
+        return stripped
+    return "- (None)"
+
+
+def _render_meeting_body(title: str, body: str, template: str) -> str:
+    """Merge meeting input into the packaged template's sections.
+
+    Recognized Markdown sections replace the matching template section;
+    unstructured text (the preamble, plus any unrecognized heading bodies
+    before the first recognized section) lands in ``Summary (factual)``;
+    unrecognized sections after the first recognized one are appended
+    verbatim so no input is lost. Every template heading appears exactly
+    once.
+    """
+    tmpl_sections = _parse_template_meeting_sections(template)
+    if not tmpl_sections:
+        return f"# {title}\n\n{body.strip()}\n"
+    tmpl_keys = {
+        _normalize_meeting_heading(heading) for heading, _ in tmpl_sections
+    }
+    summary_key = _normalize_meeting_heading("Summary (factual)")
+    preamble, input_sections = _parse_meeting_input(body)
+
+    first_recognized: int | None = None
+    for index, (heading, _content, _line) in enumerate(input_sections):
+        if _normalize_meeting_heading(heading) in tmpl_keys:
+            first_recognized = index
+            break
+
+    preamble_parts = [preamble] if preamble.strip() else []
+    recognized: dict[str, list[str]] = {}
+    extras: list[tuple[str, str]] = []
+    for index, (heading, content, heading_line) in enumerate(input_sections):
+        key = _normalize_meeting_heading(heading)
+        if key in tmpl_keys:
+            recognized.setdefault(key, []).append(content)
+        elif first_recognized is None or index < first_recognized:
+            # Before any recognized section: a stray H1 title or note —
+            # drop the heading line and keep its body as unstructured input.
+            if content.strip():
+                preamble_parts.append(content.strip())
+        else:
+            # After the first recognized section: keep every unrecognized
+            # section as its own verbatim entry. Sections are never merged
+            # by normalized heading — distinct headings that normalize
+            # alike (``Risks (technical)`` vs ``Risks (legal)``) each keep
+            # their original heading line, level markers included.
+            extras.append((heading_line, content.strip()))
+    preamble_combined = "\n\n".join(
+        part for part in preamble_parts if part.strip()
+    ).strip()
+
+    out: list[str] = [f"# {title}", ""]
+    for heading, default in tmpl_sections:
+        key = _normalize_meeting_heading(heading)
+        if key == summary_key:
+            parts: list[str] = []
+            if preamble_combined:
+                parts.append(preamble_combined)
+            for part in recognized.get(key, []):
+                if part.strip():
+                    parts.append(part.strip())
+            content = "\n\n".join(parts) if parts else _neutral_meeting_default(
+                default
+            )
+        elif key in recognized:
+            combined = "\n\n".join(
+                part.strip() for part in recognized[key] if part.strip()
+            ).strip()
+            content = combined if combined else _neutral_meeting_default(default)
+        else:
+            content = _neutral_meeting_default(default)
+        out.append(f"# {heading}")
+        out.append(content)
+        out.append("")
+    for heading_line, combined in extras:
+        out.append(heading_line)
+        out.append(combined if combined else "- (None)")
+        out.append("")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def render_simple_body(kind: str, title: str, body: str) -> str:
+    """Fill the packaged template body with the title and input text.
+
+    Ideas and clippings replace the ``# Title`` heading and the placeholder
+    HTML comment; meetings merge supplied Markdown sections into the
+    matching template sections and place unstructured text in
+    ``Summary (factual)``.
+    """
+    template = _template_body(kind).lstrip("\n")
+    if kind == "meeting":
+        return _render_meeting_body(title, body.strip(), template)
+    out = template.replace("# Title", f"# {title}", 1)
+    replaced, count = re.subn(r"<!--.*?-->", lambda _m: body, out, flags=re.DOTALL)
+    if count:
+        return replaced
+    return out.rstrip("\n") + "\n\n" + body + "\n"
+
+
+def render_simple_note(
+    *,
+    kind: str,
+    title: str,
+    date: str,
+    area: str,
+    body: str,
+    content_sha256: str,
+    captured: str,
+    origin: str | None = None,
+    source: str | None = None,
+    url: str | None = None,
+) -> str:
+    """Render a meeting, idea, or clipping note from its template.
+
+    Meetings carry ``date:`` like their template; ideas and clippings
+    carry ``created:`` plus the template's tag. All frontmatter strings
+    are double-quoted.
+    """
+    lines = ["---"]
+    lines.append(f"kind: {quote(kind)}")
+    if kind == "meeting":
+        lines.append(f"title: {quote(title)}")
+        lines.append(f"date: {quote(date)}")
+        lines.append(f"area: {quote(area)}")
+    else:
+        lines.append(f"area: {quote(area)}")
+        lines.append(f"created: {quote(date)}")
+        lines.append(f"title: {quote(title)}")
+        if kind == "clipping":
+            if source:
+                lines.append(f"source: {quote(source)}")
+            if url:
+                lines.append(f"url: {quote(url)}")
+        lines.append("tags:")
+        lines.append(f"  - {kind}")
+    if origin is not None:
+        lines.append(f"origin: {quote(origin)}")
+    lines.append(f"content_sha256: {quote(content_sha256)}")
+    lines.append(f"captured: {quote(captured)}")
+    lines.append("---")
+    lines.append("")
+    text = "\n".join(lines) + "\n" + render_simple_body(kind, title, body)
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+#: Required frontmatter keys per simple kind (validated before any write).
+REQUIRED_SIMPLE_FRONTMATTER: dict[str, tuple[str, ...]] = {
+    "meeting": ("kind", "title", "date", "area", "content_sha256", "captured"),
+    "idea": ("kind", "title", "area", "created", "content_sha256", "captured"),
+    "clipping": ("kind", "title", "area", "created", "content_sha256", "captured"),
+}
+
+
+def validate_simple_frontmatter(note: str, kind: str) -> dict:
+    """Check a rendered note's required frontmatter; return the parsed block."""
+    front = parse_frontmatter(note)
+    required = REQUIRED_SIMPLE_FRONTMATTER[kind]
+    missing = [key for key in required if not front.get(key)]
+    if missing:
+        raise LexiconError(
+            "invalid_record",
+            f"{kind} note is missing frontmatter: {', '.join(missing)}",
+        )
+    if front.get("kind") != kind:
+        raise LexiconError(
+            "invalid_record", f"{kind} note has kind {front.get('kind')!r}"
+        )
+    return front
+
+
+def scan_simple_existing(vault, dir_rel: str) -> list[dict]:
+    """Scan ``*.md`` frontmatter in a simple-note dir, sorted by name."""
+    base = vault.resolve_path(dir_rel)
+    found: list[dict] = []
+    if base.is_dir():
+        for path in sorted(base.iterdir(), key=lambda p: p.name):
+            if not path.is_file() or path.suffix != ".md":
+                continue
+            if path.name.lower() == "readme.md":
+                continue
+            rel = f"{dir_rel}/{path.name}"
+            try:
+                front = parse_frontmatter(path.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            found.append({"rel": rel, "content_sha256": front.get("content_sha256")})
+    return found
+
+
+def unique_filename(vault, dir_rel: str, base: str) -> str:
+    """Pick ``<base>.md`` (or ``<base>-<n>.md``) that does not exist yet.
+
+    Callers must hold the vault write lock so the check-and-write pair
+    cannot race another capture.
+    """
+    candidate = f"{base}.md"
+    if not vault.resolve_path(f"{dir_rel}/{candidate}").exists():
+        return candidate
+    index = 2
+    while True:
+        candidate = f"{base}-{index}.md"
+        if not vault.resolve_path(f"{dir_rel}/{candidate}").exists():
+            return candidate
+        index += 1
 
 
 def scan_existing(vault, dir_rel: str, safe: str) -> list[dict]:

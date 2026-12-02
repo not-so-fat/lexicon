@@ -739,3 +739,324 @@ def test_capture_account_via_mcp(mcp_env: dict):
         assert chat_bad["structuredContent"]["error"]["code"] == "invalid_params"
     finally:
         client.close()
+
+
+# -------------------------------------------- meeting/idea/clipping (NOT-730) ---
+
+
+_SIMPLE_CASES = (
+    ("meeting", "Sources/Meetings/acme", {}),
+    ("idea", "Sources/Ideas/acme", {}),
+    ("clipping", "Sources/Clippings", {
+        "source": "Example", "url": "https://example.com/x"}),
+)
+
+
+def _write_registry(root: Path, areas: list[str]) -> None:
+    _write(root, "Metadata/area_registry.md",
+           "# Area registry\n\n" + "".join(f"- {area}\n" for area in areas))
+
+
+def test_capture_schema_lists_simple_kinds_and_params(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        listed = client.request("tools/list")
+        capture_tool = next(
+            tool for tool in listed["result"]["tools"]
+            if tool["name"] == "lexicon_capture"
+        )
+        schema = capture_tool["inputSchema"]
+        assert schema["required"] == ["kind", "input"]
+        assert schema["properties"]["kind"]["enum"] == [
+            "chat", "transcript", "meeting", "idea", "clipping"]
+        for param in ("source", "url", "date"):
+            assert param in schema["properties"], param
+    finally:
+        client.close()
+
+
+def test_capture_simple_kinds_create_dedupe_and_branch(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind, area_dir, extra in _SIMPLE_CASES:
+            base = {
+                "kind": kind, "input": f"{kind} notes via MCP.\n",
+                "title": f"{kind} MCP note", "area": "acme", **extra,
+            }
+            first = client.call("lexicon_capture", dict(base))
+            assert first["isError"] is False, kind
+            created = first["structuredContent"]
+            assert created["created"] is True
+            assert created["path"].startswith(area_dir + "/"), kind
+            assert created["origin"] is None  # origin is optional
+            assert (root / created["path"]).is_file()
+            before = (root / created["path"]).read_bytes()
+
+            # The note reads back with its title and body.
+            read_back = client.call(
+                "lexicon_read", {"path": created["path"]})
+            assert read_back["isError"] is False
+            content = read_back["structuredContent"]["content"]
+            assert f"{kind} MCP note" in content
+            assert f"{kind} notes via MCP." in content
+
+            # Repeat dedupes without touching the file.
+            again = client.call("lexicon_capture", dict(base))
+            assert again["isError"] is False
+            assert again["structuredContent"]["path"] == created["path"]
+            assert again["structuredContent"]["created"] is False
+            assert (root / created["path"]).read_bytes() == before
+
+            # Changed content under the same title branches, never clobbers.
+            changed = dict(base, input=f"{kind} second version.\n")
+            branched = client.call("lexicon_capture", changed)
+            assert branched["isError"] is False
+            assert branched["structuredContent"]["created"] is True
+            assert branched["structuredContent"]["path"] != created["path"]
+            assert (root / created["path"]).read_bytes() == before
+    finally:
+        client.close()
+
+
+def test_capture_simple_invalid_and_unsafe_area_via_mcp(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    before = {path.relative_to(root) for path in root.rglob("*")
+              if path.is_file()}
+    client = McpClient(root)
+    try:
+        client.initialize()
+        unknown = client.call("lexicon_capture", {
+            "kind": "idea", "input": "Body.\n",
+            "title": "T", "area": "unregistered",
+        })
+        assert unknown["isError"] is True
+        assert unknown["structuredContent"]["error"]["code"] == "unknown_area"
+        for unsafe in ("../x", "a/b", ""):
+            bad = client.call("lexicon_capture", {
+                "kind": "meeting", "input": "Body.\n",
+                "title": "T", "area": unsafe,
+            })
+            assert bad["isError"] is True, unsafe
+            assert bad["structuredContent"]["error"]["code"] == \
+                "invalid_params", unsafe
+    finally:
+        client.close()
+    after = {path.relative_to(root) for path in root.rglob("*")
+             if path.is_file()}
+    assert after == before
+
+
+def test_capture_simple_pristine_registry_rejects_commented_example(
+    mcp_env: dict,
+):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    reg = root / "Metadata" / "area_registry.md"
+    assert "- acme" in reg.read_text(encoding="utf-8")  # packaged example
+    before = {path.relative_to(root) for path in root.rglob("*")
+              if path.is_file()}
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind, _area_dir, extra in _SIMPLE_CASES:
+            failed = client.call("lexicon_capture", {
+                "kind": kind, "input": "Body.\n",
+                "title": f"Pristine {kind}", "area": "acme", **extra,
+            })
+            assert failed["isError"] is True, kind
+            assert failed["structuredContent"]["error"]["code"] == \
+                "unknown_area", kind
+        assert {path.relative_to(root) for path in root.rglob("*")
+               if path.is_file()} == before
+        _write_registry(root, ["acme"])
+        for kind, area_dir, extra in _SIMPLE_CASES:
+            ok = client.call("lexicon_capture", {
+                "kind": kind, "input": "Body.\n",
+                "title": f"Pristine {kind}", "area": "acme", **extra,
+            })
+            assert ok["isError"] is False, kind
+            assert ok["structuredContent"]["created"] is True
+            assert ok["structuredContent"]["path"].startswith(
+                area_dir + "/"), kind
+    finally:
+        client.close()
+
+
+def test_capture_redact_accepts_string_or_list(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        listed = client.request("tools/list")
+        capture_tool = next(
+            tool for tool in listed["result"]["tools"]
+            if tool["name"] == "lexicon_capture"
+        )
+        redact_schema = capture_tool["inputSchema"]["properties"]["redact"]
+        assert {"string", "array"} == {
+            option["type"] for option in redact_schema["anyOf"]}
+        for redact in ("s3cr3t", ["s3cr3t"]):
+            result = client.call("lexicon_capture", {
+                "kind": "idea", "input": "The s3cr3t launch plan.\n",
+                "title": "Redacted Idea", "area": "acme", "redact": redact,
+            })
+            assert result["isError"] is False, redact
+            text = (root / result["structuredContent"]["path"]).read_text(
+                encoding="utf-8")
+            assert "s3cr3t" not in text
+    finally:
+        client.close()
+
+
+def test_capture_simple_origin_optional_chat_still_requires_it(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        chat = (CAPTURE_FIXTURES / "claude.jsonl").read_text(encoding="utf-8")
+        missing = client.call("lexicon_capture", {
+            "kind": "chat", "input": chat})
+        assert missing["isError"] is True
+        assert missing["structuredContent"]["error"]["code"] == "invalid_params"
+        ok = client.call("lexicon_capture", {
+            "kind": "idea", "input": "Body.\n",
+            "title": "No Origin", "area": "acme"})
+        assert ok["isError"] is False
+        assert ok["structuredContent"]["origin"] is None
+    finally:
+        client.close()
+
+
+def test_parity_capture_simple_kinds(mcp_env: dict):
+    tmp = mcp_env["tmp"]
+    for kind, area_dir, extra in _SIMPLE_CASES:
+        root = tmp / f"v-{kind}"
+        _init_vault(root)
+        _write_registry(root, ["acme"])
+        input_file = tmp / f"{kind}.md"
+        input_file.write_text(f"Parity {kind} body.\n", encoding="utf-8")
+        cli_args = ["capture", "--kind", kind, "--input", str(input_file),
+                    "--title", f"Parity {kind}", "--area", "acme"]
+        for flag, value in (("--source", extra.get("source")),
+                            ("--url", extra.get("url"))):
+            if value is not None:
+                cli_args += [flag, value]
+        cli_result, code = run_cli(root, *cli_args)
+        assert code == 0 and cli_result["created"] is True
+        assert cli_result["path"].startswith(area_dir + "/")
+        # Rebuild the identical vault: capture mutates, so the MCP run
+        # starts from the same state at the same path.
+        shutil.rmtree(root)
+        _init_vault(root)
+        _write_registry(root, ["acme"])
+        client = McpClient(root)
+        try:
+            client.initialize()
+            _assert_parity(cli_result, client.call("lexicon_capture", {
+                "kind": kind, "input": f"Parity {kind} body.\n",
+                "title": f"Parity {kind}", "area": "acme", **extra}))
+        finally:
+            client.close()
+
+
+def test_capture_simple_kinds_lint_clean_via_mcp(mcp_env: dict):
+    """Each new kind captures through MCP and lints clean."""
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind, _area_dir, extra in _SIMPLE_CASES:
+            if kind == "meeting":
+                content = (
+                    "# Context\nPilot kickoff.\n\n"
+                    "# Decisions\n- Start Monday\n"
+                )
+            else:
+                content = f"{kind} MCP lint body.\n"
+            captured = client.call("lexicon_capture", {
+                "kind": kind, "input": content,
+                "title": f"{kind} lint note", "area": "acme", **extra})
+            assert captured["isError"] is False, kind
+            path = captured["structuredContent"]["path"]
+            linted = client.call("lexicon_lint", {"paths": [path]})
+            assert linted["isError"] is False, kind
+            payload = linted["structuredContent"]
+            assert payload["ok"] is True, payload
+            assert payload["errors"] == []
+            assert payload["checked"] == 1
+    finally:
+        client.close()
+
+
+def test_capture_meeting_merges_sections_via_mcp(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        captured = client.call("lexicon_capture", {
+            "kind": "meeting",
+            "input": (
+                "# Context\nPilot kickoff.\n\n"
+                "## Summary\nAgreed Monday.\n\n"
+                "# Decisions\n- Start Monday\n\n"
+                "# Action Items\n- Alice ships notes\n"
+            ),
+            "title": "MCP Structured",
+            "area": "acme",
+        })
+        assert captured["isError"] is False
+        path = captured["structuredContent"]["path"]
+        read_back = client.call("lexicon_read", {"path": path})
+        assert read_back["isError"] is False
+        body = read_back["structuredContent"]["content"].split("---", 2)[2]
+        lines = [line.strip() for line in body.splitlines()]
+        for heading in (
+            "# Context",
+            "# Atmosphere",
+            "# Summary (factual)",
+            "# Decisions",
+            "# Action Items",
+            "# Unresolved Points",
+            "# Signals (neutral)",
+            "# Transcript Link",
+            "# AI Evaluation (for the user)",
+            "# Distilled",
+        ):
+            assert lines.count(heading) == 1, heading
+        for placeholder in (
+            "Brief notes on tone",
+            "What the user did well",
+            "What they could improve",
+            "One concrete experiment",
+            "- Goal:",
+            "- Background:",
+        ):
+            assert placeholder not in body
+        assert "Pilot kickoff." in body
+        assert "Agreed Monday." in body
+        summary_at = body.index("# Summary (factual)")
+        assert summary_at < body.index("Agreed Monday.") < body.index(
+            "# Decisions"
+        )
+        linted = client.call("lexicon_lint", {"paths": [path]})
+        assert linted["isError"] is False
+        assert linted["structuredContent"]["ok"] is True
+    finally:
+        client.close()
