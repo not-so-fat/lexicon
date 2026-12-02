@@ -57,6 +57,13 @@ the global `--root` (for example
 `lexicon --root "$HOME/vault" hidock run`), otherwise the engine resolves
 `LEXICON_ROOT` or walks up from the working directory.
 
+`run` works with older checkouts (`scripts/pipeline.py`), restructured
+checkouts (`src/hinotes_organizer/pipeline.py`), and installed organizer
+console scripts (`hinotes-organize`), trying them in that order, so
+upgrading the organizer never breaks the command. `export` and
+`capture-dir` are unchanged. To transcribe a phone video or recording
+without a HiDock device, see [Audio transcription](audio.md).
+
 ## Notes
 
 Notes land under `Sources/Transcripts/HiDock/`; rerunning dedupes

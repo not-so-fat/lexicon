@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Transcribe audio and video into `Sources/Transcripts/Manual/` with
+  `lexicon audio transcribe FILE --title TITLE --area AREA
+  [--language CODE]`: the vault is resolved and inputs validated before
+  any remote work, `audio-transcribe FILE --id-only` runs first, repeats
+  return the existing note with no second upload, and new audio is
+  requested as JSON, validated (record shape plus identity match), and
+  captured with transcript kind and manual origin. Capture gains opt-in
+  `dedupe="stable_id"` at the serialized write boundary so renamed
+  media, changed metadata, and concurrent writes store one note; the
+  default content-hash revision semantics are unchanged (NOT-742).
+- Install the transcription processor with repeatable
+  `lexicon setup --with audio` (uv Git subdirectory spec at the NOT-741
+  pin; `--dry-run` writes nothing), and check ffmpeg, the processor,
+  and the key with the new `lexicon doctor` audio checks, which run
+  only `audio-transcribe --check-key` without exposing credentials or
+  calling the provider and never fail core doctor (NOT-742).
+- Keep `lexicon hidock run` working with legacy
+  (`scripts/pipeline.py`), restructured
+  (`src/hinotes_organizer/pipeline.py`), and installed console-script
+  organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
+
 ## [0.2.0] - 2026-12-02
 
 Make setup uv-first, install triage deny rules, add meeting, idea, and clipping capture, and ship workflow guides and MCP client registration.
