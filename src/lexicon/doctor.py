@@ -27,6 +27,7 @@ from lexicon import vault as vault_mod
 from lexicon.commands import sync as sync_cmd
 from lexicon.config import MARKER_NAME
 from lexicon.errors import LexiconError
+from lexicon.plugins import audio as audio_mod
 from lexicon.qmd_pin import QMD_VERSION
 
 #: Every subprocess doctor spawns is bounded by this timeout.
@@ -45,6 +46,9 @@ CHECK_IDS = (
     "conflicts",
     "obsidian_git",
     "approval_deny",
+    "audio_ffmpeg",
+    "audio_processor",
+    "audio_key",
 )
 
 APPROVAL_EXAMPLES = deny_rules_mod.CLAUDE_APPROVE_RULES
@@ -489,6 +493,91 @@ def check_approval_deny() -> dict:
     return _check("approval_deny", "warn", f"missing deny rule(s) for: {names}", fix)
 
 
+def check_audio_ffmpeg() -> dict:
+    """ffmpeg must be present for ``lexicon audio transcribe`` (optional)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return _check(
+            "audio_ffmpeg", "skip",
+            "ffmpeg not found (needed only for `lexicon audio transcribe`)",
+        )
+    return _check("audio_ffmpeg", "ok", f"ffmpeg at {ffmpeg}")
+
+
+def _probe_audio_version(executable: str) -> str | None:
+    try:
+        proc = _run([executable, "--version"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return output.splitlines()[0] if output else None
+
+
+def check_audio_processor() -> dict:
+    """The audio-transcribe processor binary (optional)."""
+    override = (os.environ.get(audio_mod.EXECUTABLE_ENV_VAR) or "").strip()
+    exe = audio_mod.resolve_executable()
+    if exe is None:
+        if override:
+            return _check(
+                "audio_processor", "warn",
+                f"{audio_mod.EXECUTABLE_ENV_VAR} {override!r}"
+                " is not an executable file",
+                f"unset {audio_mod.EXECUTABLE_ENV_VAR}"
+                " or run `lexicon setup --with audio`",
+            )
+        return _check(
+            "audio_processor", "skip",
+            "audio-transcribe not found"
+            " (needed only for `lexicon audio transcribe`)",
+        )
+    version = _probe_audio_version(exe)
+    if version:
+        return _check(
+            "audio_processor", "ok", f"audio-transcribe at {exe} ({version})"
+        )
+    return _check(
+        "audio_processor", "warn",
+        f"audio-transcribe at {exe} did not report a version",
+        "lexicon setup --with audio",
+    )
+
+
+def check_audio_key() -> dict:
+    """The transcription API key, via processor ``--check-key`` (optional).
+
+    Runs only ``audio-transcribe --check-key`` (argv list, bounded
+    timeout), which checks the key without calling the provider. Processor
+    output is never quoted, so no credential material can leak into the
+    report.
+    """
+    exe = audio_mod.resolve_executable()
+    if exe is None:
+        return _check("audio_key", "skip", "skipped: no audio-transcribe")
+    try:
+        proc = _run([exe, "--check-key"])
+    except (OSError, subprocess.SubprocessError):
+        return _check(
+            "audio_key", "warn",
+            "audio-transcribe --check-key did not respond",
+            f"export {audio_mod.KEY_ENV_VAR}=..."
+            "  # then: lexicon doctor (see docs/plugins/audio.md)",
+        )
+    if proc.returncode == 0:
+        return _check(
+            "audio_key", "ok",
+            "API key available (audio-transcribe --check-key passed)",
+        )
+    return _check(
+        "audio_key", "warn",
+        "audio-transcribe --check-key failed;"
+        f" set {audio_mod.KEY_ENV_VAR} (see docs/plugins/audio.md)",
+        f"export {audio_mod.KEY_ENV_VAR}=...  # then: lexicon doctor",
+    )
+
+
 def run_doctor(
     explicit_root: str | Path | None = None,
     python_version: tuple[int, ...] | None = None,
@@ -516,6 +605,11 @@ def run_doctor(
         ]
     )
     checks.append(check_approval_deny())
+    # Optional audio transcription dependencies: warn/skip only, so a
+    # machine without them still reports a healthy core install.
+    checks.append(check_audio_ffmpeg())
+    checks.append(check_audio_processor())
+    checks.append(check_audio_key())
     return {
         "ok": all(check["status"] != "fail" for check in checks),
         "checks": checks,

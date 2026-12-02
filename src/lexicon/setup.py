@@ -22,6 +22,7 @@ from lexicon import obsidian_git
 from lexicon.commands import sync as sync_cmd
 from lexicon.config import MARKER_NAME
 from lexicon.errors import LexiconError
+from lexicon.plugins import audio as audio_mod
 from lexicon.plugins import plugins_dir
 from lexicon.qmd_pin import QMD_VERSION
 from lexicon.qmd_pin import qmd_local_bin as pinned_qmd_local_bin
@@ -722,7 +723,10 @@ EMAIL_personal=
 AREA_personal=
 """
 
-KNOWN_PLUGINS = ("fireflies", "hidock")
+KNOWN_PLUGINS = ("fireflies", "hidock", "audio")
+
+LINUX_UV_FIX = "curl -LsSf https://astral.sh/uv/install.sh | sh"
+MACOS_UV_FIX = "brew install uv"
 
 
 def check_plugin_fireflies(dry_run: bool = False) -> dict:
@@ -793,6 +797,58 @@ def check_plugin_hidock() -> dict:
     )
 
 
+def check_plugin_audio(
+    dry_run: bool = False, platform: str | None = None
+) -> dict:
+    """Install the audio-transcribe processor via uv when missing.
+
+    Repeatable: an installed processor is left untouched. Dry-run reports
+    without writing or invoking uv. Never touches the vault.
+    """
+    exe = audio_mod.resolve_executable()
+    if exe is not None:
+        return _step(
+            "plugin_audio", "ok",
+            f"audio-transcribe at {exe};"
+            " next: lexicon audio transcribe FILE --title TITLE --area AREA",
+        )
+    if dry_run:
+        return _step(
+            "plugin_audio", "changed",
+            f"would install {audio_mod.processor_spec()} via uv",
+        )
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        fix = MACOS_UV_FIX if _is_macos(platform) else LINUX_UV_FIX
+        return _step(
+            "plugin_audio", "fail",
+            "uv not found (need uv to install audio-transcribe)",
+            fix,
+        )
+    argv = [uv_bin, "tool", "install", audio_mod.processor_spec()]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _step(
+            "plugin_audio", "fail", f"uv install failed: {exc}", " ".join(argv)
+        )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip() or "uv install failed"
+        return _step("plugin_audio", "fail", detail, " ".join(argv))
+    exe = audio_mod.resolve_executable()
+    if exe is None:
+        return _step(
+            "plugin_audio", "fail",
+            "verify failed: audio-transcribe still not found after install",
+            " ".join(argv),
+        )
+    return _step(
+        "plugin_audio", "changed",
+        f"installed audio-transcribe at {exe};"
+        " next: lexicon audio transcribe FILE --title TITLE --area AREA",
+    )
+
+
 def _plugin_steps(
     with_plugins: list[str] | None, dry_run: bool = False
 ) -> list[dict]:
@@ -806,11 +862,14 @@ def _plugin_steps(
             steps.append(check_plugin_fireflies(dry_run=dry_run))
         elif name == "hidock":
             steps.append(check_plugin_hidock())
+        elif name == "audio":
+            steps.append(check_plugin_audio(dry_run=dry_run))
         else:
             steps.append(
                 _step(
                     f"plugin_{name}", "fail", f"unknown plugin: {name}",
-                    "lexicon setup --with fireflies  # or: --with hidock",
+                    "lexicon setup --with fireflies"
+                    "  # or: --with hidock --with audio",
                 )
             )
     return steps

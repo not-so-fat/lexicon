@@ -275,9 +275,25 @@ def capture(
     source: str | None = None,
     url: str | None = None,
     date: str | None = None,
+    dedupe: str = "content",
 ) -> dict:
-    """Capture an export into the vault, deduplicating by content hash."""
+    """Capture an export into the vault, deduplicating by content hash.
+
+    ``dedupe="stable_id"`` is an opt-in for flows whose stable ID already
+    identifies the content (audio transcription): any existing note with
+    the same stable ID is returned as-is, even when the new bytes differ,
+    so repeats never grow revisions. The default ``"content"`` keeps the
+    standard content-hash dedupe and revision semantics for all existing
+    callers.
+    """
+    if dedupe not in ("content", "stable_id"):
+        raise LexiconError("invalid_params", f"unknown dedupe mode: {dedupe!r}")
     if kind in SIMPLE_KINDS:
+        if dedupe != "content":
+            raise LexiconError(
+                "invalid_params",
+                f'dedupe="stable_id" only supports --kind chat|transcript',
+            )
         return _capture_simple(
             vault,
             kind=kind,
@@ -403,10 +419,17 @@ def capture(
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
         existing = scan_existing(vault, dir_rel, safe)
         hit = None
-        for item in existing:
-            if item["content_sha256"] == content_sha256:
-                hit = item
-                break
+        if dedupe == "stable_id":
+            # Opt-in identity dedupe at the serialized write boundary:
+            # any note with this stable ID wins, whatever the new bytes
+            # are, so concurrent repeats still store a single note.
+            if existing:
+                hit = existing[-1]
+        else:
+            for item in existing:
+                if item["content_sha256"] == content_sha256:
+                    hit = item
+                    break
         if hit is None:
             if not existing:
                 filename = f"{safe}.md"
