@@ -119,6 +119,7 @@ def graphql(monkeypatch):
     def fake_urlopen(request, timeout=None):
         assert request.full_url == ff.URL
         assert request.get_header("Authorization") == f"Bearer {API_KEY}"
+        assert "Authorization" not in request.headers
         body = json.loads(request.data.decode("utf-8"))
         query = body.get("query", "")
         variables = body.get("variables") or {}

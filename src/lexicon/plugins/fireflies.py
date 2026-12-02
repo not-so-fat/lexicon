@@ -149,12 +149,10 @@ def run_query(
     request = urllib.request.Request(
         URL,
         data=payload,
-        headers={
-            "Authorization": f"Bearer {config['api_key']}",
-            "Content-Type": "application/json",
-        },
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    request.add_unredirected_header("Authorization", f"Bearer {config['api_key']}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             status = int(getattr(response, "status", 200) or 200)
