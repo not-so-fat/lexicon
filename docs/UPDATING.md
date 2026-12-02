@@ -6,17 +6,20 @@ The engine and the vault evolve separately. You collect into `Sources/`, agents 
 
 ## Update the engine
 
-Upgrade from the same source you installed from:
+Re-run the one-liner from [Setup](SETUP.md#install) with your vault URL and path:
 
 ```bash
-pipx upgrade lexicon
+curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
-or:
+It installs the pinned `lexicon-kb` release (a no-op when it is already current) and re-runs `lexicon setup`, which refreshes the QMD backend, the search index, and the sync timer. If you already have the tool, the equivalent by hand is:
 
 ```bash
-uv tool install git+https://github.com/not-so-fat/lexicon.git --force
+uv tool upgrade lexicon-kb
+lexicon setup --path "$HOME/vault"
 ```
+
+Coming from the pre-rename `lexicon` uv tool? `install.sh` removes that legacy tool automatically — it owns the same `lexicon` launcher, so the renamed `lexicon-kb` tool cannot install alongside it — then installs `lexicon-kb` and runs setup as usual. If you upgrade by hand, uninstall the legacy tool first (`uv tool uninstall lexicon`), then install `lexicon-kb`.
 
 Confirm the new engine answers and sees your vault:
 
@@ -55,7 +58,7 @@ If you see this error, the vault marker is newer than the engine: upgrade the en
 
 ## Refresh the search index
 
-Rebuild the derived search index after every engine update, as well as after external edits and Git pulls:
+`lexicon setup` rebuilds the derived search index as part of the upgrade. After external edits and Git pulls, rebuild it yourself, and check its freshness without rebuilding:
 
 ```bash
 lexicon index

@@ -4,79 +4,105 @@ Lexicon turns scattered notes, chats, meetings, and clippings into a searchable 
 
 The flow has three stages. First you **collect**: dump everything raw into `Sources/`, including agent chats, meeting notes, and web clippings. Then **AI curation** distills sources into dated `Evidence/` statements and proposes `Synthesis/` updates through triage. Finally **owner curation**: you review and approve the proposed synthesis changes, so the curated record only changes when you say so.
 
-This page takes you from an empty machine to that loop: install the engine, create a vault, connect your harness, capture a chat, and run a triage pass. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
+This page takes you from an empty machine to that loop with one command. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
 
 ## Requirements
 
-- Linux, including a headless VPS, or macOS.
-- Python ≥ 3.11.
+- macOS or Linux.
 - git.
-- Node 22 plus the search backend:
+- Node 22 (Python comes via uv, which the installer fetches for you).
+
+On macOS:
 
 ```bash
-npm install -g @tobilu/qmd@2.9.0
+brew install git node@22
+export PATH="$(brew --prefix node@22)/bin:$PATH"
 ```
 
-## Install the engine
-
-Install `lexicon` as an isolated tool from the engine repository:
+On Debian/Ubuntu:
 
 ```bash
-uv tool install git+https://github.com/not-so-fat/lexicon.git
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y git nodejs
 ```
 
-or:
+`lexicon setup` checks these prerequisites and prints the fix when one is missing.
+
+## Install
+
+Run the one-liner with your private vault's git URL:
 
 ```bash
-pipx install git+https://github.com/not-so-fat/lexicon.git
+curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
-Verify the install:
+The one-liner installs uv if it is missing, installs the pinned `lexicon-kb` tool, then runs `lexicon setup`, which checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup):
 
 ```bash
-lexicon --help
+curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault" --fix-obsidian-git
 ```
 
-## Create a vault
-
-Create the vault layout with `lexicon init`, then give it a private Git remote. The vault holds your content; the engine repository ships only software and generic docs.
+If you already have the `lexicon` tool, skip the one-liner and run setup directly:
 
 ```bash
-lexicon init "$HOME/vault"
-cd "$HOME/vault"
-git init -b main .
-git remote add origin <your-private-repo-url>
+lexicon setup --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
-Note templates are served on demand by `lexicon template` and are never copied into the vault.
-
-Resolve the vault root by running commands from inside the vault. Outside the vault, pass `--root`, or set `LEXICON_ROOT`. The engine also walks up from the working directory to the nearest `.lexicon.toml` marker. If none of those find a vault, the engine falls back to `default_root` in `${XDG_CONFIG_HOME:-~/.config}/lexicon/config.toml` recorded by `lexicon setup`.
-
-Commit the fresh vault and set the upstream once:
+Then confirm the machine is healthy:
 
 ```bash
-lexicon sync
-git push -u origin main
+lexicon doctor
 ```
 
-The first `lexicon sync` commits locally and reports `no_upstream`; after the manual push, later syncs commit, pull with rebase, and push on their own. Engine writes such as captures and approvals commit and sync immediately, so a manual `lexicon sync` mostly matters after you edit files by hand.
+`lexicon doctor` reports one line per check and exits 1 when any check fails; it only prints `fix:` hints, while `lexicon setup` applies the fixes. Resolve the vault root by running commands from inside the vault. Outside the vault, pass `--root`, or set `LEXICON_ROOT`. The engine also walks up from the working directory to the nearest `.lexicon.toml` marker. If none of those find a vault, the engine falls back to `default_root` in `${XDG_CONFIG_HOME:-~/.config}/lexicon/config.toml` recorded by `lexicon setup`.
 
-Build the first search index and install the periodic sync timer:
-
-```bash
-lexicon index
-lexicon sync install-timer
-```
-
-The timer runs `lexicon sync` every few minutes (see `sync.interval_minutes` in `.lexicon.toml`, default 3) through a systemd user timer on Linux or launchd on macOS, whether or not any editor is open. Preview the timer files without writing them with `lexicon sync install-timer --dry-run`.
-
-The installed timer records a PATH at install time: the directories containing `lexicon`, `qmd` and `node` (when found) followed by `~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, deduplicated. After installing or moving `qmd` or `node`, re-run `lexicon sync install-timer` to refresh the recorded PATH. A hand-made PATH drop-in (such as a systemd `path.conf` override) is no longer needed.
+The timer runs `lexicon sync` every few minutes (see `sync.interval_minutes` in `.lexicon.toml`, default 3) through a systemd user timer on Linux or launchd on macOS, whether or not any editor is open. It records a PATH at install time: the directories containing `lexicon`, `qmd` and `node` (when found) followed by `~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, deduplicated. After installing or moving `qmd` or `node`, re-run `lexicon sync install-timer` to refresh the recorded PATH. Preview the timer files without writing them with `lexicon sync install-timer --dry-run`.
 
 Check the vault identity and approval policy at any time:
 
 ```bash
 lexicon info
 ```
+
+## New vault
+
+Starting fresh instead of cloning? Create the vault layout, point it at a new private remote, and push once:
+
+```bash
+lexicon init "$HOME/vault"
+cd "$HOME/vault"
+git init -b main .
+git remote add origin <your-private-vault-git-url>
+lexicon sync
+git push -u origin main
+```
+
+Note templates are served on demand by `lexicon template` and are never copied into the vault. The first `lexicon sync` commits locally and reports `no_upstream`; after the manual push, later syncs commit, pull with rebase, and push on their own. Engine writes such as captures and approvals commit and sync immediately, so a manual `lexicon sync` mostly matters after you edit files by hand.
+
+Then run the one-liner above (or `lexicon setup --path "$HOME/vault"`) to finish the machine setup: prerequisites, QMD backend, index, and timer.
+
+## Upgrade
+
+Re-run the one-liner; it is a no-op when the pinned release is already installed:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh | sh -s -- --vault <your-private-vault-git-url> --path "$HOME/vault"
+```
+
+Or upgrade the tool and re-run setup yourself:
+
+```bash
+uv tool upgrade lexicon-kb
+lexicon setup --path "$HOME/vault"
+```
+
+Then check health:
+
+```bash
+lexicon doctor
+```
+
+See [Updating](UPDATING.md) for the full upgrade notes, including the pre-rename `lexicon` tool migration.
 
 ## Register the MCP server
 
@@ -243,15 +269,75 @@ lexicon lint
 
 ## Obsidian (optional viewer)
 
-Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git operations, so disable the Obsidian Git plugin's automatic commit, push, and pull, or remove the plugin. Keep Obsidian Sync and other folder sync services off for the vault. Vault `.gitignore` entries from `lexicon init` already ignore per-device `.obsidian/` state such as `workspace.json` while shared Obsidian configuration stays tracked.
+Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git operations, so turn off the Obsidian Git plugin's automatic commit, push, and pull — `lexicon setup --fix-obsidian-git` does that for you with a backup — or remove the plugin. Keep Obsidian Sync and other folder sync services off for the vault. Vault `.gitignore` entries from `lexicon init` already ignore per-device `.obsidian/` state such as `workspace.json` while shared Obsidian configuration stays tracked.
 
 ## Optional plugins
 
-The base setup needs only the engine, the vault, and QMD. Two optional ingestion plugins feed transcripts through the same capture contract:
+The base setup needs only the engine, the vault, and QMD. Two optional ingestion plugins feed transcripts through the same capture contract. Both ship inside `lexicon-kb`, so enabling one only prepares its credentials:
 
-- [Fireflies](plugins/fireflies.md), a vendor transcript importer.
-- [HiDock](plugins/hidock.md), which exports on a device-connected host and captures anywhere, including a headless VPS.
+```bash
+lexicon setup --with fireflies
+lexicon setup --with hidock
+```
+
+Credentials live in `~/.config/lexicon/plugins/*.env`, never in the vault (the environment wins when both are set):
+
+- [Fireflies](plugins/fireflies.md), a vendor transcript importer:
+
+```bash
+lexicon fireflies fetch-date 2026-03-10 --account personal
+```
+
+- [HiDock](plugins/hidock.md), which exports on a device-connected host and captures anywhere, including a headless VPS:
+
+```bash
+lexicon hidock run
+```
+
+See the plugin pages for accounts, options, and the two-host HiDock flow.
 
 ## Search backend
 
 The default search mode is BM25 keyword retrieval over per-tier QMD collections, with curated-first ranking owned by the engine. Hybrid search and embeddings are opt-in and remain untested; set `[search] mode = "hybrid"` in `.lexicon.toml` only if you accept that.
+
+## Appendix: manual install
+
+If you cannot pipe the installer to `sh`, do by hand what the one-liner automates. Install the [Requirements](#requirements) above, then install uv itself — the Requirements rely on the one-liner to fetch it, which this path skips — without piping to `sh`:
+
+```bash
+brew install uv   # macOS
+pipx install uv   # Linux with pipx (or `pip install --user uv`)
+```
+
+Then install the pinned QMD search backend:
+
+```bash
+npm install -g @tobilu/qmd@2.9.0
+```
+
+Then install the engine as an isolated tool. The `lexicon-kb` package is published on PyPI from 0.1.0; before that release lands, use the git form below (the one-liner works pre-release through the install.sh git fallback):
+
+```bash
+uv tool install lexicon-kb
+```
+
+or:
+
+```bash
+uv tool install "lexicon-kb @ git+https://github.com/not-so-fat/lexicon.git"
+```
+
+Verify the install:
+
+```bash
+lexicon --help
+```
+
+Clone your vault, or create one as in [New vault](#new-vault), then build the first search index and install the periodic sync timer:
+
+```bash
+lexicon index
+lexicon sync install-timer
+```
+
+Preview the timer files without writing them with `lexicon sync install-timer --dry-run`. After installing or moving `qmd` or `node`, re-run `lexicon sync install-timer` to refresh the recorded PATH. Check the vault identity and approval policy with `lexicon info`, and confirm the machine is healthy with `lexicon doctor`.
