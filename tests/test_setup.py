@@ -879,6 +879,8 @@ def test_human_render_lists_steps_vault_and_next(setup_env, capsys, monkeypatch)
     assert "lexicon doctor" in out
     assert 'lexicon search "..."' in out
     assert "claude mcp add lexicon" in out
+    assert "--scope user" in out
+    assert 'lexicon setup --agent claude --path' in out
 
 
 def test_qmd_pin_constant_matches_hint():
@@ -2261,3 +2263,604 @@ def test_setup_fix_deny_broken_codex_markers_preserved_and_fails(
         assert _step(again, "deny_rules")["status"] == "fail"
         assert codex_path.read_bytes() == raw
         assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+
+# MCP clients (--agent)
+
+
+def _fake_claude_script() -> str:
+    return (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "log = os.environ.get('FAKE_CLAUDE_LOG')\n"
+        "if log:\n"
+        "    Path(log).parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with open(log, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps(sys.argv) + '\\n')\n"
+        "args = sys.argv[1:]\n"
+        "ok = (\n"
+        "    len(args) == 10 and args[0] == 'mcp' and args[1] == 'add'\n"
+        "    and args[2] == 'lexicon' and args[3] == '--scope'\n"
+        "    and args[4] == 'user' and args[5] == '--'\n"
+        "    and args[6] == 'lexicon' and args[7] == '--root'\n"
+        "    and args[9] == 'mcp'\n"
+        ")\n"
+        "if not ok:\n"
+        "    print(f'fake-claude: unexpected argv {sys.argv}', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "vault = args[8]\n"
+        "home = Path(os.environ.get('HOME', ''))\n"
+        "path = home / '.claude.json'\n"
+        "data = {}\n"
+        "if path.is_file():\n"
+        "    try:\n"
+        "        data = json.loads(path.read_bytes().decode('utf-8'))\n"
+        "    except ValueError:\n"
+        "        data = {}\n"
+        "if not isinstance(data, dict):\n"
+        "    data = {}\n"
+        "servers = data.get('mcpServers')\n"
+        "if not isinstance(servers, dict):\n"
+        "    servers = {}\n"
+        "    data['mcpServers'] = servers\n"
+        "servers['lexicon'] = {\n"
+        "    'command': 'lexicon', 'args': ['--root', vault, 'mcp']}\n"
+        "path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "path.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')\n"
+    )
+
+
+def _install_fake_claude(env: dict, monkeypatch) -> Path:
+    path = _write_exe(env["bin"] / "claude", _fake_claude_script())
+    log = env["tmp"] / "claude.log"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    return path
+
+
+def _claude_calls(env: dict) -> list[list[str]]:
+    log = env["tmp"] / "claude.log"
+    if not log.is_file():
+        return []
+    return [
+        json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _agent_paths(home: Path) -> tuple[Path, Path, Path]:
+    return (
+        home / ".claude.json",
+        home / ".codex" / "config.toml",
+        home / ".cursor" / "mcp.json",
+    )
+
+
+def _read_toml_lexicon(path: Path) -> dict | None:
+    import tomllib
+
+    with path.open("rb") as fh:
+        data = tomllib.load(fh)
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return None
+    entry = servers.get("lexicon")
+    return entry if isinstance(entry, dict) else None
+
+
+def test_setup_agent_absent_files_registers_all(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-vault"
+    init_vault(local, "agent-vault")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+    assert not cursor_path.exists()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_claude")["status"] == "changed"
+    assert _step(result, "agent_codex")["status"] == "changed"
+    assert _step(result, "agent_cursor")["status"] == "changed"
+
+    vault = os.path.abspath(str(local))
+    want_args = ["--root", vault, "mcp"]
+    claude_data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert claude_data["mcpServers"]["lexicon"] == {
+        "command": "lexicon", "args": want_args}
+    assert _read_toml_lexicon(codex_path) == {
+        "command": "lexicon", "args": want_args}
+    cursor_data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert cursor_data["mcpServers"]["lexicon"] == {
+        "command": "lexicon", "args": want_args}
+    # No backups when nothing existed before.
+    for path in (claude_path, codex_path, cursor_path):
+        assert not Path(f"{path}.lexicon-bak").exists(), path
+    # Nothing is written into the vault.
+    assert not (local / ".cursor" / "mcp.json").exists()
+    assert not (local / ".codex").exists()
+    assert not (local / ".claude.json").exists()
+    # Claude went through `claude mcp add --scope user -- ...`.
+    calls = _claude_calls(env)
+    assert len(calls) == 1
+    assert calls[0][1:] == [
+        "mcp", "add", "lexicon", "--scope", "user", "--",
+        "lexicon", "--root", vault, "mcp",
+    ]
+
+
+def test_setup_agent_repeat_is_noop_and_byte_stable(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-repeat"
+    init_vault(local, "agent-repeat")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+
+    first, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    before = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+    assert len(_claude_calls(env)) == 1
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "agent_claude")["status"] == "ok"
+    assert _step(second, "agent_codex")["status"] == "ok"
+    assert _step(second, "agent_cursor")["status"] == "ok"
+    assert (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    ) == before
+    for path in (claude_path, codex_path, cursor_path):
+        assert not Path(f"{path}.lexicon-bak").exists(), path
+    # The repeat never re-invokes the Claude CLI.
+    assert len(_claude_calls(env)) == 1
+
+
+def test_setup_agent_preserves_existing_and_backs_up(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-keep"
+    init_vault(local, "agent-keep")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    claude_path.write_text(
+        json.dumps({
+            "mcpServers": {"other": {"command": "other", "args": []}},
+            "theme": "dark",
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        'model = "o3"\n'
+        '\n'
+        '[mcp_servers.other]\n'
+        'command = "other"\n'
+        'args = []\n',
+        encoding="utf-8",
+    )
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({
+            "mcpServers": {"other": {"command": "other", "args": []}},
+            "otherTop": True,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    before = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_claude")["status"] == "changed"
+    assert _step(result, "agent_codex")["status"] == "changed"
+    assert _step(result, "agent_cursor")["status"] == "changed"
+
+    for path, original in zip(
+        (claude_path, codex_path, cursor_path), before
+    ):
+        assert Path(f"{path}.lexicon-bak").read_bytes() == original, path
+    vault = os.path.abspath(str(local))
+    want = {"command": "lexicon", "args": ["--root", vault, "mcp"]}
+    claude_data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert claude_data["theme"] == "dark"
+    assert claude_data["mcpServers"]["other"] == {
+        "command": "other", "args": []}
+    assert claude_data["mcpServers"]["lexicon"] == want
+    codex_text = codex_path.read_text(encoding="utf-8")
+    assert 'model = "o3"' in codex_text
+    assert "[mcp_servers.other]" in codex_text
+    assert _read_toml_lexicon(codex_path) == want
+    cursor_data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert cursor_data["otherTop"] is True
+    assert cursor_data["mcpServers"]["other"] == {
+        "command": "other", "args": []}
+    assert cursor_data["mcpServers"]["lexicon"] == want
+
+    # Repeat is byte-stable and leaves backups untouched.
+    after = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+    after_backups = tuple(
+        Path(f"{path}.lexicon-bak").read_bytes()
+        for path in (claude_path, codex_path, cursor_path)
+    )
+    calls_before = len(_claude_calls(env))
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "agent_claude")["status"] == "ok"
+    assert _step(second, "agent_codex")["status"] == "ok"
+    assert _step(second, "agent_cursor")["status"] == "ok"
+    assert (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    ) == after
+    assert tuple(
+        Path(f"{path}.lexicon-bak").read_bytes()
+        for path in (claude_path, codex_path, cursor_path)
+    ) == after_backups
+    assert len(_claude_calls(env)) == calls_before
+
+
+def test_setup_agent_spaced_vault_path(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "vault with space"
+    init_vault(local, "spaced-vault")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    vault = os.path.abspath(str(local))
+    assert " " in vault
+    want = {"command": "lexicon", "args": ["--root", vault, "mcp"]}
+    assert json.loads(claude_path.read_text(encoding="utf-8"))[
+        "mcpServers"]["lexicon"] == want
+    assert _read_toml_lexicon(codex_path) == want
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))[
+        "mcpServers"]["lexicon"] == want
+    calls = _claude_calls(env)
+    assert len(calls) == 1
+    # The spaced vault travels as one argv element.
+    assert calls[0][1:] == [
+        "mcp", "add", "lexicon", "--scope", "user", "--",
+        "lexicon", "--root", vault, "mcp",
+    ]
+
+    # Repeat still no-ops with the spaced path.
+    before = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "agent_claude")["status"] == "ok"
+    assert _step(second, "agent_codex")["status"] == "ok"
+    assert _step(second, "agent_cursor")["status"] == "ok"
+    assert (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    ) == before
+    assert len(_claude_calls(env)) == 1
+
+
+def test_setup_without_agent_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-off"
+    init_vault(local, "agent-off")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert [step["name"] for step in result["steps"]
+            if step["name"].startswith("agent_")] == []
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+    assert not cursor_path.exists()
+    assert _claude_calls(env) == []
+
+    # Existing agent files stay untouched without --agent.
+    claude_path.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text("[mcp_servers.other]\n", encoding="utf-8")
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    before = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    ) == before
+    for path in (claude_path, codex_path, cursor_path):
+        assert not Path(f"{path}.lexicon-bak").exists(), path
+    assert _claude_calls(env) == []
+
+
+def test_setup_agent_dry_run_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    local = env["tmp"] / "agent-dry"
+    init_vault(local, "agent-dry")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    before_home = _tree(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        "--dry-run", capsys=capsys,
+    )
+    assert code == 0
+    assert result["dry_run"] is True
+    for name in ("agent_claude", "agent_codex", "agent_cursor"):
+        step = _step(result, name)
+        assert step["status"] == "changed", name
+        assert "would" in step["detail"], name
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+    assert not cursor_path.exists()
+    assert _tree(env["home"]) == before_home
+    assert _claude_calls(env) == []
+
+
+def test_setup_agent_unknown_fails_without_writes(setup_env, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-unknown"
+    init_vault(local, "agent-unknown")
+    before_home = _tree(env["home"])
+
+    result = setup_mod.run_setup(
+        path=str(local), no_timer=True, no_index=True, agents=["nope"])
+
+    assert result["ok"] is False
+    step = _step(result, "agent_nope")
+    assert step["status"] == "fail"
+    assert "unknown agent" in step["detail"]
+    assert _tree(env["home"]) == before_home
+
+
+def test_setup_agent_no_vault_fails_without_writes(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    before_home = _tree(env["home"])
+
+    result, code = _run_setup_json(
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    assert result["ok"] is False
+    for name in ("agent_claude", "agent_codex", "agent_cursor"):
+        step = _step(result, name)
+        assert step["status"] == "fail", name
+        assert "no vault" in step["detail"], name
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+    assert not cursor_path.exists()
+    assert _tree(env["home"]) == before_home
+    assert _claude_calls(env) == []
+
+
+def test_setup_agent_malformed_codex_and_cursor_fail_safe(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-bad"
+    init_vault(local, "agent-bad")
+    _, codex_path, cursor_path = _agent_paths(env["home"])
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text("[mcp_servers.lexicon\nbroken\n", encoding="utf-8")
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text("{not json", encoding="utf-8")
+    before = (codex_path.read_bytes(), cursor_path.read_bytes())
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "codex", "--agent", "cursor", capsys=capsys,
+    )
+    assert code == 1
+    assert result["ok"] is False
+    assert _step(result, "agent_codex")["status"] == "fail"
+    assert "original left unchanged" in _step(result, "agent_codex")["detail"]
+    assert _step(result, "agent_cursor")["status"] == "fail"
+    assert "original left unchanged" in _step(result, "agent_cursor")["detail"]
+    assert (codex_path.read_bytes(), cursor_path.read_bytes()) == before
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+    assert not Path(f"{cursor_path}.lexicon-bak").exists()
+
+
+def test_setup_agent_cursor_wrong_type_fails_without_backup(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-wrongtype"
+    init_vault(local, "agent-wrongtype")
+    _, _, cursor_path = _agent_paths(env["home"])
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    for bad in ('{"mcpServers": []}', "[]"):
+        cursor_path.write_text(bad, encoding="utf-8")
+        raw = cursor_path.read_bytes()
+        bak = Path(f"{cursor_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--agent", "cursor", capsys=capsys,
+        )
+        assert code == 1, bad
+        assert _step(result, "agent_cursor")["status"] == "fail", bad
+        assert "original left unchanged" in _step(
+            result, "agent_cursor")["detail"], bad
+        assert cursor_path.read_bytes() == raw, bad
+        assert not bak.exists(), bad
+
+
+def test_setup_agent_claude_missing_cli_fails_without_writes(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-noclaude"
+    init_vault(local, "agent-noclaude")
+    claude_path, _, _ = _agent_paths(env["home"])
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *a, **k: None if name == "claude"
+        else real_which(name, *a, **k),
+    )
+    before_home = _tree(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "claude", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "agent_claude")
+    assert step["status"] == "fail"
+    assert "claude CLI not found" in step["detail"]
+    assert not claude_path.exists()
+    assert _tree(env["home"]) == before_home
+
+
+def test_setup_agent_updates_stale_entries(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _install_fake_claude(env, monkeypatch)
+    old_vault = env["tmp"] / "agent-old"
+    init_vault(old_vault, "agent-old")
+    new_vault = env["tmp"] / "agent-new"
+    init_vault(new_vault, "agent-new")
+    claude_path, codex_path, cursor_path = _agent_paths(env["home"])
+    old = os.path.abspath(str(old_vault))
+    stale = {"command": "lexicon", "args": ["--root", old, "mcp"]}
+    claude_path.write_text(
+        json.dumps({"mcpServers": {
+            "lexicon": stale,
+            "other": {"command": "other", "args": []}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "[mcp_servers.other]\n"
+        'command = "other"\n'
+        "args = []\n"
+        "\n"
+        "[mcp_servers.lexicon]\n"
+        'command = "lexicon"\n'
+        f'args = ["--root", "{old}", "mcp"]\n',
+        encoding="utf-8",
+    )
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({"mcpServers": {"lexicon": stale}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    before = (
+        claude_path.read_bytes(), codex_path.read_bytes(),
+        cursor_path.read_bytes(),
+    )
+
+    result, code = _run_setup_json(
+        "--path", str(new_vault), "--no-index", "--no-timer",
+        "--agent", "claude", "--agent", "codex", "--agent", "cursor",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_claude")["status"] == "changed"
+    assert _step(result, "agent_codex")["status"] == "changed"
+    assert _step(result, "agent_cursor")["status"] == "changed"
+    for path, original in zip(
+        (claude_path, codex_path, cursor_path), before
+    ):
+        assert Path(f"{path}.lexicon-bak").read_bytes() == original, path
+    new = os.path.abspath(str(new_vault))
+    want = {"command": "lexicon", "args": ["--root", new, "mcp"]}
+    claude_data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert claude_data["mcpServers"]["lexicon"] == want
+    assert claude_data["mcpServers"]["other"] == {
+        "command": "other", "args": []}
+    assert _read_toml_lexicon(codex_path) == want
+    assert "[mcp_servers.other]" in codex_path.read_text(encoding="utf-8")
+    assert json.loads(cursor_path.read_text(encoding="utf-8"))[
+        "mcpServers"]["lexicon"] == want

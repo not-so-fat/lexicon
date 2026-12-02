@@ -1,0 +1,499 @@
+"""Register the local Lexicon MCP server with agent clients.
+
+One stdio server per vault, bound via argv
+(``lexicon --root <vault> mcp``). Three clients:
+
+* Claude Code: ``claude mcp add lexicon --scope user -- ...`` (user scope).
+* Codex: ``[mcp_servers.lexicon]`` in ``~/.codex/config.toml``.
+* Cursor: ``lexicon`` entry in ``~/.cursor/mcp.json``.
+
+All installers preserve other servers/configuration, back up existing
+files before changing them, and are no-ops on repeat runs. They never
+touch the vault.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+SERVER_NAME = "lexicon"
+LEXICON_COMMAND = "lexicon"
+
+KNOWN_AGENTS: tuple[str, ...] = ("claude", "codex", "cursor")
+
+BACKUP_SUFFIX = ".lexicon-bak"
+
+CODEX_TABLE = "[mcp_servers.lexicon]"
+
+
+def claude_mcp_path(home: str | Path | None = None) -> Path:
+    """Return the Claude user-scope MCP file (``~/.claude.json``)."""
+    base = Path(home) if home is not None else Path.home()
+    return base / ".claude.json"
+
+
+def codex_config_path(home: str | Path | None = None) -> Path:
+    """Return ``~/.codex/config.toml``."""
+    base = Path(home) if home is not None else Path.home()
+    return base / ".codex" / "config.toml"
+
+
+def cursor_mcp_path(home: str | Path | None = None) -> Path:
+    """Return ``~/.cursor/mcp.json``."""
+    base = Path(home) if home is not None else Path.home()
+    return base / ".cursor" / "mcp.json"
+
+
+def backup_path_for(path: str | Path) -> Path:
+    """Return the ``.lexicon-bak`` backup path next to ``path``."""
+    return Path(f"{path}{BACKUP_SUFFIX}")
+
+
+def normalize_vault_root(vault_root: str | Path) -> str:
+    """Normalize the vault root to an absolute string."""
+    text = os.fspath(vault_root)
+    if not isinstance(text, str):
+        text = str(text)
+    return os.path.abspath(text.strip())
+
+
+def desired_args(vault_root: str | Path) -> list[str]:
+    """Return the server argv binding this vault (``--root <vault> mcp``)."""
+    return ["--root", normalize_vault_root(vault_root), "mcp"]
+
+
+def desired_entry(vault_root: str | Path) -> dict:
+    """Return the MCP server entry (command plus vault-bound args)."""
+    return {"command": LEXICON_COMMAND, "args": desired_args(vault_root)}
+
+
+def claude_add_argv(vault_root: str | Path) -> list[str]:
+    """Return the ``claude mcp add`` argv (user scope, vault-bound)."""
+    vault = normalize_vault_root(vault_root)
+    return [
+        "claude", "mcp", "add", SERVER_NAME,
+        "--scope", "user", "--",
+        LEXICON_COMMAND, "--root", vault, "mcp",
+    ]
+
+
+def _run_capture(argv: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def _claude_current(path: Path) -> dict | None:
+    """Return the current lexicon entry in ``~/.claude.json``, or None.
+
+    None means missing, unreadable, or unparseable — the caller treats
+    all three as "needs registration" and lets ``claude mcp add``
+    reconcile the file (after a backup when the file exists).
+    """
+    try:
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return None
+    entry = servers.get(SERVER_NAME)
+    return entry if isinstance(entry, dict) else None
+
+
+def install_claude_mcp(
+    vault_root: str | Path,
+    home: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Register via ``claude mcp add`` (user scope).
+
+    No-op when ``~/.claude.json`` already carries the matching lexicon
+    entry. Otherwise backs up the existing file (when present) and runs
+    ``claude mcp add lexicon --scope user -- lexicon --root <vault>
+    mcp``. Vault paths with spaces travel as one argv element.
+    """
+    path = claude_mcp_path(home=home)
+    vault = normalize_vault_root(vault_root)
+    want = desired_entry(vault)
+    current = _claude_current(path)
+    if current == want:
+        return {
+            "ok": True, "path": str(path), "changed": False,
+            "backup": None,
+            "detail": f"{path} already registers {SERVER_NAME} for {vault}",
+        }
+    argv = claude_add_argv(vault)
+    if dry_run:
+        return {
+            "ok": True, "path": str(path), "changed": True,
+            "backup": None,
+            "detail": f"would run: {' '.join(argv)}",
+        }
+    claude_bin = shutil.which("claude")
+    if claude_bin is None:
+        return {
+            "ok": False, "path": str(path), "changed": False,
+            "backup": None,
+            "detail": "claude CLI not found on PATH; install Claude Code first",
+        }
+    backup: str | None = None
+    if path.is_file():
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": f"cannot read {path}: {exc}",
+            }
+        backup_path = backup_path_for(path)
+        try:
+            backup_path.write_bytes(raw)
+        except OSError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": f"cannot back up {path}: {exc}",
+            }
+        backup = str(backup_path)
+    try:
+        proc = _run_capture(argv)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False, "path": str(path), "changed": False,
+            "backup": backup,
+            "detail": f"claude mcp add failed: {exc}",
+        }
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip() or "claude mcp add failed"
+        return {
+            "ok": False, "path": str(path), "changed": False,
+            "backup": backup,
+            "detail": detail,
+        }
+    detail = f"registered {SERVER_NAME} for {vault} via claude mcp add"
+    if backup:
+        detail += f" (backup {backup})"
+    return {
+        "ok": True, "path": str(path), "changed": True,
+        "backup": backup, "detail": detail,
+    }
+
+
+def _toml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def desired_codex_block(vault_root: str | Path) -> str:
+    """Return the ``[mcp_servers.lexicon]`` TOML block (trailing newline)."""
+    vault = normalize_vault_root(vault_root)
+    lines = [
+        CODEX_TABLE,
+        f"command = {_toml_quote(LEXICON_COMMAND)}",
+        f"args = [{_toml_quote('--root')}, {_toml_quote(vault)}, {_toml_quote('mcp')}]",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _codex_current(path: Path) -> dict | None:
+    """Return the current lexicon TOML table as a dict, or None.
+
+    None means missing, unreadable, or unparseable. Invalid TOML is
+    reported by the installer (which fails safe); a missing table is a
+    normal "needs registration".
+    """
+    try:
+        if not path.is_file():
+            return None
+        import tomllib
+
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return None
+    entry = servers.get(SERVER_NAME)
+    return entry if isinstance(entry, dict) else None
+
+
+def _strip_codex_lexicon_block(text: str) -> str:
+    """Remove every ``[mcp_servers.lexicon]`` block, preserving the rest."""
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == CODEX_TABLE:
+            skipping = True
+            continue
+        if skipping and stripped.startswith("["):
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return "".join(kept)
+
+
+def install_codex_mcp(
+    vault_root: str | Path,
+    home: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Maintain ``[mcp_servers.lexicon]`` in ``~/.codex/config.toml``.
+
+    Preserves other servers/configuration; backs up before changing;
+    no-op when the table already matches. Invalid UTF-8 or invalid
+    TOML leaves the file unchanged and returns a failure.
+    """
+    path = codex_config_path(home=home)
+    vault = normalize_vault_root(vault_root)
+    want_command = LEXICON_COMMAND
+    want_args = ["--root", vault, "mcp"]
+    try:
+        if not path.is_file():
+            if dry_run:
+                return {
+                    "ok": True, "path": str(path), "changed": True,
+                    "backup": None,
+                    "detail": f"would create {path} with [mcp_servers.lexicon]",
+                }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(desired_codex_block(vault), encoding="utf-8")
+            return {
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None,
+                "detail": f"created {path} with [mcp_servers.lexicon]",
+            }
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: not valid UTF-8 ({exc}); "
+                    "fix or remove the file, then re-run "
+                    "`lexicon setup --agent codex` (original left unchanged)"
+                ),
+            }
+        try:
+            import tomllib
+
+            tomllib.loads(text)
+        except ValueError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: invalid TOML ({exc}); "
+                    "fix or remove the file, then re-run "
+                    "`lexicon setup --agent codex` (original left unchanged)"
+                ),
+            }
+        current = _codex_current(path)
+        if (
+            isinstance(current, dict)
+            and current.get("command") == want_command
+            and current.get("args") == want_args
+        ):
+            return {
+                "ok": True, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": f"{path} already registers {SERVER_NAME} for {vault}",
+            }
+        if dry_run:
+            return {
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None,
+                "detail": f"would register [mcp_servers.lexicon] in {path}",
+            }
+        backup = backup_path_for(path)
+        backup.write_bytes(raw)
+        stripped = _strip_codex_lexicon_block(text)
+        if stripped and not stripped.endswith("\n"):
+            stripped += "\n"
+        if stripped and not stripped.endswith("\n\n"):
+            # Separate the appended table from the previous content.
+            if not stripped.endswith("\n"):
+                stripped += "\n"
+            elif stripped.strip():
+                stripped += "\n"
+        path.write_text(stripped + desired_codex_block(vault), encoding="utf-8")
+        return {
+            "ok": True, "path": str(path), "changed": True,
+            "backup": str(backup),
+            "detail": f"registered [mcp_servers.lexicon] in {path}"
+            f" (backup {backup})",
+        }
+    except OSError as exc:
+        return {
+            "ok": False, "path": str(path), "changed": False,
+            "backup": None,
+            "detail": f"cannot write {path}: {exc}",
+        }
+
+
+def install_cursor_mcp(
+    vault_root: str | Path,
+    home: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Maintain the lexicon entry in ``~/.cursor/mcp.json``.
+
+    Preserves other servers/top-level keys; backs up before changing;
+    no-op when the entry already matches. Invalid UTF-8, invalid JSON,
+    a non-object value, or a wrong-type ``mcpServers`` leaves the file
+    unchanged and returns a failure. Never writes into the vault.
+    """
+    path = cursor_mcp_path(home=home)
+    vault = normalize_vault_root(vault_root)
+    want = desired_entry(vault)
+    try:
+        if not path.is_file():
+            if dry_run:
+                return {
+                    "ok": True, "path": str(path), "changed": True,
+                    "backup": None,
+                    "detail": f"would create {path} with the lexicon server",
+                }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"mcpServers": {SERVER_NAME: want}},
+                           indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return {
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None,
+                "detail": f"created {path} with the lexicon server",
+            }
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: not valid UTF-8 ({exc}); "
+                    "fix or remove the file, then re-run "
+                    "`lexicon setup --agent cursor` (original left unchanged)"
+                ),
+            }
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: invalid JSON ({exc}); "
+                    "fix or remove the file, then re-run "
+                    "`lexicon setup --agent cursor` (original left unchanged)"
+                ),
+            }
+        if not isinstance(data, dict):
+            found = type(data).__name__
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: must contain a JSON object "
+                    f"(found {found}); fix or remove the file, then re-run "
+                    "`lexicon setup --agent cursor` (original left unchanged)"
+                ),
+            }
+        if "mcpServers" not in data:
+            servers: dict = {}
+            data["mcpServers"] = servers
+            needs_write = True
+        else:
+            servers = data["mcpServers"]
+            if not isinstance(servers, dict):
+                found = type(servers).__name__
+                return {
+                    "ok": False, "path": str(path), "changed": False,
+                    "backup": None,
+                    "detail": (
+                        f"cannot merge into {path}: \"mcpServers\" must be "
+                        f"an object (found {found}); fix or remove the file, "
+                        "then re-run `lexicon setup --agent cursor` "
+                        "(original left unchanged)"
+                    ),
+                }
+            needs_write = servers.get(SERVER_NAME) != want
+            if needs_write:
+                servers[SERVER_NAME] = want
+        if not needs_write:
+            return {
+                "ok": True, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": f"{path} already registers {SERVER_NAME} for {vault}",
+            }
+        if dry_run:
+            return {
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None,
+                "detail": f"would register the lexicon server in {path}",
+            }
+        backup = backup_path_for(path)
+        backup.write_bytes(raw)
+        path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return {
+            "ok": True, "path": str(path), "changed": True,
+            "backup": str(backup),
+            "detail": f"registered the lexicon server in {path}"
+            f" (backup {backup})",
+        }
+    except OSError as exc:
+        return {
+            "ok": False, "path": str(path), "changed": False,
+            "backup": None,
+            "detail": f"cannot write {path}: {exc}",
+        }
+
+
+def install_mcp_clients(
+    vault_root: str | Path,
+    agents: list[str],
+    home: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Register each requested agent client (shared installer)."""
+    results: dict[str, dict] = {}
+    for name in agents:
+        if name == "claude":
+            results[name] = install_claude_mcp(
+                vault_root, home=home, dry_run=dry_run)
+        elif name == "codex":
+            results[name] = install_codex_mcp(
+                vault_root, home=home, dry_run=dry_run)
+        elif name == "cursor":
+            results[name] = install_cursor_mcp(
+                vault_root, home=home, dry_run=dry_run)
+        else:
+            results[name] = {
+                "ok": False, "path": "", "changed": False, "backup": None,
+                "detail": f"unknown agent: {name}",
+            }
+    ok = all(item.get("ok") for item in results.values()) if results else True
+    changed = any(item.get("changed") for item in results.values())
+    return {
+        "ok": ok, "changed": changed, "dry_run": dry_run,
+        "agents": results,
+    }
