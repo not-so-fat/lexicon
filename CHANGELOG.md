@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`src/hinotes_organizer/pipeline.py`), and installed console-script
   organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
 
+## [0.3.0] - 2026-12-02
+
+Add audio transcription, optional audio setup, and ffmpeg, processor, and key checks
+
+- 3b3fdef NOT-742: Lexicon: transcribe audio and video into the Manual vault (#36)
+
 ## [0.2.0] - 2026-12-02
 
 Make setup uv-first, install triage deny rules, add meeting, idea, and clipping capture, and ship workflow guides and MCP client registration.
