@@ -1,0 +1,7 @@
+{
+  "autoSaveInterval": 10,
+  "autoPushInterval": 5,
+  "autoPullInterval": 5,
+  "autoPullOnBoot": true,
+  "autoBackupAfterFileChange": true
+}
