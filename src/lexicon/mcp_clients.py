@@ -482,6 +482,23 @@ def install_codex_mcp(
         }
 
 
+def _cursor_matches(
+    current: dict | None, want_command: str, want_args: list[str]
+) -> bool:
+    """Return True when the stored entry already binds this vault.
+
+    Compares only the managed ``command``/``args`` fields: a valid
+    entry may carry extra ``type``/``env`` or other supported keys,
+    which must not turn a repeat run into a rewrite.
+    """
+    if not isinstance(current, dict):
+        return False
+    return (
+        current.get("command") == want_command
+        and current.get("args") == want_args
+    )
+
+
 def install_cursor_mcp(
     vault_root: str | Path,
     home: str | Path | None = None,
@@ -489,10 +506,13 @@ def install_cursor_mcp(
 ) -> dict:
     """Maintain the lexicon entry in ``~/.cursor/mcp.json``.
 
-    Preserves other servers/top-level keys; backs up before changing;
-    no-op when the entry already matches. Invalid UTF-8, invalid JSON,
-    a non-object value, or a wrong-type ``mcpServers`` leaves the file
-    unchanged and returns a failure. Never writes into the vault.
+    Preserves other servers/top-level keys and unrelated entry fields;
+    backs up before changing; no-op when ``command``/``args`` already
+    match (extra stored keys like ``type`` and ``env`` are ignored). A
+    stale ``command``/``args`` pair is merged in place so extras
+    survive. Invalid UTF-8, invalid JSON, a non-object value, or a
+    wrong-type ``mcpServers`` leaves the file unchanged and returns a
+    failure. Never writes into the vault.
     """
     path = cursor_mcp_path(home=home)
     vault = normalize_vault_root(vault_root)
@@ -555,6 +575,7 @@ def install_cursor_mcp(
         if "mcpServers" not in data:
             servers: dict = {}
             data["mcpServers"] = servers
+            servers[SERVER_NAME] = dict(want)
             needs_write = True
         else:
             servers = data["mcpServers"]
@@ -570,9 +591,21 @@ def install_cursor_mcp(
                         "(original left unchanged)"
                     ),
                 }
-            needs_write = servers.get(SERVER_NAME) != want
-            if needs_write:
-                servers[SERVER_NAME] = want
+            existing = servers.get(SERVER_NAME)
+            if _cursor_matches(
+                existing if isinstance(existing, dict) else None,
+                want["command"],
+                want["args"],
+            ):
+                needs_write = False
+            else:
+                needs_write = True
+                if isinstance(existing, dict):
+                    merged = dict(existing)
+                    merged.update(want)
+                    servers[SERVER_NAME] = merged
+                else:
+                    servers[SERVER_NAME] = dict(want)
         if not needs_write:
             return {
                 "ok": True, "path": str(path), "changed": False,

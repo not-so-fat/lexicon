@@ -121,12 +121,14 @@ meeting notes directly with `--kind meeting` (see step 3). Every
 
 ### 2. Select what to summarize
 
-Fireflies — by frontmatter date, not filename. Treat the requested
+Fireflies — by frontmatter `created`, not filename. Treat the requested
 date as a local date and search a three-day window (`date-1`, `date`,
-`date+1`) in frontmatter, because Fireflies stores timestamps in UTC:
+`date+1`) in frontmatter, because Fireflies stores timestamps in UTC.
+Transcript capture renders the record `timestamp` as a quoted
+`created: "YYYY-MM-DD"` line:
 
 ```bash
-rg "^date:\\s*YYYY/MM/DD" "Sources/Transcripts/Fireflies/<account>/" --glob "*.md" --files-with-matches
+rg '^created: "YYYY-MM-DD"' "Sources/Transcripts/Fireflies/<account>/" --glob "*.md" --files-with-matches
 ```
 
 Repeat for `date-1` and `date+1`, then read each match and confirm the
@@ -134,9 +136,10 @@ area before summarizing. Do not decide from the fetch log name or the
 filename date prefix.
 
 HiDock — every transcript under `Sources/Transcripts/HiDock/` with no
-meeting note referencing it yet (no wikilink to the transcript and no
-matching `hidock_signature:` frontmatter on a meeting note). Confirm
-with `lexicon triage queue`, which lists source revisions awaiting
+meeting note referencing it yet (no vault-relative wikilink to the
+transcript under Transcript Link). The organizer signature stays on
+the source transcript as `stable_id`. Confirm with
+`lexicon triage queue`, which lists source revisions awaiting
 triage.
 
 Manual — the transcript just captured, or the notes the user pasted.
@@ -147,11 +150,13 @@ re-summarize when the user explicitly asks to refresh.
 ### 3. Create the meeting note
 
 Capture one note per transcript with the meeting kind. The area must
-be registered in `Metadata/area_registry.md`:
+be registered in `Metadata/area_registry.md`. Pass `--date` from the
+transcript's `created` frontmatter so an older Fireflies, HiDock, or
+manual transcript keeps its meeting date instead of today:
 
 ```bash
-lexicon capture --kind meeting --input notes.md --title "Q3 sync" --area acme
-lexicon capture --kind meeting --input - --title "Q3 sync" --area acme < notes.md
+lexicon capture --kind meeting --input notes.md --title "Q3 sync" --area acme --date YYYY-MM-DD
+lexicon capture --kind meeting --input - --title "Q3 sync" --area acme --date YYYY-MM-DD < notes.md
 ```
 
 Input sections merge into the packaged meeting template (`lexicon
@@ -171,11 +176,20 @@ Area rules:
 - HiDock — transcripts carry no area; infer from content plus
   `Metadata/area_registry.md`. Ask when unclear.
 
-HiDock notes set `source: HiDock` and
-`hidock_signature: <signature>` from the transcript frontmatter and
-link the transcript under Transcript Link. Infer `Speaker N` people
-from dialogue; when uncertain, leave `Speaker N:` and note it in
-Context only — never edit the transcript file.
+HiDock notes pass `--origin hidock` (rendered as
+`origin: "hidock"` frontmatter) and link the transcript under
+Transcript Link with a vault-relative wikilink such as
+`[[Sources/Transcripts/HiDock/<stem>.md]]`. The organizer signature
+stays on the source transcript as `stable_id`; meeting capture has
+no `source:` or `hidock_signature:` fields:
+
+```bash
+lexicon capture --kind meeting --origin hidock --input notes.md --title "Standup" --area acme --date YYYY-MM-DD
+```
+
+Infer `Speaker N` people from dialogue; when uncertain, leave
+`Speaker N:` and note it in Context only — never edit the transcript
+file.
 
 The filename is `YYYY-MM-DD-<slug>.md` (`/` `\` `:` in the title
 become `-`; the verbatim title stays in frontmatter). Repeating

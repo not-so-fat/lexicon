@@ -3333,3 +3333,134 @@ def test_setup_agent_codex_commented_header_is_replaced(
     assert code == 0
     assert _step(second, "agent_codex")["status"] == "ok"
     assert codex_path.read_bytes() == after
+
+
+def test_setup_agent_cursor_real_shape_is_noop(
+    setup_env, capsys, monkeypatch
+):
+    """Entries with real ``type``/``env`` keys still count as configured."""
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-cursor-real-shape"
+    init_vault(local, "agent-cursor-real-shape")
+    _, _, cursor_path = _agent_paths(env["home"])
+    vault = os.path.abspath(str(local))
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({
+            "mcpServers": {
+                "lexicon": {
+                    "type": "stdio",
+                    "command": "lexicon",
+                    "args": ["--root", vault, "mcp"],
+                    "env": {},
+                },
+                "other": {"command": "other", "args": []},
+            },
+            "otherTop": True,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    before = cursor_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "cursor", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_cursor")["status"] == "ok"
+    assert cursor_path.read_bytes() == before
+    assert not Path(f"{cursor_path}.lexicon-bak").exists()
+
+
+def test_setup_agent_cursor_real_shape_stale_merges_preserving_extras(
+    setup_env, capsys, monkeypatch
+):
+    """A stale real-shaped entry updates command/args and keeps extras."""
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    old_vault = env["tmp"] / "agent-cursor-real-old"
+    init_vault(old_vault, "agent-cursor-real-old")
+    new_vault = env["tmp"] / "agent-cursor-real-new"
+    init_vault(new_vault, "agent-cursor-real-new")
+    _, _, cursor_path = _agent_paths(env["home"])
+    old = os.path.abspath(str(old_vault))
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({
+            "mcpServers": {
+                "lexicon": {
+                    "type": "stdio",
+                    "command": "lexicon",
+                    "args": ["--root", old, "mcp"],
+                    "env": {"LEXICON_EXTRA": "keep"},
+                    "customField": "keep-me",
+                },
+                "other": {"command": "other", "args": []},
+            },
+            "otherTop": True,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    before = cursor_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(new_vault), "--no-index", "--no-timer",
+        "--agent", "cursor", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_cursor")["status"] == "changed"
+    assert Path(f"{cursor_path}.lexicon-bak").read_bytes() == before
+    new = os.path.abspath(str(new_vault))
+    data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    entry = data["mcpServers"]["lexicon"]
+    assert entry["command"] == "lexicon"
+    assert entry["args"] == ["--root", new, "mcp"]
+    assert entry["type"] == "stdio"
+    assert entry["env"] == {"LEXICON_EXTRA": "keep"}
+    assert entry["customField"] == "keep-me"
+    assert data["mcpServers"]["other"] == {
+        "command": "other", "args": []}
+    assert data["otherTop"] is True
+
+    # Repeat is a byte-stable no-op (matching command/args plus extras).
+    after = cursor_path.read_bytes()
+    second, code = _run_setup_json(
+        "--path", str(new_vault), "--no-index", "--no-timer",
+        "--agent", "cursor", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "agent_cursor")["status"] == "ok"
+    assert cursor_path.read_bytes() == after
+
+
+def test_setup_agent_cursor_missing_servers_key_is_created(
+    setup_env, capsys, monkeypatch
+):
+    """A config without ``mcpServers`` gains the lexicon server."""
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "agent-cursor-no-servers"
+    init_vault(local, "agent-cursor-no-servers")
+    _, _, cursor_path = _agent_paths(env["home"])
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(
+        json.dumps({"otherTop": True}, indent=2) + "\n", encoding="utf-8"
+    )
+    before = cursor_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--agent", "cursor", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "agent_cursor")["status"] == "changed"
+    assert Path(f"{cursor_path}.lexicon-bak").read_bytes() == before
+    vault = os.path.abspath(str(local))
+    data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert data["otherTop"] is True
+    assert data["mcpServers"]["lexicon"] == {
+        "command": "lexicon", "args": ["--root", vault, "mcp"]}

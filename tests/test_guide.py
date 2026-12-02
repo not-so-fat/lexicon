@@ -323,3 +323,202 @@ def test_process_meeting_triage_plan_example_submits(open_vault, tmp_path):
     assert [op["id"] for op in result["applied"]] == ["op-ev-1"]
     assert "- 2026-11-30 — decided to pilot" in evidence_path.read_text(
         encoding="utf-8")
+
+
+def test_process_meeting_fireflies_bookkeeping_end_to_end(
+    open_vault, tmp_path, capsys
+):
+    """Fireflies selection uses quoted created; meeting keeps its date.
+
+    Captures a Fireflies transcript through the engine (no plugin or
+    network calls), checks the documented ``rg`` pattern matches the
+    actual ``created: "YYYY-MM-DD"`` frontmatter, then captures a
+    meeting with ``--date`` from that ``created`` value.
+    """
+    import re
+
+    from lexicon.capture.store import parse_frontmatter
+    from lexicon.cli import main as cli_main
+    from lexicon.vault import Vault
+
+    text = _packaged_text("process_meeting")
+    # The guide documents the actual captured schema, including its
+    # quoting and date format; the old ``date: YYYY/MM/DD`` search is gone.
+    assert 'rg \'^created: "YYYY-MM-DD"\'' in text
+    assert 'created: "YYYY-MM-DD"' in text
+    assert '"Sources/Transcripts/Fireflies/<account>/"' in text
+    assert "^date:" not in text
+    assert "YYYY/MM/DD" not in text
+    assert "--date YYYY-MM-DD" in text
+
+    vault = open_vault
+    assert isinstance(vault, Vault)
+    (vault.root / "Metadata" / "area_registry.md").write_text(
+        "# Area registry\n\n- acme\n", encoding="utf-8"
+    )
+
+    # Same shape the Fireflies plugin builds (timestamp -> created),
+    # captured through the engine like
+    # ``lexicon capture --kind transcript --origin fireflies --account ...``.
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "ff-2026-11-28-001",
+        "timestamp": "2026-11-28T23:30:00Z",
+        "title": "Q3 sync",
+        "area": "acme",
+        "account": "personal",
+        "body": (
+            "Alice: agreed to pilot the widget.\n"
+            "Bob: will confirm scope by Friday.\n"
+        ),
+    }
+    record_file = tmp_path / "ff-transcript.json"
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    code = cli_main([
+        "--root", str(vault.root), "--json", "capture",
+        "--kind", "transcript", "--origin", "fireflies",
+        "--account", "personal", "--input", str(record_file),
+    ])
+    assert code == 0
+    capsys.readouterr()
+
+    transcript_rel = (
+        "Sources/Transcripts/Fireflies/personal/ff-2026-11-28-001.md"
+    )
+    transcript_path = vault.root / transcript_rel
+    assert transcript_path.is_file()
+    stored = transcript_path.read_text(encoding="utf-8")
+    # Quoted YYYY-MM-DD, exactly as the guide documents.
+    assert '\ncreated: "2026-11-28"\n' in stored
+    front = parse_frontmatter(stored)
+    assert front["created"] == "2026-11-28"
+    assert front["stable_id"] == "ff-2026-11-28-001"
+    # The documented selection command (with the fixture date and
+    # account substituted) matches; the old date search does not.
+    assert re.search(
+        r'^created: "2026-11-28"', stored, re.MULTILINE) is not None
+    assert re.search(
+        r"^date:\s*2026/11/28", stored, re.MULTILINE) is None
+
+    # The meeting keeps the transcript date via --date from created.
+    notes = tmp_path / "notes.md"
+    notes.write_text(
+        "# Context\nQ3 follow-up.\n\n"
+        "# Summary (factual)\nDecided to pilot the widget.\n\n"
+        "# Transcript Link\n"
+        "- [[Sources/Transcripts/Fireflies/personal/"
+        "ff-2026-11-28-001.md]]\n",
+        encoding="utf-8",
+    )
+    code = cli_main([
+        "--root", str(vault.root), "--json", "capture",
+        "--kind", "meeting", "--input", str(notes),
+        "--title", "Q3 sync", "--area", "acme", "--date", "2026-11-28",
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["path"] == "Sources/Meetings/acme/2026-11-28-q3-sync.md"
+    meeting_text = (vault.root / payload["path"]).read_text(encoding="utf-8")
+    meeting_front = parse_frontmatter(meeting_text)
+    assert meeting_front["date"] == "2026-11-28"
+    assert meeting_front["area"] == "acme"
+    assert "[[Sources/Transcripts/Fireflies/personal/" in meeting_text
+
+    code = cli_main([
+        "--root", str(vault.root), "--json", "lint", payload["path"],
+    ])
+    assert code == 0, capsys.readouterr().out
+
+
+def test_process_meeting_hidock_provenance_end_to_end(
+    open_vault, tmp_path, capsys
+):
+    """HiDock provenance is --origin plus a transcript wikilink.
+
+    The organizer signature stays on the source transcript as
+    ``stable_id``; the meeting carries ``origin: "hidock"`` and a
+    vault-relative wikilink, never ``source:``/``hidock_signature:``.
+    """
+    from lexicon.capture.store import parse_frontmatter
+    from lexicon.cli import main as cli_main
+    from lexicon.plugins import hidock as hidock_plugin
+    from lexicon.vault import Vault
+
+    text = _packaged_text("process_meeting")
+    assert "--origin hidock" in text
+    assert 'origin: "hidock"' in text
+    assert "[[Sources/Transcripts/HiDock/<stem>.md]]" in text
+    assert "stable_id" in text
+    # The guide promises only metadata capture can represent.
+    assert "meeting capture has\nno `source:` or `hidock_signature:`" in text
+    assert "`source: HiDock`" not in text
+    assert "`hidock_signature: <signature>`" not in text
+
+    vault = open_vault
+    assert isinstance(vault, Vault)
+    (vault.root / "Metadata" / "area_registry.md").write_text(
+        "# Area registry\n\n- acme\n", encoding="utf-8"
+    )
+
+    # Organizer Markdown -> record is pure (no device or network).
+    organizer = (
+        "---\n"
+        "title: Standup\n"
+        "signature: hidock-sig-001\n"
+        "date: 2026/11/27 10:00\n"
+        "---\n\n"
+        "Speaker 1: shipped the pilot.\n"
+        "Speaker 2: will review the scope.\n"
+    )
+    record = hidock_plugin.build_record("2026-11-27-standup.md", organizer)
+    assert record is not None
+    assert record["stable_id"] == "hidock-sig-001"
+    record_file = tmp_path / "hidock-record.json"
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    code = cli_main([
+        "--root", str(vault.root), "--json", "capture",
+        "--kind", "transcript", "--origin", "hidock",
+        "--input", str(record_file),
+    ])
+    assert code == 0
+    capsys.readouterr()
+
+    transcript_rel = "Sources/Transcripts/HiDock/hidock-sig-001.md"
+    transcript_path = vault.root / transcript_rel
+    assert transcript_path.is_file()
+    stored = transcript_path.read_text(encoding="utf-8")
+    front = parse_frontmatter(stored)
+    assert front["stable_id"] == "hidock-sig-001"
+    assert front["created"] == "2026-11-27"
+    assert "signature" not in front
+
+    notes = tmp_path / "hidock-notes.md"
+    notes.write_text(
+        "# Context\nMorning standup.\n\n"
+        "# Summary (factual)\nShipped the pilot.\n\n"
+        "# Transcript Link\n"
+        "- [[Sources/Transcripts/HiDock/hidock-sig-001.md]]\n",
+        encoding="utf-8",
+    )
+    code = cli_main([
+        "--root", str(vault.root), "--json", "capture",
+        "--kind", "meeting", "--origin", "hidock",
+        "--input", str(notes),
+        "--title", "Standup", "--area", "acme", "--date", "2026-11-27",
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["path"] == "Sources/Meetings/acme/2026-11-27-standup.md"
+    meeting_text = (vault.root / payload["path"]).read_text(encoding="utf-8")
+    meeting_front = parse_frontmatter(meeting_text)
+    assert meeting_front["date"] == "2026-11-27"
+    assert meeting_front["origin"] == "hidock"
+    assert "source" not in meeting_front
+    assert "hidock_signature" not in meeting_front
+    assert "[[Sources/Transcripts/HiDock/hidock-sig-001.md]]" in meeting_text
+
+    code = cli_main([
+        "--root", str(vault.root), "--json", "lint", payload["path"],
+    ])
+    assert code == 0, capsys.readouterr().out
