@@ -1251,3 +1251,96 @@ def test_doctor_fix_paths_with_spaces_enforced(doctor_env, capsys, tmp_path):
         _assert_codex_enforced(codex_path, abs_exe, vault)
     finally:
         _os.environ["PATH"] = orig_path
+
+
+def test_doctor_fix_wrong_type_nested_claude_preserved(
+    doctor_env, capsys
+):
+    env = doctor_env
+    _fake_lexicon_bin(env)
+    _make_healthy(env, capsys)
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for payload in (
+        {"permissions": "custom"},
+        {"permissions": {"deny": "Bash(rm*)"}},
+        {"permissions": {"deny": {"rule": 1}}},
+    ):
+        bad = (json.dumps(payload) + "\n").encode("utf-8")
+        claude_path.write_bytes(bad)
+        bak = Path(f"{claude_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+
+        result, code = _run_doctor(env, "--fix", capsys=capsys)
+        assert code == 1
+        assert result["fix"]["ok"] is False
+        assert "original left unchanged" in result["fix"]["claude"]["detail"]
+        assert claude_path.read_bytes() == bad
+        assert not Path(f"{claude_path}.lexicon-bak").exists()
+
+        # Repeat fails the same way without touching the file.
+        again, code = _run_doctor(env, "--fix", capsys=capsys)
+        assert code == 1
+        assert again["fix"]["ok"] is False
+        assert claude_path.read_bytes() == bad
+        assert not Path(f"{claude_path}.lexicon-bak").exists()
+
+    # Missing keys are still created normally.
+    claude_path.write_text(json.dumps({}) + "\n", encoding="utf-8")
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["ok"] is True
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]
+
+
+def test_doctor_fix_broken_codex_markers_preserved(
+    doctor_env, capsys
+):
+    env = doctor_env
+    _fake_lexicon_bin(env)
+    _make_healthy(env, capsys)
+    _, codex_path = _deny_paths(env["home"])
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+
+    stale = (
+        '# BEGIN lexicon-managed\n'
+        'prefix_rule(pattern = ["stale"], decision = "forbidden")\n'
+        '# END lexicon-managed\n'
+    )
+    variants = (
+        # BEGIN without END; the unrelated line after BEGIN must survive.
+        "# my header\n# BEGIN lexicon-managed\nunrelated-user-line\n",
+        # END without BEGIN.
+        "# END lexicon-managed\n",
+        # Duplicated block.
+        f"{stale}{stale}",
+        # END before BEGIN.
+        "# END lexicon-managed\n# BEGIN lexicon-managed\n",
+    )
+    for bad in variants:
+        codex_path.write_text(bad, encoding="utf-8")
+        raw = codex_path.read_bytes()
+        bak = Path(f"{codex_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+
+        result, code = _run_doctor(env, "--fix", capsys=capsys)
+        assert code == 1
+        assert result["fix"]["ok"] is False
+        assert "original left unchanged" in result["fix"]["codex"]["detail"]
+        assert codex_path.read_bytes() == raw
+        if "unrelated-user-line" in bad:
+            assert "unrelated-user-line" in codex_path.read_text(
+                encoding="utf-8"
+            )
+        assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+        # Repeat fails the same way without touching the file.
+        again, code = _run_doctor(env, "--fix", capsys=capsys)
+        assert code == 1
+        assert again["fix"]["ok"] is False
+        assert codex_path.read_bytes() == raw
+        assert not Path(f"{codex_path}.lexicon-bak").exists()

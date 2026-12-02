@@ -271,8 +271,9 @@ def install_claude_rules(
 
     Preserves existing keys and deny entries; backs up the existing file
     (byte-identical) before changing it; no-op when all rules are present.
-    Invalid UTF-8, invalid JSON, or a non-object JSON value leaves the
-    original file unchanged and returns a failure.
+    Invalid UTF-8, invalid JSON, a non-object JSON value, or a wrong-type
+    ``permissions`` / ``permissions.deny`` value leaves the original file
+    unchanged and returns a failure. Missing keys are created normally.
     """
     path = claude_settings_path(home=home)
     desired = desired_claude_deny_rules()
@@ -313,20 +314,31 @@ def install_claude_rules(
             return _claude_malformed_result(
                 path, f"must contain a JSON object (found {found})"
             )
-        permissions = data.get("permissions")
-        if not isinstance(permissions, dict):
-            permissions = {}
+        if "permissions" not in data:
+            permissions: dict = {}
             data["permissions"] = permissions
             needs_write = True
-            deny: object = None
         else:
-            deny = permissions.get("deny")
+            permissions = data["permissions"]
+            if not isinstance(permissions, dict):
+                found = type(permissions).__name__
+                return _claude_malformed_result(
+                    path,
+                    f'"permissions" must be an object (found {found})',
+                )
             needs_write = False
-        if not isinstance(deny, list):
+        if "deny" not in permissions:
             missing = list(desired)
             permissions["deny"] = list(desired)
             needs_write = True
         else:
+            deny = permissions["deny"]
+            if not isinstance(deny, list):
+                found = type(deny).__name__
+                return _claude_malformed_result(
+                    path,
+                    f'"permissions.deny" must be a list (found {found})',
+                )
             missing = [rule for rule in desired if rule not in deny]
             if missing:
                 permissions["deny"] = [*deny, *missing]
@@ -381,6 +393,27 @@ def _split_managed(text: str) -> tuple[list[str], int | None, int | None]:
     return lines, begin, end
 
 
+def _codex_malformed_result(path: Path, reason: str) -> dict:
+    """Return a failure result that leaves the original file unchanged."""
+    return {
+        "ok": False, "path": str(path), "changed": False,
+        "backup": None, "added": [],
+        "detail": (
+            f"cannot merge into {path}: {reason}; "
+            "fix or remove the file, then re-run "
+            "`lexicon setup --fix-deny` or `lexicon doctor --fix` "
+            "(original left unchanged)"
+        ),
+    }
+
+
+def _marker_counts(lines: list[str]) -> tuple[int, int]:
+    """Count managed-block BEGIN/END marker lines (whitespace-tolerant)."""
+    begins = sum(1 for line in lines if line.strip() == MANAGED_BEGIN)
+    ends = sum(1 for line in lines if line.strip() == MANAGED_END)
+    return begins, ends
+
+
 def install_codex_rules(
     home: str | Path | None = None,
     lexicon_exe: str | None = None,
@@ -394,7 +427,8 @@ def install_codex_rules(
     variants embed the configured vault path (explicit ``vault_root`` or
     the auto-resolved vault); without a resolvable vault only the
     vault-independent bare and ``--json`` rules are installed. Invalid
-    UTF-8 leaves the original file unchanged and returns a failure.
+    UTF-8, or managed-block markers that are incomplete, duplicated, or
+    misordered, leaves the original file unchanged and returns a failure.
     """
     path = codex_rules_path(home=home)
     explicit_vault = _normalize_vault_root(vault_root)
@@ -428,17 +462,23 @@ def install_codex_rules(
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            return {
-                "ok": False, "path": str(path), "changed": False,
-                "backup": None, "added": [],
-                "detail": (
-                    f"cannot merge into {path}: not valid UTF-8 ({exc}); "
-                    "fix or remove the file, then re-run "
-                    "`lexicon setup --fix-deny` or `lexicon doctor --fix` "
-                    "(original left unchanged)"
-                ),
-            }
+            return _codex_malformed_result(
+                path, f"not valid UTF-8 ({exc})"
+            )
         lines, begin, end = _split_managed(text)
+        begins, ends = _marker_counts(lines)
+        if (begins, ends) != (0, 0) and (begins, ends) != (1, 1):
+            return _codex_malformed_result(
+                path,
+                "managed block markers are incomplete or duplicated "
+                f"(found {begins} BEGIN, {ends} END)",
+            )
+        if (begins, ends) == (1, 1) and (
+            begin is None or end is None or end < begin
+        ):
+            return _codex_malformed_result(
+                path, "managed block END marker precedes BEGIN marker"
+            )
         if begin is not None and end is not None:
             if lines[begin : end + 1] == desired_lines:
                 return {

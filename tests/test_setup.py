@@ -2127,3 +2127,137 @@ def test_setup_fix_deny_paths_with_spaces_enforced(
     assert code == 0
     assert _step(second, "deny_rules")["status"] == "ok"
     assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+
+
+def test_setup_fix_deny_wrong_type_nested_claude_preserved_and_fails(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-nested"
+    init_vault(local, "deny-nested")
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for payload in (
+        {"permissions": "custom"},
+        {"permissions": ["Bash(rm*)"]},
+        {"permissions": {"deny": "Bash(rm*)"}},
+        {"permissions": {"deny": {"rule": 1}}},
+        {"permissions": {"deny": None}},
+    ):
+        bad = (json.dumps(payload) + "\n").encode("utf-8")
+        claude_path.write_bytes(bad)
+        bak = Path(f"{claude_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+        if codex_path.exists():
+            codex_path.unlink()
+            cbak = Path(f"{codex_path}.lexicon-bak")
+            if cbak.exists():
+                cbak.unlink()
+
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+        assert code == 1
+        assert result["ok"] is False
+        step = _step(result, "deny_rules")
+        assert step["status"] == "fail"
+        assert "original left unchanged" in step["detail"]
+        assert claude_path.read_bytes() == bad
+        assert not Path(f"{claude_path}.lexicon-bak").exists()
+
+        # Repeat fails the same way without touching the file.
+        again, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+        assert code == 1
+        assert _step(again, "deny_rules")["status"] == "fail"
+        assert claude_path.read_bytes() == bad
+        assert not Path(f"{claude_path}.lexicon-bak").exists()
+
+    # Missing keys are still created normally.
+    for payload, check in (
+        ({}, lambda data: data["permissions"]["deny"]),
+        ({"permissions": {}}, lambda data: data["permissions"]["deny"]),
+        ({"model": "opus"}, lambda data: data["permissions"]["deny"]),
+    ):
+        claude_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+        assert code == 0
+        assert _step(result, "deny_rules")["status"] == "changed"
+        data = json.loads(claude_path.read_text(encoding="utf-8"))
+        for rule in _DENY_EXPECTED_CLAUDE:
+            assert rule in check(data)
+        if "model" in payload:
+            assert data["model"] == "opus"
+
+
+def test_setup_fix_deny_broken_codex_markers_preserved_and_fails(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-markers"
+    init_vault(local, "deny-markers")
+    _, codex_path = _deny_paths(env["home"])
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+
+    stale = (
+        '# BEGIN lexicon-managed\n'
+        'prefix_rule(pattern = ["stale"], decision = "forbidden")\n'
+        '# END lexicon-managed\n'
+    )
+    variants = (
+        # BEGIN without END; the unrelated line after BEGIN must survive.
+        "# my header\n# BEGIN lexicon-managed\nunrelated-user-line\n",
+        # END without BEGIN.
+        "# my header\nunrelated-user-line\n# END lexicon-managed\n",
+        # Duplicated markers / blocks.
+        f"# BEGIN lexicon-managed\n{stale}",
+        f"{stale}{stale}",
+        # END before BEGIN.
+        "# END lexicon-managed\n# BEGIN lexicon-managed\n",
+    )
+    for bad in variants:
+        codex_path.write_text(bad, encoding="utf-8")
+        raw = codex_path.read_bytes()
+        bak = Path(f"{codex_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+        assert code == 1
+        assert result["ok"] is False
+        step = _step(result, "deny_rules")
+        assert step["status"] == "fail"
+        assert "original left unchanged" in step["detail"]
+        assert codex_path.read_bytes() == raw
+        if "unrelated-user-line" in bad:
+            assert "unrelated-user-line" in codex_path.read_text(
+                encoding="utf-8"
+            )
+        assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+        # Repeat fails the same way without touching the file.
+        again, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+        assert code == 1
+        assert _step(again, "deny_rules")["status"] == "fail"
+        assert codex_path.read_bytes() == raw
+        assert not Path(f"{codex_path}.lexicon-bak").exists()
