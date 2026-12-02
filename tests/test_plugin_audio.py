@@ -89,6 +89,28 @@ def main(argv):
     if not media.is_file():
         print(f"fake: no such file: {media}", file=sys.stderr)
         return 1
+    digest = hashlib.sha256(media.read_bytes()).hexdigest()[:12]
+    stable_id = f"audio-{digest}"
+    markdown = (
+        "---\\n"
+        f"title: {media.stem}\\n"
+        "date: 2026/03/14\\n"
+        "timestamp: '2026-03-14T10:00:00Z'\\n"
+        "source: audio-transcribe\\n"
+        f"stable_id: {stable_id}\\n"
+        "duration_seconds: 12.5\\n"
+        "---\\n"
+        "\\n"
+        "# Raw Transcript\\n"
+        "\\n"
+        f"[00:01] Speaker 1: The outline reads well [{language or 'auto'}].\\n"
+        "[00:07] Speaker 2: Agreed, ship the pilot.\\n"
+    )
+    if "--format" not in rest or rest[rest.index("--format") + 1:
+                                     rest.index("--format") + 2] != ["json"]:
+        # Real --format markdown behavior: the raw document, not JSON.
+        print(markdown, end="")
+        return 0
     mode = os.environ.get("FAKE_AUDIO_MODE") or ""
     if mode == "badjson":
         print("{not json")
@@ -96,29 +118,23 @@ def main(argv):
     if mode == "nonobject":
         print(json.dumps(["not", "an", "object"]))
         return 0
-    digest = hashlib.sha256(media.read_bytes()).hexdigest()[:12]
-    stable_id = f"audio-{digest}"
     if mode == "noid":
-        print(json.dumps({"markdown": "# x\\n"}))
+        print(json.dumps({"body": "# x\\n"}))
         return 0
     if mode == "mismatch":
         stable_id = "audio-someone-else"
-    markdown = (
-        "# Transcript\\n\\n"
-        f"Speaker 1 (00:00:01): The outline reads well [{language or 'auto'}].\\n"
-        "Speaker 2 (00:00:07): Agreed, ship the pilot.\\n"
-    )
     if mode == "emptybody":
         markdown = "   \\n"
     if mode == "nobody":
         print(json.dumps({"stable_id": stable_id}))
         return 0
-    if mode == "bodykey":
-        payload = {"stable_id": stable_id, "timestamp": "2026-03-14T10:00:00Z",
-                   "body": markdown}
-    else:
-        payload = {"id": stable_id, "created_at": "2026-03-14T10:00:00Z",
-                   "markdown": markdown}
+    # Real NOT-741 response shape: stable_id/title/timestamp/duration/
+    # speakers/body, where body carries the processor's YAML frontmatter.
+    payload = {"stable_id": stable_id, "title": media.stem,
+               "timestamp": "2026-03-14T10:00:00Z", "duration": 12.5,
+               "speakers": ["Speaker 1", "Speaker 2"], "body": markdown}
+    if mode == "frontmatteronly":
+        payload["body"] = markdown.split("# Raw Transcript")[0]
     print(json.dumps(payload))
     return 0
 
@@ -195,13 +211,26 @@ def test_transcribe_creates_manual_note(vault, audio_env, capsys):
     assert front["title"] == "Hallway Chat"
     assert front["area"] == "acme"
     assert front["created"] == "2026-03-14"
-    assert "Speaker 1 (00:00:01)" in text
-    assert "Speaker 2 (00:00:07)" in text
+    assert "[00:01] Speaker 1: The outline reads well [auto]." in text
+    assert "[00:07] Speaker 2: Agreed, ship the pilot." in text
+
+    # The processor's YAML frontmatter stays out of the note: exactly one
+    # frontmatter block (Lexicon's own) and the transcript body after it.
+    assert "source: audio-transcribe" not in text
+    assert text.startswith("---\n")
+    assert text.count("---") == 2
+    fences = [
+        index for index, line in enumerate(text.splitlines())
+        if line.strip() == "---"
+    ]
+    assert len(fences) == 2
+    note_body = "\n".join(text.splitlines()[fences[1] + 1:]).lstrip("\n")
+    assert note_body.startswith("# Raw Transcript\n")
 
     calls = _calls(audio_env["log"])
     assert len(calls) == 2
     assert calls[0][1:] == [str(media), "--id-only"]
-    assert calls[1][1:] == [str(media)]
+    assert calls[1][1:] == [str(media), "--format", "json"]
 
 
 def test_human_render_reports_created_note(vault, audio_env, capsys):
@@ -273,7 +302,9 @@ def test_language_is_forwarded_to_processor(vault, audio_env, capsys):
     assert code == 0
     assert result["created"] is True
     calls = _calls(audio_env["log"])
-    assert calls[1][1:] == [str(audio_env["media"]), "--language", "en-US"]
+    assert calls[1][1:] == [
+        str(audio_env["media"]), "--format", "json", "--language", "en-US",
+    ]
 
 
 def test_concurrent_transcribes_store_single_note(vault, audio_env):
@@ -380,6 +411,7 @@ def test_directory_media_writes_no_note(vault, audio_env, capsys, tmp_path):
         ({"FAKE_AUDIO_MODE": "mismatch"}, "invalid_record"),
         ({"FAKE_AUDIO_MODE": "emptybody"}, "invalid_record"),
         ({"FAKE_AUDIO_MODE": "nobody"}, "invalid_record"),
+        ({"FAKE_AUDIO_MODE": "frontmatteronly"}, "invalid_record"),
     ],
 )
 def test_bad_processor_responses_write_no_note(
@@ -465,7 +497,9 @@ def test_subprocess_uses_argv_lists_without_shell(
         assert isinstance(argv, list)
         assert kwargs.get("shell") in (None, False)
     assert audio_calls[0][0][1:] == [str(audio_env["media"]), "--id-only"]
-    assert audio_calls[1][0][1:] == [str(audio_env["media"]), "--language", "en"]
+    assert audio_calls[1][0][1:] == [
+        str(audio_env["media"]), "--format", "json", "--language", "en",
+    ]
 
 
 def test_resolve_executable_prefers_override(audio_env, monkeypatch, tmp_path):
@@ -510,12 +544,64 @@ def test_build_record_mapping():
     assert "timestamp" not in fallback
 
 
+def test_build_record_strips_processor_frontmatter_keeps_timestamp():
+    response = {
+        "stable_id": "audio-abc",
+        "title": "call",
+        "timestamp": "2026-03-14T10:00:00Z",
+        "duration": 12.5,
+        "speakers": ["Speaker 1", "Speaker 2"],
+        "body": (
+            "---\n"
+            "title: call\n"
+            "date: 2026/03/14\n"
+            "timestamp: '2026-03-14T10:00:00Z'\n"
+            "source: audio-transcribe\n"
+            "stable_id: audio-abc\n"
+            "duration_seconds: 12.5\n"
+            "---\n"
+            "\n"
+            "# Raw Transcript\n"
+            "\n"
+            "[00:01] Speaker 1: Hello.\n"
+        ),
+    }
+    record = audio_mod.build_record(
+        response, stable_id="audio-abc", title="T", area="acme"
+    )
+    assert record["body"] == "# Raw Transcript\n\n[00:01] Speaker 1: Hello.\n"
+    assert record["timestamp"] == "2026-03-14T10:00:00Z"
+    assert record["title"] == "T"
+    assert record["area"] == "acme"
+
+
+def test_strip_processor_frontmatter_passthrough():
+    plain = "# Raw Transcript\n\n[00:01] Speaker 1: Hello.\n"
+    assert audio_mod.strip_processor_frontmatter(plain) == plain
+    # A leading --- rule without YAML keys is transcript, not frontmatter.
+    rule = "---\n# Raw Transcript\n\n---\n[00:01] Speaker 1: Hello.\n"
+    assert audio_mod.strip_processor_frontmatter(rule) == rule
+    with pytest.raises(LexiconError):
+        audio_mod.build_record(
+            {"stable_id": "audio-abc", "body": "---\ntitle: x\n---\n"},
+            stable_id="audio-abc",
+            title="T",
+            area="acme",
+        )
+
+
 def test_processor_spec_pins_git_subdirectory():
+    # Exact NOT-741 merge commit and package directory: a well-formed but
+    # wrong pin (or directory) cannot install the merged processor.
+    assert audio_mod.PROCESSOR_PIN == "2a466a38f602ec497df9d07344ff614b126ad1af"
+    assert audio_mod.PROCESSOR_SUBDIRECTORY == "audio_processor"
     spec = audio_mod.processor_spec()
-    assert spec.startswith("audio-transcribe @ git+https://")
-    assert "@" in spec and "#subdirectory=" in spec
-    pin = spec.split("@")[-1].split("#")[0]
-    assert len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
+    assert spec == (
+        "audio-transcribe"
+        " @ git+https://github.com/not-so-fat/hinotes_organizer.git"
+        "@2a466a38f602ec497df9d07344ff614b126ad1af"
+        "#subdirectory=audio_processor"
+    )
     assert audio_mod.processor_install_argv() == ["uv", "tool", "install", spec]
 
 

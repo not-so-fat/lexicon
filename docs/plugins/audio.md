@@ -85,10 +85,12 @@ capture sync and indexing.
 
 `lexicon audio transcribe` runs `audio-transcribe FILE --id-only`
 first (a local stable ID, no upload). Only new audio makes the
-transcription request, whose JSON response is validated — record shape
-plus an identity match against the `--id-only` result — then mapped to
-a transcript record (`kind: "transcript"`, `origin: "manual"`) with the
-processor's timestamp and speaker/timestamped Markdown body. Capture
+transcription request (`audio-transcribe FILE --format json`), whose
+JSON response is validated — record shape plus an identity match
+against the `--id-only` result — then mapped to a transcript record
+(`kind: "transcript"`, `origin: "manual"`) with the processor's
+timestamp and speaker/timestamped Markdown body (the processor's own
+YAML frontmatter is stripped; capture renders Lexicon's). Capture
 uses opt-in stable-ID-only dedupe, so repeats never grow revisions.
 Invalid executables, media, or responses write no note.
 

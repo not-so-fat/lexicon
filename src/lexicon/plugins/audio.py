@@ -8,7 +8,7 @@ transcript tree through the ``audio-transcribe`` processor (NOT-741):
 Flow: the vault is resolved and inputs are validated before any remote
 work. ``audio-transcribe FILE --id-only`` runs first (a local stable ID,
 no upload); when that ID is already captured the existing note is
-returned without a second upload. Otherwise ``audio-transcribe FILE``
+returned without a second upload. Otherwise ``audio-transcribe FILE --format json``
 (with ``--language CODE`` when given) is run and its JSON response is
 validated — record shape plus identity match against the ``--id-only``
 result — then mapped into the existing transcript record model (kind
@@ -52,14 +52,22 @@ KEY_ENV_VAR = "ASSEMBLYAI_API_KEY"
 #: Pinned processor install: the NOT-741 merge commit of the organizer repo.
 PROCESSOR_PACKAGE = "audio-transcribe"
 PROCESSOR_GIT_URL = "https://github.com/not-so-fat/hinotes_organizer.git"
-PROCESSOR_SUBDIRECTORY = "audio_transcribe"
-PROCESSOR_PIN = "0000000000000000000000000000000000000000"
+PROCESSOR_SUBDIRECTORY = "audio_processor"
+PROCESSOR_PIN = "2a466a38f602ec497df9d07344ff614b126ad1af"
 
 #: Local probes stay quick; transcription itself is long-running and unbounded.
 ID_ONLY_TIMEOUT = 120
 PROBE_TIMEOUT = 10
 
 LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,8}(-[A-Za-z0-9]{2,8})?$")
+
+#: The processor's own leading YAML block (title/date/timestamp/source/
+#: stable_id above its ``# Raw Transcript`` body). Capture renders
+#: Lexicon's frontmatter separately, so this block must not reach the note.
+_PROCESSOR_FRONTMATTER_RE = re.compile(
+    r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL
+)
+_YAML_KEY_RE = re.compile(r"(?m)^[A-Za-z0-9_-]+:")
 
 
 def processor_spec() -> str:
@@ -154,8 +162,12 @@ def stable_id_for(executable: str, media: str) -> str:
 def transcribe_response(
     executable: str, media: str, language: str | None
 ) -> dict:
-    """Run the transcription request and return its parsed JSON response."""
-    argv = [executable, media]
+    """Run the transcription request and return its parsed JSON response.
+
+    Always requests ``--format json`` explicitly: the processor also
+    speaks raw Markdown, which would fail JSON parsing after an upload.
+    """
+    argv = [executable, media, "--format", "json"]
     if language is not None:
         argv.extend(["--language", language])
     proc = _run(argv, timeout=None)
@@ -177,6 +189,18 @@ def transcribe_response(
     return response
 
 
+def strip_processor_frontmatter(body: str) -> str:
+    """Remove the processor's leading YAML block, keep transcript Markdown.
+
+    Only a leading ``---`` block containing a ``key:`` line is stripped;
+    anything else (plain Markdown, a stray ``---`` rule) passes through.
+    """
+    match = _PROCESSOR_FRONTMATTER_RE.match(body)
+    if match is None or not _YAML_KEY_RE.search(match.group(1)):
+        return body
+    return body[match.end():].lstrip("\n")
+
+
 def build_record(
     response: dict,
     *,
@@ -188,6 +212,8 @@ def build_record(
 
     Validates the record shape and the identity: the response stable ID
     must match the ``--id-only`` result. CLI title and area always win.
+    The processor's leading YAML block is stripped — capture renders
+    Lexicon's own frontmatter — while its timestamp is retained.
     """
     raw_id = response.get("stable_id", response.get("id"))
     if not isinstance(raw_id, str) or not raw_id.strip():
@@ -204,6 +230,12 @@ def build_record(
     if not (isinstance(body, str) and body.strip()):
         body = response.get("body")
     if not (isinstance(body, str) and body.strip()):
+        raise LexiconError(
+            "invalid_record", "transcription response has no transcript markdown"
+        )
+    assert isinstance(body, str)
+    body = strip_processor_frontmatter(body)
+    if not body.strip():
         raise LexiconError(
             "invalid_record", "transcription response has no transcript markdown"
         )
