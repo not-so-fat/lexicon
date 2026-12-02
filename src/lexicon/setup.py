@@ -195,14 +195,15 @@ def _same_path(first: str, second: str) -> bool:
 def validate_effective_qmd(vault: Vault, qmd_step: dict | None = None) -> dict | None:
     """Validate the vault marker QMD override after vault resolution.
 
-    ``check_qmd`` runs before the vault is known, so it only sees
-    ``LEXICON_QMD_BIN``, PATH and ``~/.local/bin``. The effective binary
+    ``check_qmd`` runs before the vault is known and already validates
+    ``LEXICON_QMD_BIN`` (which outranks the marker). The effective binary
     used by ``build_index``/``search`` is ``resolve_qmd_bin`` (env, then
     ``[search] qmd_bin``, then PATH/local). When the marker override is
     set and reports anything other than the pin, return a replacement
     ``qmd`` fail step; else return ``None``. Never modifies the vault.
     """
     if os.environ.get(index_mod.QMD_BIN_ENV_VAR):
+        # Env wins over the marker and was validated in check_qmd.
         return None
     marker = vault.config.search_qmd_bin
     if not marker:
@@ -241,6 +242,9 @@ def check_qmd(dry_run: bool = False) -> dict:
         return None
 
     # ENV takes precedence in resolve_qmd_bin: when set, only it counts.
+    # An explicit override that is invalid or not the pin must fail setup
+    # instead of installing another binary and reporting success, since
+    # index/search would still use the override.
     if env_candidate:
         if env_resolved:
             version = qmd_version_of(env_resolved)
@@ -249,29 +253,32 @@ def check_qmd(dry_run: bool = False) -> dict:
                     "qmd", "skipped",
                     f"{QMD_VERSION} at {env_resolved} (LEXICON_QMD_BIN)",
                 )
-        local_version = _local_state()
-        if local_version == QMD_VERSION:
-            shadow = env_resolved or env_candidate
             return _step(
-                "qmd", "warn",
-                f"{QMD_VERSION} at {local_bin}, but {shadow} shadows it",
+                "qmd", "fail",
+                f"LEXICON_QMD_BIN {env_resolved} reports"
+                f" {version or 'unknown'} (need {QMD_VERSION})",
                 f"unset LEXICON_QMD_BIN or point it at {local_bin}",
             )
-    else:
-        path_bin = shutil.which("qmd")
+        return _step(
+            "qmd", "fail",
+            f"LEXICON_QMD_BIN {env_candidate!r} not found"
+            f" (need QMD {QMD_VERSION})",
+            f"unset LEXICON_QMD_BIN or point it at {local_bin}",
+        )
+    path_bin = shutil.which("qmd")
+    if path_bin:
+        version = qmd_version_of(path_bin)
+        if version == QMD_VERSION:
+            return _step("qmd", "skipped", f"{QMD_VERSION} at {path_bin}")
+    local_version = _local_state()
+    if local_version == QMD_VERSION:
         if path_bin:
-            version = qmd_version_of(path_bin)
-            if version == QMD_VERSION:
-                return _step("qmd", "skipped", f"{QMD_VERSION} at {path_bin}")
-        local_version = _local_state()
-        if local_version == QMD_VERSION:
-            if path_bin:
-                return _step(
-                    "qmd", "warn",
-                    f"{QMD_VERSION} at {local_bin}, but {path_bin} shadows it",
-                    f"remove the shadowing qmd or put {local_bin.parent} first on PATH",
-                )
-            return _step("qmd", "skipped", f"{QMD_VERSION} at {local_bin}")
+            return _step(
+                "qmd", "warn",
+                f"{QMD_VERSION} at {local_bin}, but {path_bin} shadows it",
+                f"remove the shadowing qmd or put {local_bin.parent} first on PATH",
+            )
+        return _step("qmd", "skipped", f"{QMD_VERSION} at {local_bin}")
 
     argv = npm_install_argv()
     if dry_run:
@@ -294,25 +301,16 @@ def check_qmd(dry_run: bool = False) -> dict:
             f" (need {QMD_VERSION})",
             " ".join(argv),
         )
-    # Re-check PATH after install for a shadow.
-    if env_candidate:
-        shadow = env_resolved or env_candidate
-        if not _same_path(shadow, str(local_bin)):
-            return _step(
-                "qmd", "warn",
-                f"installed {QMD_VERSION} at {local_bin},"
-                f" but {shadow} shadows it",
-                f"unset LEXICON_QMD_BIN or point it at {local_bin}",
-            )
-    else:
-        path_bin = shutil.which("qmd")
-        if path_bin and not _same_path(path_bin, str(local_bin)):
-            return _step(
-                "qmd", "warn",
-                f"installed {QMD_VERSION} at {local_bin},"
-                f" but {path_bin} shadows it",
-                f"remove the shadowing qmd or put {local_bin.parent} first on PATH",
-            )
+    # Re-check PATH after install for a shadow (env overrides never
+    # reach the install path: they return skipped or fail above).
+    path_bin = shutil.which("qmd")
+    if path_bin and not _same_path(path_bin, str(local_bin)):
+        return _step(
+            "qmd", "warn",
+            f"installed {QMD_VERSION} at {local_bin},"
+            f" but {path_bin} shadows it",
+            f"remove the shadowing qmd or put {local_bin.parent} first on PATH",
+        )
     return _step("qmd", "changed", f"{QMD_VERSION} at {local_bin}")
 
 
@@ -770,6 +768,9 @@ def run_setup(
 
     # The marker override outranks PATH/local; validate the effective
     # binary now that the vault is resolved. Never modifies the vault.
+    # LEXICON_QMD_BIN outranks the marker and is validated in check_qmd;
+    # when it fails, the effective binary is unusable and the index must
+    # not be built with it.
     qmd_step = steps[1] if len(steps) > 1 else None
     effective_fail = validate_effective_qmd(vault, qmd_step) if vault else None
     if (
@@ -778,14 +779,26 @@ def run_setup(
         and qmd_step.get("status") != "fail"
     ):
         steps[1] = effective_fail
+        qmd_step = steps[1]
     marker_mismatch = effective_fail is not None
+    env_mismatch = (
+        bool(os.environ.get(index_mod.QMD_BIN_ENV_VAR))
+        and qmd_step is not None
+        and qmd_step.get("status") == "fail"
+    )
 
     def _index_step() -> dict:
-        if marker_mismatch and not no_index:
-            return _step(
-                "index", "skipped",
-                f"skipped: QMD mismatch ({effective_fail['detail']})",
-            )
+        if not no_index:
+            if marker_mismatch:
+                return _step(
+                    "index", "skipped",
+                    f"skipped: QMD mismatch ({effective_fail['detail']})",
+                )
+            if env_mismatch:
+                return _step(
+                    "index", "skipped",
+                    f"skipped: QMD mismatch ({qmd_step['detail']})",
+                )
         if dry_run:
             return check_index(vault, no_index=no_index, dry_run=True)
         return check_index(vault, no_index=no_index)

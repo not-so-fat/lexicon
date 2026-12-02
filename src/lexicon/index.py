@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -44,6 +45,15 @@ COLLECTION_IGNORE: tuple[str, ...] = (
 )
 
 _QMD_TIMEOUT_SECONDS = 120
+_QMD_VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
+
+
+def parse_qmd_version(output: str | None) -> str | None:
+    """Extract ``X.Y.Z`` from ``qmd --version`` output or recorded state."""
+    if not output:
+        return None
+    match = _QMD_VERSION_RE.search(output)
+    return match.group(1) if match else None
 
 
 def qmd_dir(vault) -> Path:
@@ -215,13 +225,19 @@ def index_exists(vault) -> bool:
 def compute_freshness(vault) -> dict:
     """Report index freshness without running QMD.
 
-    ``stale`` is True when the index is missing, the root changed, or any
-    tier ``.md`` file is newer than ``indexed_at``.
+    ``stale`` is True when the index is missing, the root changed, the
+    recorded QMD version is missing or not the pin, or any tier ``.md``
+    file is newer than ``indexed_at``.
     """
     state = read_state(vault)
     exists = index_exists(vault)
     indexed_at = state.get("indexed_at") if state else None
     if not exists or state is None or state.get("root") != str(vault.root):
+        return {"exists": exists, "indexed_at": indexed_at, "stale": True,
+                "stale_files": []}
+    recorded = state.get("qmd_version")
+    recorded_str = recorded if isinstance(recorded, str) else ""
+    if parse_qmd_version(recorded_str) != QMD_VERSION:
         return {"exists": exists, "indexed_at": indexed_at, "stale": True,
                 "stale_files": []}
     indexed_ts = _parse_indexed_at(indexed_at)

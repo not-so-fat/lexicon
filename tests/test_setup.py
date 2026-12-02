@@ -1033,3 +1033,202 @@ def test_env_qmd_bin_overrides_wrong_marker(setup_env, capsys, monkeypatch):
     )
     assert code == 0
     assert _step(result, "qmd")["status"] == "skipped"
+
+
+# LEXICON_QMD_BIN override must be pinned (effective binary has top precedence)
+
+
+def _plant_local_pinned_qmd(env: dict) -> Path:
+    target = env["home"] / ".local" / "bin" / "qmd"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_exe(target, _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)"))
+    return target
+
+
+def test_env_qmd_bin_non_pinned_fails_with_no_index(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _write_exe(env["bin"] / "node", _fake_node("v22.14.0"))
+    _write_exe(env["bin"] / "npm", _fake_npm_recording())
+    _write_exe(env["bin"] / "systemctl", _fake_systemctl())
+    npm_log = env["tmp"] / "npm.log"
+    monkeypatch.setenv("FAKE_NPM_LOG", str(npm_log))
+    _plant_local_pinned_qmd(env)
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    monkeypatch.setenv("LEXICON_QMD_BIN", str(old_qmd))
+    local = env["tmp"] / "env-old"
+    init_vault(local, "env-old")
+    before_marker = (local / ".lexicon.toml").read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    assert result["ok"] is False
+    step = _step(result, "qmd")
+    assert step["status"] == "fail"
+    assert "LEXICON_QMD_BIN" in step["detail"]
+    assert "2.8.0" in step["detail"]
+    assert QMD_VERSION in step["detail"]
+    assert "unset LEXICON_QMD_BIN" in step["fix"]
+    # No npm install: the override is authoritative, another binary
+    # would not be effective.
+    if npm_log.exists():
+        assert "install" not in npm_log.read_text(encoding="utf-8")
+    assert (local / ".lexicon.toml").read_bytes() == before_marker
+
+
+def test_env_qmd_bin_non_pinned_skips_index_build(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _plant_local_pinned_qmd(env)
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    monkeypatch.setenv("LEXICON_QMD_BIN", str(old_qmd))
+    local = env["tmp"] / "env-old-index"
+    init_vault(local, "env-old-index")
+    db = env["cache"] / "lexicon" / "env-old-index" / "qmd" / "index.sqlite"
+    assert not db.exists()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    assert _step(result, "qmd")["status"] == "fail"
+    index_step = _step(result, "index")
+    assert index_step["status"] == "skipped"
+    assert "QMD mismatch" in index_step["detail"]
+    assert not db.exists()
+
+
+def test_env_qmd_bin_invalid_path_fails_without_npm(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _write_exe(env["bin"] / "node", _fake_node("v22.14.0"))
+    _write_exe(env["bin"] / "npm", _fake_npm_recording())
+    _write_exe(env["bin"] / "systemctl", _fake_systemctl())
+    npm_log = env["tmp"] / "npm.log"
+    monkeypatch.setenv("FAKE_NPM_LOG", str(npm_log))
+    missing = str(env["tmp"] / "no-such-qmd")
+    monkeypatch.setenv("LEXICON_QMD_BIN", missing)
+    local = env["tmp"] / "env-missing"
+    init_vault(local, "env-missing")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "qmd")
+    assert step["status"] == "fail"
+    assert "LEXICON_QMD_BIN" in step["detail"]
+    assert "not found" in step["detail"]
+    assert "unset LEXICON_QMD_BIN" in step["fix"]
+    if npm_log.exists():
+        assert "install" not in npm_log.read_text(encoding="utf-8")
+
+
+def test_env_qmd_bin_mismatch_dry_run_reports_fail_without_writes(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _plant_local_pinned_qmd(env)
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    monkeypatch.setenv("LEXICON_QMD_BIN", str(old_qmd))
+    local = env["tmp"] / "env-dry"
+    init_vault(local, "env-dry")
+    before_home = _tree(env["home"])
+    before_config = _tree(env["config"])
+    before_cache = _tree(env["cache"])
+    before_vault = _tree(local)
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--dry-run", capsys=capsys,
+    )
+    assert code == 1
+    assert result["dry_run"] is True
+    assert _step(result, "qmd")["status"] == "fail"
+    assert _tree(env["home"]) == before_home
+    assert _tree(env["config"]) == before_config
+    assert _tree(env["cache"]) == before_cache
+    assert _tree(local) == before_vault
+
+
+# Index provenance: a content-fresh index built by an older QMD rebuilds once
+
+
+def test_index_old_qmd_version_rebuilds_once_then_noop(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    pinned = _write_exe(
+        env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)")
+    )
+    assert pinned.is_file()
+    local = env["tmp"] / "upgrade-vault"
+    init_vault(local, "upgrade-vault")
+    state_file = (
+        env["cache"] / "lexicon" / "upgrade-vault" / "qmd" / "state.json"
+    )
+
+    first, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(first, "index")["status"] == "changed"
+    assert state_file.is_file()
+
+    # Simulate an upgrade: content-fresh index whose provenance is old.
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state["qmd_version"] = "qmd 2.8.0 (old)"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "qmd")["status"] in ("skipped", "ok")
+    assert _step(second, "index")["status"] == "changed"
+    refreshed = json.loads(state_file.read_text(encoding="utf-8"))
+    assert QMD_VERSION in refreshed["qmd_version"]
+
+    third, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert [step["status"] for step in third["steps"]].count("changed") == 0
+
+
+def test_index_missing_qmd_version_rebuilds(setup_env, capsys):
+    env = setup_env
+    _install_basics(env)
+    _write_exe(
+        env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)")
+    )
+    local = env["tmp"] / "noversion-vault"
+    init_vault(local, "noversion-vault")
+    state_file = (
+        env["cache"] / "lexicon" / "noversion-vault" / "qmd" / "state.json"
+    )
+
+    first, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(first, "index")["status"] == "changed"
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    del state["qmd_version"]
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "index")["status"] == "changed"
+    refreshed = json.loads(state_file.read_text(encoding="utf-8"))
+    assert QMD_VERSION in refreshed["qmd_version"]
