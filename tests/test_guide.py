@@ -209,3 +209,117 @@ def test_pyproject_packages_guides_in_the_wheel():
         assert any(
             fnmatch.fnmatch(rel, pattern) for pattern in patterns
         ), rel
+
+
+# Runnable examples: the packaged workflow must execute as written.
+
+
+def test_process_meeting_manual_record_example_captures(open_vault, tmp_path):
+    """The guide's JSON transcript record captures against a fixture vault."""
+    from lexicon.vault import Vault
+
+    text = _packaged_text("process_meeting")
+    # The guide documents the record shape transcript capture requires.
+    for needle in (
+        '"kind": "transcript"',
+        '"origin": "manual"',
+        '"stable_id"',
+        '"body"',
+        "lexicon capture --kind transcript --origin manual",
+        "--kind meeting",
+    ):
+        assert needle in text, needle
+
+    vault = open_vault
+    assert isinstance(vault, Vault)
+    record = {
+        "kind": "transcript",
+        "origin": "manual",
+        "stable_id": "2026-11-30-catch-up",
+        "title": "Catch up",
+        "area": "acme",
+        "body": (
+            "Speaker 1: agreed to pilot the widget.\n"
+            "Speaker 2: will confirm scope by Friday.\n"
+        ),
+    }
+    record_file = tmp_path / "manual-transcript.json"
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    from lexicon.cli import main as cli_main
+
+    code = cli_main([
+        "--root", str(vault.root), "--json", "capture",
+        "--kind", "transcript", "--origin", "manual",
+        "--input", str(record_file),
+    ])
+    assert code == 0
+    stored = vault.root / "Sources" / "Transcripts" / "Manual"
+    assert sorted(stored.glob("*.md")), "no transcript captured"
+
+
+def test_process_meeting_triage_plan_example_submits(open_vault, tmp_path):
+    """The guide's new_evidence plan shape submits against a fixture vault."""
+    from lexicon.triage.submit import submit_plan
+    from lexicon.vault import Vault
+
+    text = _packaged_text("process_meeting")
+    # The guide distinguishes the envelope from the operation and names
+    # every required new_evidence field.
+    for needle in (
+        '"sources": [{"path"',
+        '"sources": ["Sources/Meetings/',
+        '"expected_revision"',
+        '"summary"',
+        '"append"',
+        '"kind": "triage"',
+        "lexicon triage submit plan.json",
+    ):
+        assert needle in text, needle
+
+    vault = open_vault
+    assert isinstance(vault, Vault)
+    meeting_rel = "Sources/Meetings/acme/2026-11-30-q3-sync.md"
+    evidence_rel = "Evidence/acme/log.md"
+    meeting_path = vault.root / meeting_rel
+    meeting_path.parent.mkdir(parents=True, exist_ok=True)
+    meeting_path.write_text(
+        "---\narea: acme\ndate: 2026-11-30\ntitle: Q3 sync\n---\n"
+        "\n# Q3 sync\n\nDecided to pilot the widget.\n",
+        encoding="utf-8",
+    )
+    evidence_path = vault.root / evidence_rel
+    evidence_path.parent.mkdir(parents=True, exist_ok=True)
+    evidence_path.write_text(
+        "# Evidence (append-only)\n"
+        "- 2026-11-10 — kickoff held — Source: [[chat1]]\n",
+        encoding="utf-8",
+    )
+    plan = {
+        "plan_id": "process-2026-11-30",
+        "area": "acme",
+        "kind": "triage",
+        "sources": [
+            {"path": meeting_rel, "revision": vault.revision(meeting_rel)}
+        ],
+        "operations": [
+            {
+                "id": "op-ev-1",
+                "type": "new_evidence",
+                "summary": "note the pilot decision",
+                "sources": [meeting_rel],
+                "target": evidence_rel,
+                "expected_revision": vault.revision(evidence_rel),
+                "append": [
+                    "- 2026-11-30 — decided to pilot"
+                    " — Source: [[2026-11-30-q3-sync]]"
+                ],
+            }
+        ],
+        "unresolved": [],
+    }
+    result, code = submit_plan(vault, plan)
+    assert code == 0, result
+    assert result["ok"] is True
+    assert [op["id"] for op in result["applied"]] == ["op-ev-1"]
+    assert "- 2026-11-30 — decided to pilot" in evidence_path.read_text(
+        encoding="utf-8")
