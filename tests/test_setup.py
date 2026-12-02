@@ -1504,3 +1504,113 @@ def test_default_root_seeded_table_config_stays_noop(
         data = tomllib.load(fh)
     assert data["default_root"] == str(local)
     assert data["other"]["key"] == "keep"
+
+
+# Optional plugins (--with)
+
+
+def test_setup_with_fireflies_creates_template_once(setup_env, capsys, monkeypatch):
+    import stat
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "plugin-vault"
+    init_vault(local, "plugin-vault")
+    before_vault = _tree(local)
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "fireflies", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "plugin_fireflies")
+    assert step["status"] == "changed"
+
+    plugins = env["config"] / "lexicon" / "plugins"
+    template = plugins / "fireflies.env"
+    assert stat.S_IMODE(plugins.stat().st_mode) == 0o700
+    assert stat.S_IMODE(template.stat().st_mode) == 0o600
+    text = template.read_text(encoding="utf-8")
+    assert "FIREFLIES_API_KEY_personal=" in text
+    assert "EMAIL_personal=" in text
+    assert "AREA_personal=" in text
+    # Nothing credential-shaped lands in the vault.
+    assert _tree(local) == before_vault
+
+    # A user-edited file is never overwritten.
+    edited = (
+        "# my accounts\n"
+        "FIREFLIES_API_KEY_personal=fake-key-1\n"
+        "EMAIL_personal=me@example.com\n"
+        "AREA_personal=personal\n"
+    )
+    template.write_text(edited, encoding="utf-8")
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "fireflies", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "plugin_fireflies")["status"] == "skipped"
+    assert template.read_text(encoding="utf-8") == edited
+    assert stat.S_IMODE(template.stat().st_mode) == 0o600
+
+
+def test_setup_with_hidock_reports_organizer_root(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "hidock-vault"
+    init_vault(local, "hidock-vault")
+
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(env["tmp"] / "organizer"))
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "hidock", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "plugin_hidock")
+    assert step["status"] == "ok"
+    assert "HIDOCK_ORGANIZER_ROOT=" in step["detail"]
+    assert "lexicon hidock run" in step["detail"]
+
+    monkeypatch.delenv("HIDOCK_ORGANIZER_ROOT")
+    unset, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "hidock", capsys=capsys,
+    )
+    assert code == 0
+    missing = _step(unset, "plugin_hidock")
+    assert missing["status"] == "warn"
+    assert "lexicon hidock run" in missing["detail"]
+    assert "HIDOCK_ORGANIZER_ROOT" in missing["fix"]
+
+
+def test_setup_with_is_repeatable_and_dry_run_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    local = env["tmp"] / "both-vault"
+    init_vault(local, "both-vault")
+
+    dry, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", "--dry-run",
+        "--with", "fireflies", "--with", "hidock", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(dry, "plugin_fireflies")["status"] == "changed"
+    assert "would create" in _step(dry, "plugin_fireflies")["detail"]
+    assert _step(dry, "plugin_hidock")["name"] == "plugin_hidock"
+    assert not (env["config"] / "lexicon" / "plugins").exists()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "fireflies", "--with", "hidock", capsys=capsys,
+    )
+    assert code == 0
+    names = [step["name"] for step in result["steps"]]
+    assert "plugin_fireflies" in names
+    assert "plugin_hidock" in names
+    assert (env["config"] / "lexicon" / "plugins" / "fireflies.env").is_file()
