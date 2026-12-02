@@ -857,3 +857,253 @@ def test_doctor_is_read_only(doctor_env, capsys):
         _tree(doctor_env["config"]),
     )
     assert after == before
+
+
+# deny rules --fix
+
+
+_DENY_EXPECTED_CLAUDE = [
+    "Bash(lexicon triage approve*)",
+    "Bash(lexicon * triage approve*)",
+    "Bash(*/lexicon triage approve*)",
+    "Bash(*/lexicon * triage approve*)",
+    "Bash(lexicon triage reject*)",
+    "Bash(lexicon * triage reject*)",
+    "Bash(*/lexicon triage reject*)",
+    "Bash(*/lexicon * triage reject*)",
+]
+
+_DENY_SUFFIXES = [
+    "triage {verb}",
+    "--json triage {verb}",
+    "--root * triage {verb}",
+    "--root=* triage {verb}",
+    "--json --root * triage {verb}",
+    "--json --root=* triage {verb}",
+    "--root * --json triage {verb}",
+    "--root=* --json triage {verb}",
+]
+
+
+def _deny_paths(home: Path) -> tuple[Path, Path]:
+    return (
+        home / ".claude" / "settings.json",
+        home / ".codex" / "rules" / "lexicon.rules",
+    )
+
+
+def _fake_lexicon_bin(env: dict) -> Path:
+    path = env["bin"] / "lexicon"
+    _write_exe(path, "#!/bin/sh\nexit 0\n")
+    return path
+
+
+def _assert_codex_variants(text: str, abs_exe: str) -> None:
+    for verb in ("approve", "reject"):
+        assert f'forbidden prefix_rule "lexicon triage {verb}"' in text
+        assert f'forbidden prefix_rule "lexicon --json triage {verb}"' in text
+        for prefix in (
+            f"lexicon --root * triage {verb}",
+            f"lexicon --root=* triage {verb}",
+            f"lexicon --json --root * triage {verb}",
+            f"lexicon --json --root=* triage {verb}",
+            f"lexicon --root * --json triage {verb}",
+            f"lexicon --root=* --json triage {verb}",
+        ):
+            assert f'forbidden prefix_rule "{prefix}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --json triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --root * triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --root * --json triage {verb}"' in text
+    assert "# BEGIN lexicon-managed" in text
+    assert "# END lexicon-managed" in text
+
+
+def _expected_codex_lines(abs_exe: str) -> list[str]:
+    lines: list[str] = []
+    for exe in ("lexicon", abs_exe):
+        for verb in ("approve", "reject"):
+            for template in _DENY_SUFFIXES:
+                lines.append(
+                    f'forbidden prefix_rule "{exe} {template.format(verb=verb)}"'
+                )
+    return lines
+
+
+def test_doctor_fix_absent_files_creates_both(doctor_env, capsys):
+    env = doctor_env
+    fake_lexicon = _fake_lexicon_bin(env)
+    claude_path, codex_path = _deny_paths(env["home"])
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["ok"] is True
+    assert result["fix"]["changed"] is True
+    assert _check(result, "approval_deny")["status"] == "ok"
+
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    text = codex_path.read_text(encoding="utf-8")
+    _assert_codex_variants(text, str(fake_lexicon))
+    for line in _expected_codex_lines(str(fake_lexicon)):
+        assert line in text
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    second, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert second["fix"]["changed"] is False
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+
+
+def test_doctor_fix_preserves_existing_and_backs_up(doctor_env, capsys):
+    env = doctor_env
+    fake_lexicon = _fake_lexicon_bin(env)
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": ["Bash(ls*)"],
+                    "deny": ["Bash(rm*)"],
+                },
+                "model": "opus",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text("# mine\nallow prefix_rule \"ls\"\n", encoding="utf-8")
+    before_claude = claude_path.read_bytes()
+    before_codex = codex_path.read_bytes()
+
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["changed"] is True
+    assert _check(result, "approval_deny")["status"] == "ok"
+
+    assert Path(f"{claude_path}.lexicon-bak").read_bytes() == before_claude
+    assert Path(f"{codex_path}.lexicon-bak").read_bytes() == before_codex
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["model"] == "opus"
+    assert data["permissions"]["allow"] == ["Bash(ls*)"]
+    assert data["permissions"]["deny"][0] == "Bash(rm*)"
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]
+    text = codex_path.read_text(encoding="utf-8")
+    assert text.startswith("# mine\nallow prefix_rule \"ls\"\n")
+    _assert_codex_variants(text, str(fake_lexicon))
+
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    second, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert second["fix"]["changed"] is False
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+
+
+def test_doctor_without_fix_writes_nothing(doctor_env, capsys):
+    env = doctor_env
+    _fake_lexicon_bin(env)
+    claude_path, codex_path = _deny_paths(env["home"])
+
+    result, _ = _run_doctor(env, capsys=capsys)
+    assert "fix" not in result
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": ["Bash(rm*)"]}}),
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text("# unrelated\n", encoding="utf-8")
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    result, _ = _run_doctor(env, capsys=capsys)
+    assert "fix" not in result
+    assert _check(result, "approval_deny")["status"] == "warn"
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+
+def test_doctor_fix_partial_and_stale_codex(doctor_env, capsys):
+    env = doctor_env
+    fake_lexicon = _fake_lexicon_bin(env)
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": _DENY_EXPECTED_CLAUDE[:4]}}),
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "# before\n"
+        "# BEGIN lexicon-managed\n"
+        'forbidden prefix_rule "lexicon triage approve"\n'
+        "# END lexicon-managed\n"
+        "# after\n",
+        encoding="utf-8",
+    )
+    before_claude = claude_path.read_bytes()
+    before_codex = codex_path.read_bytes()
+
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["changed"] is True
+    assert _check(result, "approval_deny")["status"] == "ok"
+    assert Path(f"{claude_path}.lexicon-bak").read_bytes() == before_claude
+    assert Path(f"{codex_path}.lexicon-bak").read_bytes() == before_codex
+
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    text = codex_path.read_text(encoding="utf-8")
+    assert text.startswith("# before\n")
+    assert text.endswith("# after\n")
+    _assert_codex_variants(text, str(fake_lexicon))
+    for line in _expected_codex_lines(str(fake_lexicon)):
+        assert line in text
+
+
+def test_doctor_fix_human_render_reports_fix(doctor_env, capsys):
+    env = doctor_env
+    _fake_lexicon_bin(env)
+    code = main(["--root", str(env["vault"]), "doctor", "--fix"])
+    assert code in (0, 1)
+    out = capsys.readouterr().out
+    assert "deny rules" in out
+    assert "approval_deny" in out
+
+    code = main(["--root", str(env["vault"]), "doctor", "--fix"])
+    assert code in (0, 1)
+    out = capsys.readouterr().out
+    assert "already installed" in out
+
+
+def test_doctor_fix_equivalent_to_setup_fix(doctor_env, capsys):
+    env = doctor_env
+    fake_lexicon = _fake_lexicon_bin(env)
+    _write_exe(
+        env["bin"] / "npm",
+        "#!/usr/bin/env python3\nprint('10.8.0')\n",
+    )
+    claude_path, codex_path = _deny_paths(env["home"])
+
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["changed"] is True
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+
+    code = main(
+        ["--json", "setup", "--path", str(env["vault"]),
+         "--no-index", "--no-timer", "--fix-deny"]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    step = next(s for s in payload["steps"] if s["name"] == "deny_rules")
+    assert step["status"] == "ok"
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    _assert_codex_variants(codex_path.read_text(encoding="utf-8"), str(fake_lexicon))
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]

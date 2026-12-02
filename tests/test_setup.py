@@ -830,7 +830,7 @@ def test_clone_dry_run_reports_all_planned_steps(setup_env, capsys, monkeypatch)
     assert result["dry_run"] is True
     assert [step["name"] for step in result["steps"]] == [
         "prereqs", "qmd", "vault", "default_vault",
-        "index", "timer", "obsidian_git", "path",
+        "index", "timer", "obsidian_git", "deny_rules", "path",
     ]
     assert _step(result, "vault")["status"] == "changed"
     assert "would clone" in _step(result, "vault")["detail"]
@@ -872,7 +872,7 @@ def test_human_render_lists_steps_vault_and_next(setup_env, capsys, monkeypatch)
     code = main(["setup", "--path", str(local), "--no-index", "--no-timer"])
     assert code == 0
     out = capsys.readouterr().out
-    for name in ("prereqs", "qmd", "vault", "default_vault", "timer", "obsidian_git", "path"):
+    for name in ("prereqs", "qmd", "vault", "default_vault", "timer", "obsidian_git", "deny_rules", "path"):
         assert name in out
     assert f"vault: {local}" in out
     assert "vault_id: render-vault" in out
@@ -1614,3 +1614,356 @@ def test_setup_with_is_repeatable_and_dry_run_writes_nothing(
     assert "plugin_fireflies" in names
     assert "plugin_hidock" in names
     assert (env["config"] / "lexicon" / "plugins" / "fireflies.env").is_file()
+
+
+# Triage deny rules (--fix-deny)
+
+
+_DENY_EXPECTED_CLAUDE = [
+    "Bash(lexicon triage approve*)",
+    "Bash(lexicon * triage approve*)",
+    "Bash(*/lexicon triage approve*)",
+    "Bash(*/lexicon * triage approve*)",
+    "Bash(lexicon triage reject*)",
+    "Bash(lexicon * triage reject*)",
+    "Bash(*/lexicon triage reject*)",
+    "Bash(*/lexicon * triage reject*)",
+]
+
+_DENY_SUFFIXES = [
+    "triage {verb}",
+    "--json triage {verb}",
+    "--root * triage {verb}",
+    "--root=* triage {verb}",
+    "--json --root * triage {verb}",
+    "--json --root=* triage {verb}",
+    "--root * --json triage {verb}",
+    "--root=* --json triage {verb}",
+]
+
+
+def _fake_lexicon_bin(env: dict) -> Path:
+    path = env["bin"] / "lexicon"
+    _write_exe(path, "#!/bin/sh\nexit 0\n")
+    return path
+
+
+def _deny_paths(home: Path) -> tuple[Path, Path]:
+    return (
+        home / ".claude" / "settings.json",
+        home / ".codex" / "rules" / "lexicon.rules",
+    )
+
+
+def _expected_codex_lines(abs_exe: str) -> list[str]:
+    lines: list[str] = []
+    for exe in ("lexicon", abs_exe):
+        for verb in ("approve", "reject"):
+            for template in _DENY_SUFFIXES:
+                lines.append(
+                    f'forbidden prefix_rule "{exe} {template.format(verb=verb)}"'
+                )
+    return lines
+
+
+def _assert_codex_variants(text: str, abs_exe: str) -> None:
+    for verb in ("approve", "reject"):
+        # Bare command.
+        assert f'forbidden prefix_rule "lexicon triage {verb}"' in text
+        # Global --json.
+        assert f'forbidden prefix_rule "lexicon --json triage {verb}"' in text
+        # Global --root <vault> (space and = forms, both --json orders).
+        for prefix in (
+            f"lexicon --root * triage {verb}",
+            f"lexicon --root=* triage {verb}",
+            f"lexicon --json --root * triage {verb}",
+            f"lexicon --json --root=* triage {verb}",
+            f"lexicon --root * --json triage {verb}",
+            f"lexicon --root=* --json triage {verb}",
+        ):
+            assert f'forbidden prefix_rule "{prefix}"' in text
+        # Resolved absolute executable (bare + flag combinations).
+        assert f'forbidden prefix_rule "{abs_exe} triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --json triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --root * triage {verb}"' in text
+        assert f'forbidden prefix_rule "{abs_exe} --root * --json triage {verb}"' in text
+    assert "# BEGIN lexicon-managed" in text
+    assert "# END lexicon-managed" in text
+
+
+def test_setup_fix_deny_absent_files_creates_both(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    fake_lexicon = _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-vault"
+    init_vault(local, "deny-vault")
+    claude_path, codex_path = _deny_paths(env["home"])
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    text = codex_path.read_text(encoding="utf-8")
+    _assert_codex_variants(text, str(fake_lexicon))
+    for line in _expected_codex_lines(str(fake_lexicon)):
+        assert line in text
+    # No backups when nothing existed before.
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+    # Second run is byte-for-byte stable.
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "deny_rules")["status"] == "ok"
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+
+def test_setup_fix_deny_preserves_existing_and_backs_up(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    fake_lexicon = _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-keep"
+    init_vault(local, "deny-keep")
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": ["Bash(ls*)"],
+                    "deny": ["Bash(rm -rf*)"],
+                },
+                "model": "opus",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "# my header\nallow prefix_rule \"ls\"\n", encoding="utf-8"
+    )
+    before_claude = claude_path.read_bytes()
+    before_codex = codex_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+
+    assert Path(f"{claude_path}.lexicon-bak").read_bytes() == before_claude
+    assert Path(f"{codex_path}.lexicon-bak").read_bytes() == before_codex
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["model"] == "opus"
+    assert data["permissions"]["allow"] == ["Bash(ls*)"]
+    assert data["permissions"]["deny"][0] == "Bash(rm -rf*)"
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]
+    assert len(data["permissions"]["deny"]) == 1 + len(_DENY_EXPECTED_CLAUDE)
+    text = codex_path.read_text(encoding="utf-8")
+    assert text.startswith("# my header\nallow prefix_rule \"ls\"\n")
+    _assert_codex_variants(text, str(fake_lexicon))
+
+    # Repeat leaves both files byte-for-byte stable (backups untouched).
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    before_backups = (
+        Path(f"{claude_path}.lexicon-bak").read_bytes(),
+        Path(f"{codex_path}.lexicon-bak").read_bytes(),
+    )
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "deny_rules")["status"] == "ok"
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    assert (
+        Path(f"{claude_path}.lexicon-bak").read_bytes(),
+        Path(f"{codex_path}.lexicon-bak").read_bytes(),
+    ) == before_backups
+
+
+def test_setup_without_fix_deny_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-off"
+    init_vault(local, "deny-off")
+    claude_path, codex_path = _deny_paths(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "skipped"
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": ["Bash(rm*)"]}}),
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text("# unrelated\n", encoding="utf-8")
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "skipped"
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+
+def test_setup_fix_deny_dry_run_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-dry"
+    init_vault(local, "deny-dry")
+    claude_path, codex_path = _deny_paths(env["home"])
+    before_home = _tree(env["home"])
+    before_config = _tree(env["config"])
+    before_cache = _tree(env["cache"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", "--dry-run", capsys=capsys,
+    )
+    assert code == 0
+    assert result["dry_run"] is True
+    assert _step(result, "deny_rules")["status"] == "changed"
+    assert "would" in _step(result, "deny_rules")["detail"]
+    assert not claude_path.exists()
+    assert not codex_path.exists()
+    assert _tree(env["home"]) == before_home
+    assert _tree(env["config"]) == before_config
+    assert _tree(env["cache"]) == before_cache
+
+
+def test_setup_fix_deny_partial_claude_merges_without_duplicates(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-partial"
+    init_vault(local, "deny-partial")
+    claude_path, _ = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": _DENY_EXPECTED_CLAUDE[:4]}}),
+        encoding="utf-8",
+    )
+    before = claude_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+    assert Path(f"{claude_path}.lexicon-bak").read_bytes() == before
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    assert len(set(data["permissions"]["deny"])) == len(
+        data["permissions"]["deny"]
+    )
+
+
+def test_setup_fix_deny_codex_updates_stale_managed_block(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    fake_lexicon = _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-stale"
+    init_vault(local, "deny-stale")
+    _, codex_path = _deny_paths(env["home"])
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "# before\n"
+        "# BEGIN lexicon-managed\n"
+        'forbidden prefix_rule "lexicon triage approve"\n'
+        "# END lexicon-managed\n"
+        "# after\n",
+        encoding="utf-8",
+    )
+    before = codex_path.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+    assert Path(f"{codex_path}.lexicon-bak").read_bytes() == before
+    text = codex_path.read_text(encoding="utf-8")
+    assert text.startswith("# before\n")
+    assert text.endswith("# after\n")
+    _assert_codex_variants(text, str(fake_lexicon))
+    for line in _expected_codex_lines(str(fake_lexicon)):
+        assert line in text
+
+
+def test_setup_fix_deny_equivalent_to_doctor_fix(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    fake_lexicon = _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-equiv"
+    init_vault(local, "deny-equiv")
+    claude_path, codex_path = _deny_paths(env["home"])
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--fix-deny", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
+
+    code = main(["--root", str(local), "--json", "doctor", "--fix"])
+    assert code in (0, 1)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fix"]["changed"] is False
+    assert payload["fix"]["ok"] is True
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    _assert_codex_variants(codex_path.read_text(encoding="utf-8"), str(fake_lexicon))
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]

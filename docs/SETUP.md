@@ -37,7 +37,7 @@ uv tool install lexicon-kb
 lexicon setup --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
-`lexicon setup` checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup).
+`lexicon setup` checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup). To deny agents the owner-only triage commands, add `--fix-deny` (or run `lexicon doctor --fix`); both install the same Claude and Codex deny rules with backups.
 
 Without uv, use the fallback one-liner instead. It installs uv if it is missing, then installs the pinned `lexicon-kb` tool and runs `lexicon setup`:
 
@@ -252,7 +252,7 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents `lexicon triage approve|reject` so only you can decide. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, and pending IDs.
+Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents `lexicon triage approve|reject` so only you can decide (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, and pending IDs.
 
 Lint a note or the whole vault after a pass:
 

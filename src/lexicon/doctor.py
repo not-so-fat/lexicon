@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon import __version__
+from lexicon import deny_rules as deny_rules_mod
 from lexicon import index as index_mod
 from lexicon import obsidian_git
 from lexicon import setup as setup_mod
@@ -46,14 +47,9 @@ CHECK_IDS = (
     "approval_deny",
 )
 
-APPROVAL_EXAMPLES = (
-    "Bash(lexicon triage approve*)",
-    "Bash(lexicon * triage approve*)",
-    "Bash(*/lexicon triage approve*)",
-    "Bash(*/lexicon * triage approve*)",
-)
+APPROVAL_EXAMPLES = deny_rules_mod.CLAUDE_APPROVE_RULES
 
-_APPROVAL_VERBS = ("approve", "reject")
+_APPROVAL_VERBS = deny_rules_mod.APPROVAL_VERBS
 
 
 def _check(check_id: str, status: str, detail: str, fix: str | None = None) -> dict:
@@ -484,9 +480,12 @@ def check_approval_deny() -> dict:
             f" ({len(patterns)} Bash rule(s))",
         )
     names = ", ".join(f"lexicon triage {verb}" for verb in missing)
-    fix = "add to permissions.deny in ~/.claude/settings.json:\n" + "\n".join(
-        APPROVAL_EXAMPLES
-    ) + "\n(and the same four with 'reject')"
+    fix = (
+        "lexicon doctor --fix  # or: lexicon setup --fix-deny\n"
+        "add to permissions.deny in ~/.claude/settings.json:\n"
+        + "\n".join(APPROVAL_EXAMPLES)
+        + "\n(and the same four with 'reject')"
+    )
     return _check("approval_deny", "warn", f"missing deny rule(s) for: {names}", fix)
 
 

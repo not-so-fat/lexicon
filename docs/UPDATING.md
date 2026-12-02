@@ -44,7 +44,7 @@ After upgrading, confirm the machine is healthy in one command:
 lexicon doctor
 ```
 
-`lexicon doctor` reports one line per check — engine version, Python, Node, git, QMD, vault, index freshness, sync timer, last sync, conflicts, Obsidian Git, and the agent approval deny rules — and exits 1 when any check fails (warnings alone exit 0). Add `--json` for the machine-readable report. Doctor is read-only: it prints `fix:` hints but never changes anything; `lexicon setup` applies the fixes.
+`lexicon doctor` reports one line per check — engine version, Python, Node, git, QMD, vault, index freshness, sync timer, last sync, conflicts, Obsidian Git, and the agent approval deny rules — and exits 1 when any check fails (warnings alone exit 0). Add `--json` for the machine-readable report. Plain doctor is read-only: it prints `fix:` hints but never changes anything; `lexicon setup` applies the fixes, and `lexicon doctor --fix` or `lexicon setup --fix-deny` installs the triage deny rules.
 
 ## Compatibility: `schema_version`
 
