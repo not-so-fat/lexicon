@@ -80,7 +80,7 @@ def _probe_qmd_version(binary: str) -> str | None:
             [binary, "--version"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -101,7 +101,7 @@ def _same_binary(first: str, second: str) -> bool:
         return False
 
 
-def resolve_qmd_bin(vault) -> str:
+def resolve_qmd_bin(vault=None) -> str:
     """Resolve the QMD binary: env, then marker config, then PATH/local.
 
     When no explicit override wins and both a PATH ``qmd`` and the
@@ -113,7 +113,8 @@ def resolve_qmd_bin(vault) -> str:
     when ``~/.local/bin`` is not yet on PATH. Raises
     ``qmd_unavailable`` when no usable binary is found.
     """
-    for candidate in (os.environ.get(QMD_BIN_ENV_VAR), vault.config.search_qmd_bin):
+    marker_candidate = vault.config.search_qmd_bin if vault is not None else None
+    for candidate in (os.environ.get(QMD_BIN_ENV_VAR), marker_candidate):
         if not candidate:
             continue
         resolved = shutil.which(candidate)
