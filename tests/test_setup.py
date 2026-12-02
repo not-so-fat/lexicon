@@ -1342,6 +1342,88 @@ def test_vault_linked_worktree_adopts(setup_env, capsys, monkeypatch):
     assert _step(result, "vault")["status"] in ("skipped", "warn")
 
 
+def test_read_git_origin_linked_worktree_resolves_common_config(setup_env):
+    env = setup_env
+    bare, src = _make_bare(env, vault_id="origin-vault")
+    linked = env["tmp"] / "linked-origin"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+    assert (linked / ".git").is_file()
+    # Remotes live in the common config, not the per-worktree config.
+    assert setup_mod._read_git_origin(linked) == str(bare)
+
+
+def test_vault_linked_worktree_origin_differs_warns(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare_one, src = _make_bare(env, name="wl-one.git", vault_id="wl-vault")
+    bare_two, _ = _make_bare(env, name="wl-two.git", vault_id="wl-other")
+    linked = env["tmp"] / "linked-diff"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+    assert setup_mod._read_git_origin(linked) == str(bare_one)
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare_two}", "--path", str(linked),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "vault")
+    assert step["status"] == "warn"
+    assert "differs" in step["detail"]
+
+
+def test_vault_linked_worktree_same_origin_skips(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, src = _make_bare(env, vault_id="wl-same")
+    linked = env["tmp"] / "linked-same"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+
+    result, code = _run_setup_json(
+        "--vault", str(bare), "--path", str(linked),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "vault")["status"] == "skipped"
+
+
+def test_vault_linked_worktree_missing_origin_skips(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare, src = _make_bare(env, vault_id="wl-no-origin")
+    linked = env["tmp"] / "linked-no-origin"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+    _git(["remote", "remove", "origin"], cwd=src)
+    assert setup_mod._read_git_origin(linked) is None
+
+    result, code = _run_setup_json(
+        "--vault", f"file://{bare}", "--path", str(linked),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "vault")["status"] == "skipped"
+
+
 def test_default_root_seeded_table_config_stays_noop(
     setup_env, capsys, monkeypatch
 ):

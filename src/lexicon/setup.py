@@ -324,24 +324,9 @@ def _is_empty_dir(path: Path) -> bool:
         return False
 
 
-def _read_git_origin(directory: Path) -> str | None:
-    """Read the ``origin`` URL from ``.git/config`` without running git."""
-    dot_git = directory / ".git"
-    config: Path | None = None
-    if dot_git.is_dir():
-        config = dot_git / "config"
-    elif dot_git.is_file():
-        try:
-            text = dot_git.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        if text.startswith("gitdir:"):
-            gitdir = text[len("gitdir:"):].strip()
-            base = Path(gitdir)
-            if not base.is_absolute():
-                base = directory / gitdir
-            config = base / "config"
-    if config is None or not config.is_file():
+def _parse_git_origin(config: Path) -> str | None:
+    """Return the ``origin`` URL from one git config file, if present."""
+    if not config.is_file():
         return None
     try:
         lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -359,6 +344,56 @@ def _read_git_origin(directory: Path) -> str | None:
             if key.strip().lower() == "url":
                 url = value.strip()
                 return url or None
+    return None
+
+
+def _commondir_for(worktree_gitdir: Path) -> Path | None:
+    """Resolve the common git dir for a linked-worktree gitdir, if any.
+
+    A linked worktree's gitdir (``<common>/.git/worktrees/<name>``) holds
+    a ``commondir`` file pointing at the common git dir (usually the
+    relative path ``../..``), where the remote configuration lives.
+    """
+    commondir_file = worktree_gitdir / "commondir"
+    try:
+        if not commondir_file.is_file():
+            return None
+        text = commondir_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    return Path(os.path.normpath(os.path.join(str(worktree_gitdir), text)))
+
+
+def _read_git_origin(directory: Path) -> str | None:
+    """Read the ``origin`` URL from git config without running git."""
+    dot_git = directory / ".git"
+    configs: list[Path] = []
+    if dot_git.is_dir():
+        configs.append(dot_git / "config")
+    elif dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not text.startswith("gitdir:"):
+            return None
+        gitdir = text[len("gitdir:"):].strip()
+        base = Path(gitdir)
+        if not base.is_absolute():
+            base = directory / gitdir
+        configs.append(base / "config")
+        # Linked worktrees keep remotes in the common config, not in the
+        # per-worktree config, so fall through to it when needed. A
+        # per-worktree override (if any) still wins by being read first.
+        common = _commondir_for(base)
+        if common is not None:
+            configs.append(common / "config")
+    for config in configs:
+        origin = _parse_git_origin(config)
+        if origin is not None:
+            return origin
     return None
 
 
