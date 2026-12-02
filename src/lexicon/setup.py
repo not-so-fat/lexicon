@@ -324,77 +324,27 @@ def _is_empty_dir(path: Path) -> bool:
         return False
 
 
-def _parse_git_origin(config: Path) -> str | None:
-    """Return the ``origin`` URL from one git config file, if present."""
-    if not config.is_file():
-        return None
-    try:
-        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    in_origin = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("["):
-            section = stripped.lower()
-            in_origin = section in ('[remote "origin"]', "[remote origin]")
-            continue
-        if in_origin and "=" in stripped:
-            key, _, value = stripped.partition("=")
-            if key.strip().lower() == "url":
-                url = value.strip()
-                return url or None
-    return None
-
-
-def _commondir_for(worktree_gitdir: Path) -> Path | None:
-    """Resolve the common git dir for a linked-worktree gitdir, if any.
-
-    A linked worktree's gitdir (``<common>/.git/worktrees/<name>``) holds
-    a ``commondir`` file pointing at the common git dir (usually the
-    relative path ``../..``), where the remote configuration lives.
-    """
-    commondir_file = worktree_gitdir / "commondir"
-    try:
-        if not commondir_file.is_file():
-            return None
-        text = commondir_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not text:
-        return None
-    return Path(os.path.normpath(os.path.join(str(worktree_gitdir), text)))
-
-
 def _read_git_origin(directory: Path) -> str | None:
-    """Read the ``origin`` URL from git config without running git."""
-    dot_git = directory / ".git"
-    configs: list[Path] = []
-    if dot_git.is_dir():
-        configs.append(dot_git / "config")
-    elif dot_git.is_file():
-        try:
-            text = dot_git.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        if not text.startswith("gitdir:"):
-            return None
-        gitdir = text[len("gitdir:"):].strip()
-        base = Path(gitdir)
-        if not base.is_absolute():
-            base = directory / gitdir
-        configs.append(base / "config")
-        # Linked worktrees keep remotes in the common config, not in the
-        # per-worktree config, so fall through to it when needed. A
-        # per-worktree override (if any) still wins by being read first.
-        common = _commondir_for(base)
-        if common is not None:
-            configs.append(common / "config")
-    for config in configs:
-        origin = _parse_git_origin(config)
-        if origin is not None:
-            return origin
-    return None
+    """Return the effective ``origin`` URL via git, or None.
+
+    Read-only: delegates config precedence (including
+    ``extensions.worktreeConfig`` per-worktree overrides and includes)
+    to git itself. Returns None when there is no ``origin``, the
+    directory is not a checkout, or git fails.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(directory), "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = (proc.stdout or "").strip().splitlines()
+    if not lines:
+        return None
+    return lines[0].strip() or None
 
 
 def _is_git_worktree_root(directory: Path) -> bool:

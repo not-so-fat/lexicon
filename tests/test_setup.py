@@ -487,7 +487,13 @@ def test_vault_adopt_existing_without_git_operations(
         argv for argv in calls
         if argv and Path(str(argv[0])).name == "git"
     ]
-    assert git_calls == []
+    # Adopt performs no mutating git operations (clone/fetch/checkout);
+    # only the read-only effective-origin lookup is allowed.
+    for argv in git_calls:
+        assert list(argv) == [
+            "git", "-C", str(target),
+            "config", "--get", "remote.origin.url",
+        ]
 
 
 def test_vault_fail_without_marker(setup_env, capsys, monkeypatch):
@@ -1422,6 +1428,45 @@ def test_vault_linked_worktree_missing_origin_skips(
     )
     assert code == 0
     assert _step(result, "vault")["status"] == "skipped"
+
+
+def test_vault_linked_worktree_per_worktree_origin_override_warns(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    bare_one, src = _make_bare(env, name="wt-one.git", vault_id="wt-override")
+    bare_two, _ = _make_bare(env, name="wt-two.git", vault_id="wt-other")
+    linked = env["tmp"] / "linked-override"
+    try:
+        _git(["worktree", "add", "--detach", str(linked)], cwd=src)
+    except subprocess.CalledProcessError:
+        pytest.skip("git worktree not supported")
+    try:
+        _git(["config", "extensions.worktreeConfig", "true"], cwd=src)
+        _git(
+            ["config", "--worktree", "remote.origin.url", str(bare_two)],
+            cwd=linked,
+        )
+    except subprocess.CalledProcessError:
+        pytest.skip("git per-worktree config not supported")
+    # The override lives in config.worktree, outside the common config.
+    worktree_configs = list((src / ".git" / "worktrees").rglob("config.worktree"))
+    assert worktree_configs, "expected a per-worktree config file"
+    assert str(bare_two) in worktree_configs[0].read_text(encoding="utf-8")
+    # Common origin still matches --vault, but the per-worktree override wins.
+    assert setup_mod._read_git_origin(src) == str(bare_one)
+    assert setup_mod._read_git_origin(linked) == str(bare_two)
+
+    result, code = _run_setup_json(
+        "--vault", str(bare_one), "--path", str(linked),
+        "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "vault")
+    assert step["status"] == "warn"
+    assert "differs" in step["detail"]
 
 
 def test_default_root_seeded_table_config_stays_noop(
