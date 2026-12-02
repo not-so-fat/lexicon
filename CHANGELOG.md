@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Fireflies and HiDock ingestion plugins ship inside `lexicon-kb` as
+  `lexicon fireflies fetch-date|fetch` and
+  `lexicon hidock export|capture-dir|run` (stdlib only; the Fireflies
+  client now uses `urllib.request` instead of `requests`), with
+  `lexicon setup --with fireflies|hidock` preparing the credential
+  template and organizer report. Plugin docs moved from `plugins/` to
+  `docs/plugins/`.
+
 ## [0.1.0] - 2026-12-01
 
 First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
