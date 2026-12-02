@@ -1401,3 +1401,53 @@ def test_meeting_capture_stray_title_dedupes_and_extras_append(
     assert body.index("# Distilled") < body.index("# Risks")
     for placeholder in MEETING_PLACEHOLDERS:
         assert placeholder not in body
+
+
+def test_meeting_capture_preserves_colliding_extra_headings_verbatim(
+    vault, capsys, tmp_path
+):
+    """Unrecognized sections with colliding normalized keys stay distinct.
+
+    ``### Risks (technical):`` and ``## Risks (legal):`` both normalize
+    to ``risks``, but each must keep its own original heading line
+    (level markers and label intact), body, and order after ``Distilled``.
+    """
+    _write_registry(vault, ["acme"])
+    raw = (
+        "# Context\n"
+        "Kickoff context.\n"
+        "\n"
+        "### Risks (technical):\n"
+        "Latency risk.\n"
+        "\n"
+        "## Risks (legal):\n"
+        "Contract risk.\n"
+    )
+    input_path = _write_text_input(tmp_path, "colliding.md", raw)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Colliding Risks", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # Both headings survive verbatim: level markers, labels, and order.
+    assert lines.count("### Risks (technical):") == 1
+    assert lines.count("## Risks (legal):") == 1
+    assert "# Risks" not in lines
+    tech_at = body.index("### Risks (technical):")
+    legal_at = body.index("## Risks (legal):")
+    assert body.index("# Distilled") < tech_at < legal_at
+    # Bodies stay with their own headings, not concatenated.
+    tech_body = body[tech_at:legal_at]
+    assert "Latency risk." in tech_body
+    assert "Contract risk." not in tech_body
+    legal_body = body[legal_at:]
+    assert "Contract risk." in legal_body
+    assert "Latency risk." not in legal_body
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body

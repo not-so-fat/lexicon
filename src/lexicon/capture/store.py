@@ -249,31 +249,41 @@ def _parse_template_meeting_sections(template_body: str) -> list[tuple[str, str]
     return sections
 
 
-def _parse_meeting_input(body: str) -> tuple[str, list[tuple[str, str]]]:
-    """Split meeting input into a preamble plus ``(heading, content)`` pairs.
+def _parse_meeting_input(body: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """Split meeting input into a preamble plus sections.
 
-    Headings at any level (``#`` through ``######``) start a section; text
-    before the first heading is the preamble.
+    Returns ``(preamble, [(heading, content, heading_line), ...])`` where
+    ``heading`` is the stripped heading text used for template matching and
+    ``heading_line`` is the original heading line (level markers intact) so
+    unrecognized sections can be appended verbatim. Headings at any level
+    (``#`` through ``######``) start a section; text before the first
+    heading is the preamble.
     """
     preamble_lines: list[str] = []
-    sections: list[tuple[str, str]] = []
+    sections: list[tuple[str, str, str]] = []
     current: str | None = None
+    current_line: str = ""
     current_lines: list[str] = []
     in_section = False
     for line in body.splitlines():
         match = _MEETING_HEADING_RE.match(line)
         if match:
             if in_section and current is not None:
-                sections.append((current, "\n".join(current_lines).strip()))
+                sections.append(
+                    (current, "\n".join(current_lines).strip(), current_line)
+                )
                 current_lines = []
             in_section = True
             current = match.group(2).strip()
+            current_line = line.strip()
         elif in_section:
             current_lines.append(line)
         else:
             preamble_lines.append(line)
     if in_section and current is not None:
-        sections.append((current, "\n".join(current_lines).strip()))
+        sections.append(
+            (current, "\n".join(current_lines).strip(), current_line)
+        )
     return "\n".join(preamble_lines).strip(), sections
 
 
@@ -312,16 +322,15 @@ def _render_meeting_body(title: str, body: str, template: str) -> str:
     preamble, input_sections = _parse_meeting_input(body)
 
     first_recognized: int | None = None
-    for index, (heading, _content) in enumerate(input_sections):
+    for index, (heading, _content, _line) in enumerate(input_sections):
         if _normalize_meeting_heading(heading) in tmpl_keys:
             first_recognized = index
             break
 
     preamble_parts = [preamble] if preamble.strip() else []
     recognized: dict[str, list[str]] = {}
-    extras: dict[str, tuple[str, list[str]]] = {}
-    extras_order: list[str] = []
-    for index, (heading, content) in enumerate(input_sections):
+    extras: list[tuple[str, str]] = []
+    for index, (heading, content, heading_line) in enumerate(input_sections):
         key = _normalize_meeting_heading(heading)
         if key in tmpl_keys:
             recognized.setdefault(key, []).append(content)
@@ -331,11 +340,12 @@ def _render_meeting_body(title: str, body: str, template: str) -> str:
             if content.strip():
                 preamble_parts.append(content.strip())
         else:
-            if key not in extras:
-                extras[key] = (heading, [])
-                extras_order.append(key)
-            if content.strip():
-                extras[key][1].append(content.strip())
+            # After the first recognized section: keep every unrecognized
+            # section as its own verbatim entry. Sections are never merged
+            # by normalized heading — distinct headings that normalize
+            # alike (``Risks (technical)`` vs ``Risks (legal)``) each keep
+            # their original heading line, level markers included.
+            extras.append((heading_line, content.strip()))
     preamble_combined = "\n\n".join(
         part for part in preamble_parts if part.strip()
     ).strip()
@@ -363,10 +373,8 @@ def _render_meeting_body(title: str, body: str, template: str) -> str:
         out.append(f"# {heading}")
         out.append(content)
         out.append("")
-    for key in extras_order:
-        original, parts = extras[key]
-        combined = "\n\n".join(parts).strip()
-        out.append(f"# {original}")
+    for heading_line, combined in extras:
+        out.append(heading_line)
         out.append(combined if combined else "- (None)")
         out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
