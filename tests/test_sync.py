@@ -394,6 +394,99 @@ def test_fresh_init_writes_all_gitignore_entries(git_env):
         assert entry in stripped
 
 
+def _last_json(git_env: dict, vault_id: str) -> Path:
+    return git_env["cache"] / "lexicon" / vault_id / "sync" / "last.json"
+
+
+def _read_last_json(git_env: dict, vault_id: str) -> dict:
+    from datetime import datetime
+
+    path = _last_json(git_env, vault_id)
+    assert path.is_file(), f"missing {path}"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert set(data) == {"status", "at", "message", "commit", "conflicts"}
+    parsed = datetime.fromisoformat(data["at"])
+    assert parsed.tzinfo is not None
+    return data
+
+
+def test_sync_records_last_json_after_pushed_run(pair, git_env, capsys):
+    (pair.a / "Evidence" / "acme").mkdir(parents=True)
+    (pair.a / "Evidence" / "acme" / "new.md").write_text("# new\n", encoding="utf-8")
+    result, code = run_sync(pair.a, capsys)
+    assert code == 0
+    assert result["status"] == "pushed"
+
+    record = _read_last_json(git_env, "test-vault")
+    assert record["status"] == "pushed"
+    assert record["message"] == result["message"]
+    assert record["commit"] == result["commit"]
+    assert record["conflicts"] == []
+    assert list(pair.a.rglob("last.json")) == []
+    assert list(pair.b.rglob("last.json")) == []
+
+
+def test_sync_records_last_json_after_no_upstream_run(git_env, capsys):
+    tmp = git_env["tmp"]
+    bare = tmp / "record-upstream.git"
+    git("init", "--bare", "-b", "main", str(bare), cwd=tmp)
+    root = tmp / "record-detached"
+    assert main(["init", str(root), "--vault-id", "record-vault"]) == 0
+    capsys.readouterr()
+    git("init", "-b", "main", cwd=root)
+    git("remote", "add", "origin", str(bare), cwd=root)
+    result, code = run_sync(root, capsys)
+    assert code == 0
+    assert result["status"] == "no_upstream"
+
+    record = _read_last_json(git_env, "record-vault")
+    assert record["status"] == "no_upstream"
+    assert record["message"] == result["message"]
+    assert record["commit"] == result["commit"]
+    assert record["conflicts"] == []
+    assert list(root.rglob("last.json")) == []
+
+
+def test_sync_records_last_json_after_conflict_run(pair, git_env, capsys):
+    target = "Synthesis/Objectives.md"
+    original = (pair.a / target).read_text(encoding="utf-8")
+    anchor = "- _No objectives yet. Add one per line._"
+    assert anchor in original
+    (pair.a / target).write_text(
+        original.replace(anchor, "- A choice"), encoding="utf-8"
+    )
+    (pair.b / target).write_text(
+        original.replace(anchor, "- B choice"), encoding="utf-8"
+    )
+    synced_a, _ = run_sync(pair.a, capsys)
+    assert synced_a["status"] == "pushed"
+
+    result, code = run_sync(pair.b, capsys)
+    assert code == 1
+    assert result["status"] == "conflict"
+
+    record = _read_last_json(git_env, "test-vault")
+    assert record["status"] == "conflict"
+    assert record["message"] == result["message"]
+    assert record["commit"] == result["commit"]
+    assert record["conflicts"] == [target]
+    assert list(pair.b.rglob("last.json")) == []
+
+
+def test_sync_record_write_failure_does_not_fail_sync(pair, git_env, capsys):
+    import shutil
+
+    blocked = git_env["cache"] / "lexicon" / "test-vault" / "sync"
+    shutil.rmtree(blocked, ignore_errors=True)
+    blocked.parent.mkdir(parents=True, exist_ok=True)
+    blocked.write_text("not a directory\n", encoding="utf-8")
+
+    result, code = run_sync(pair.b, capsys)
+    assert code == 0
+    assert result["status"] in ("up_to_date", "pushed")
+    assert blocked.is_file()
+
+
 def test_init_appends_missing_gitignore_entries_without_duplicates(git_env, capsys):
     root = git_env["tmp"] / "existing"
     root.mkdir()
