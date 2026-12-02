@@ -94,16 +94,30 @@ Pending transcripts are listed by the triage queue, not by a plugin
 command.
 
 Manual — when there is no transcript file yet, capture the pasted
-transcript (the engine equivalent of the manual stub):
+transcript (the engine equivalent of the manual stub). Transcript
+capture takes a JSON record, not raw Markdown, so wrap the pasted
+text first:
 
 ```bash
-lexicon capture --kind transcript --origin manual --input pasted.md \
-  --title "Catch up" --area acme
+cat > /tmp/manual-transcript.json <<'JSON'
+{
+  "kind": "transcript",
+  "origin": "manual",
+  "stable_id": "2026-11-30-catch-up",
+  "title": "Catch up",
+  "area": "acme",
+  "body": "Speaker 1: agreed to pilot the widget.\nSpeaker 2: will confirm scope by Friday.\n"
+}
+JSON
+lexicon capture --kind transcript --origin manual --input /tmp/manual-transcript.json
 ```
 
-Or skip the transcript and capture meeting notes directly with
-`--kind meeting` (see step 3). Every `--input` also accepts `-` for
-stdin.
+The record needs `kind`, `origin`, `stable_id`, and `body`
+(`--origin` must match the record's `origin`); `title` and `area`
+may live in the record or come from `--title`/`--area`. When
+archival transcript storage is unnecessary, skip this and capture
+meeting notes directly with `--kind meeting` (see step 3). Every
+`--input` also accepts `-` for stdin.
 
 ### 2. Select what to summarize
 
@@ -181,9 +195,52 @@ lexicon --json triage queue --area acme
 ```
 
 Read the queued meeting notes plus the relevant Evidence notes, then
-submit a plan with `new_evidence` operations (one stable `id` per
-operation, `sources` with queue revisions, `target` under
-`Evidence/<area>/`, `append` with dated bullets):
+submit a plan with `new_evidence` operations. Two `sources` shapes:
+the plan envelope carries queue revisions
+(`"sources": [{"path": ..., "revision": ...}]`, from
+`lexicon --json triage queue --area acme`), while each operation
+carries plain vault paths (`"sources": ["Sources/Meetings/..."]`).
+Every `new_evidence` operation needs `id` (stable, lowercase),
+`type`, `summary`, `sources`, `target` (under `Evidence/<area>/`,
+ending `.md`), `expected_revision`, and `append` (dated bullets).
+`expected_revision` is `sha256:<hex>` over the target file bytes as
+you read it, or `null` when creating the target:
+
+```bash
+# At the vault root; prints the expected_revision for a target.
+python3 -c "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); print('null' if not p.is_file() else 'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest())" Evidence/acme/log.md
+```
+
+Generic valid plan (fill the two `<...>` revisions just before
+submitting):
+
+```json
+{
+  "plan_id": "process-2026-11-30",
+  "area": "acme",
+  "kind": "triage",
+  "sources": [
+    {
+      "path": "Sources/Meetings/acme/2026-11-30-q3-sync.md",
+      "revision": "<queue revision from --json triage queue>"
+    }
+  ],
+  "operations": [
+    {
+      "id": "op-ev-1",
+      "type": "new_evidence",
+      "summary": "note the pilot decision",
+      "sources": ["Sources/Meetings/acme/2026-11-30-q3-sync.md"],
+      "target": "Evidence/acme/log.md",
+      "expected_revision": "<sha256 of Evidence/acme/log.md, or null when creating>",
+      "append": [
+        "- 2026-11-30 — decided to pilot — Source: [[2026-11-30-q3-sync]]"
+      ]
+    }
+  ],
+  "unresolved": []
+}
+```
 
 ```bash
 lexicon triage submit plan.json

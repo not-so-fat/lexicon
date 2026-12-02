@@ -109,7 +109,7 @@ lexicon setup --agent claude --path "$HOME/vault"
 lexicon setup --agent codex --agent cursor --path "$HOME/vault"
 ```
 
-Setup registers the user scope for Claude Code (`claude mcp add` with `--scope user`), `[mcp_servers.lexicon]` in `~/.codex/config.toml` for Codex, and the `lexicon` entry in `~/.cursor/mcp.json` for Cursor — each bound to the selected vault via `--root` argv. Existing servers and configuration are preserved, repeats are no-ops, and nothing is written into the vault. Without `--agent`, setup registers nothing.
+Setup registers the user scope for Claude Code (`claude mcp add` with `--scope user`), `[mcp_servers.lexicon]` in `~/.codex/config.toml` for Codex, and the `lexicon` entry in `~/.cursor/mcp.json` for Cursor — each bound to the selected vault via `--root` argv. Existing servers and configuration are preserved, repeats are no-ops, and nothing is written into the vault. Without `--agent`, setup registers nothing. Like the Claude CLI, setup honors `CLAUDE_CONFIG_DIR`: when set, the Claude user config lives at `$CLAUDE_CONFIG_DIR/.claude.json` instead of `~/.claude.json`. An existing-but-different Claude entry is updated via `claude mcp remove` followed by `claude mcp add`.
 
 Manual equivalents (setup runs these shapes for you):
 
