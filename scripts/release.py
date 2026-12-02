@@ -37,7 +37,7 @@ INIT_REL = Path("src/lexicon/__init__.py")
 PYPROJECT_REL = Path("pyproject.toml")
 CHANGELOG_REL = Path("CHANGELOG.md")
 
-INIT_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.M)
+INIT_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"[ \t]*$', re.M)
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d+\.\d+\.\d+)$")
