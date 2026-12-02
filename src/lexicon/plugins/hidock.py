@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,19 @@ from lexicon.errors import LexiconError
 from lexicon.vault import Vault
 
 ORIGIN = "hidock"
+
+#: Pipeline entry points inside the organizer checkout, legacy first.
+#: Post-NOT-741 checkouts moved the script under ``src/``; older
+#: checkouts keep ``scripts/pipeline.py``. Both take the same
+#: ``--config <file> run [--limit N]`` arguments.
+PIPELINE_CANDIDATES = (
+    "scripts/pipeline.py",
+    "src/hinotes_organizer/pipeline.py",
+    "hinotes_organizer/pipeline.py",
+)
+
+#: Installed console scripts, used when no in-checkout pipeline exists.
+ORGANIZER_CONSOLE_SCRIPTS = ("hinotes-organize", "hinotes_organizer")
 
 FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---", re.DOTALL)
 DATE_RE = re.compile(r"^(\d{4})[/-](\d{2})[/-](\d{2})")
@@ -257,12 +271,37 @@ def _write_temp_config(config_path: str, output_dir: str, dest_path: str) -> Non
         fh.writelines(lines)
 
 
+def resolve_pipeline_entry(organizer_root: str) -> list[str] | None:
+    """Return the organizer pipeline argv prefix, or None when missing.
+
+    Prefers the in-checkout pipeline (legacy ``scripts/pipeline.py``,
+    then the post-NOT-741 ``src/`` layout) run with the checkout's venv
+    Python, else an installed organizer console script on PATH.
+    """
+    for candidate in PIPELINE_CANDIDATES:
+        pipeline = os.path.join(organizer_root, candidate)
+        if os.path.isfile(pipeline):
+            return [_python_for_organizer(organizer_root), pipeline]
+    for script in ORGANIZER_CONSOLE_SCRIPTS:
+        found = shutil.which(script)
+        if found is not None:
+            return [found]
+    return None
+
+
 def run_pipeline(limit: int | None, vault: Vault) -> int:
     """Run the organizer into a temp output, then export and capture."""
     organizer_root = _resolve_organizer_root()
-    pipeline = os.path.join(organizer_root, "scripts", "pipeline.py")
-    if not os.path.isfile(pipeline):
-        print(f"Missing {pipeline}. Check HIDOCK_ORGANIZER_ROOT.", file=sys.stderr)
+    entry = resolve_pipeline_entry(organizer_root)
+    if entry is None:
+        tried = ", ".join(PIPELINE_CANDIDATES)
+        scripts = " or ".join(ORGANIZER_CONSOLE_SCRIPTS)
+        print(
+            f"Missing organizer pipeline in {organizer_root}"
+            f" (tried {tried}; {scripts} on PATH)."
+            " Check HIDOCK_ORGANIZER_ROOT.",
+            file=sys.stderr,
+        )
         return 1
     config = _resolve_config(organizer_root)
 
@@ -273,13 +312,7 @@ def run_pipeline(limit: int | None, vault: Vault) -> int:
         temp_config = os.path.join(tmp, "config.yaml")
         _write_temp_config(config, org_out, temp_config)
 
-        cmd = [
-            _python_for_organizer(organizer_root),
-            pipeline,
-            "--config",
-            temp_config,
-            "run",
-        ]
+        cmd = [*entry, "--config", temp_config, "run"]
         if limit is not None:
             cmd.extend(["--limit", str(limit)])
         print(f"Running hinotes_organizer from {organizer_root}", file=sys.stderr)

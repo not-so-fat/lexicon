@@ -31,8 +31,8 @@ def register(subparsers) -> None:
     )
     parser.add_argument(
         "--with", dest="with_plugins", action="append", default=None,
-        choices=("fireflies", "hidock"), metavar="PLUGIN",
-        help="Prepare an optional plugin (repeatable): fireflies, hidock.",
+        choices=("fireflies", "hidock", "audio"), metavar="PLUGIN",
+        help="Prepare an optional plugin (repeatable): fireflies, hidock, audio.",
     )
     parser.add_argument(
         "--agent", dest="agents", action="append", default=None,

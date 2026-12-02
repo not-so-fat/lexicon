@@ -3464,3 +3464,245 @@ def test_setup_agent_cursor_missing_servers_key_is_created(
     assert data["otherTop"] is True
     assert data["mcpServers"]["lexicon"] == {
         "command": "lexicon", "args": ["--root", vault, "mcp"]}
+
+
+# Audio plugin (--with audio)
+
+
+def _fake_uv_audio() -> str:
+    return (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "log = os.environ.get('FAKE_UV_LOG')\n"
+        "if log:\n"
+        "    Path(log).parent.mkdir(parents=True, exist_ok=True)\n"
+        "    with open(log, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps(sys.argv) + '\\n')\n"
+        "mode = os.environ.get('FAKE_UV_MODE') or 'ok'\n"
+        "if mode == 'fail':\n"
+        "    print('fake-uv: install boom', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "if (\n"
+        "    mode == 'ok'\n"
+        "    and len(sys.argv) == 4\n"
+        "    and sys.argv[1:3] == ['tool', 'install']\n"
+        "    and (target := os.environ.get('FAKE_AUDIO_TARGET_DIR'))\n"
+        "):\n"
+        "    stub = Path(target) / 'audio-transcribe'\n"
+        "    stub.write_text(\n"
+        "        '#!/bin/sh\\n'\n"
+        "        'if [ \"$1\" = \"--version\" ]; then echo'\n"
+        "        ' \"audio-transcribe 9.9.9 (installed)\"; fi\\n',\n"
+        "        encoding='utf-8')\n"
+        "    stub.chmod(0o755)\n"
+        "    print(f'fake-uv: installed {sys.argv[3]}')\n"
+        "    sys.exit(0)\n"
+        "# 'noverify' and anything unexpected: success without a binary.\n"
+        "print('fake-uv: ok')\n"
+        "sys.exit(0)\n"
+    )
+
+
+def _hide_audio_transcribe(monkeypatch, directory: Path) -> None:
+    """Resolve audio-transcribe only from the test bin dir (hermetic)."""
+    real_which = shutil.which
+
+    def fake_which(name: str, *args, **kwargs):
+        if name == "audio-transcribe":
+            candidate = directory / "audio-transcribe"
+            return str(candidate) if candidate.is_file() else None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+
+
+def _uv_calls(path: Path) -> list:
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_setup_with_audio_installs_via_uv_and_repeats(
+    setup_env, capsys, monkeypatch
+):
+    from lexicon.plugins import audio as audio_mod
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _write_exe(env["bin"] / "uv", _fake_uv_audio())
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    uv_log = env["tmp"] / "uv.log"
+    monkeypatch.setenv("FAKE_UV_LOG", str(uv_log))
+    monkeypatch.setenv("FAKE_AUDIO_TARGET_DIR", str(env["bin"]))
+    local = env["tmp"] / "audio-vault"
+    init_vault(local, "audio-vault")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "plugin_audio")
+    assert step["status"] == "changed"
+    assert "installed audio-transcribe at" in step["detail"]
+    assert "lexicon audio transcribe" in step["detail"]
+    calls = _uv_calls(uv_log)
+    assert len(calls) == 1
+    assert calls[0][1:] == ["tool", "install", audio_mod.processor_spec()]
+    assert "git+" in calls[0][3] and "#subdirectory=" in calls[0][3]
+
+    second, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(second, "plugin_audio")["status"] == "ok"
+    assert _uv_calls(uv_log) == calls
+
+
+def test_setup_with_audio_dry_run_writes_nothing(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _write_exe(env["bin"] / "uv", _fake_uv_audio())
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    uv_log = env["tmp"] / "uv.log"
+    monkeypatch.setenv("FAKE_UV_LOG", str(uv_log))
+    monkeypatch.setenv("FAKE_AUDIO_TARGET_DIR", str(env["bin"]))
+    local = env["tmp"] / "audio-dry-vault"
+    init_vault(local, "audio-dry-vault")
+    before_home = _tree(env["home"])
+    before_config = _tree(env["config"])
+    before_cache = _tree(env["cache"])
+
+    dry, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", "--dry-run",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(dry, "plugin_audio")
+    assert step["status"] == "changed"
+    assert "would install" in step["detail"]
+    assert "via uv" in step["detail"]
+    assert _uv_calls(uv_log) == []
+    assert not (env["bin"] / "audio-transcribe").exists()
+    assert _tree(env["home"]) == before_home
+    assert _tree(env["config"]) == before_config
+    assert _tree(env["cache"]) == before_cache
+
+
+def test_setup_with_audio_present_is_ok_without_uv(
+    setup_env, capsys, monkeypatch
+):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _write_exe(env["bin"] / "audio-transcribe", "#!/bin/sh\necho ok\n")
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    real_which = shutil.which
+
+    def no_uv(name: str, *args, **kwargs):
+        if name == "uv":
+            return None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", no_uv)
+    local = env["tmp"] / "audio-present-vault"
+    init_vault(local, "audio-present-vault")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 0
+    step = _step(result, "plugin_audio")
+    assert step["status"] == "ok"
+    assert "audio-transcribe at" in step["detail"]
+
+
+def test_setup_with_audio_fails_without_uv(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    real_which = shutil.which
+
+    def no_uv(name: str, *args, **kwargs):
+        if name == "uv":
+            return None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", no_uv)
+    local = env["tmp"] / "audio-nouv-vault"
+    init_vault(local, "audio-nouv-vault")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "plugin_audio")
+    assert step["status"] == "fail"
+    assert "uv not found" in step["detail"]
+    assert "astral.sh/uv" in step["fix"]
+
+    macos = setup_mod.check_plugin_audio(platform="darwin")
+    assert macos["status"] == "fail"
+    assert "brew install uv" in macos["fix"]
+
+
+def test_setup_with_audio_install_failure(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _write_exe(env["bin"] / "uv", _fake_uv_audio())
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    monkeypatch.setenv("FAKE_UV_MODE", "fail")
+    monkeypatch.setenv("FAKE_UV_LOG", str(env["tmp"] / "uv.log"))
+    monkeypatch.setenv("FAKE_AUDIO_TARGET_DIR", str(env["bin"]))
+    local = env["tmp"] / "audio-fail-vault"
+    init_vault(local, "audio-fail-vault")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "plugin_audio")
+    assert step["status"] == "fail"
+    assert "fake-uv: install boom" in step["detail"]
+
+
+def test_setup_with_audio_verify_failure(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _write_exe(env["bin"] / "uv", _fake_uv_audio())
+    _hide_audio_transcribe(monkeypatch, env["bin"])
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    monkeypatch.setenv("FAKE_UV_MODE", "noverify")
+    monkeypatch.setenv("FAKE_UV_LOG", str(env["tmp"] / "uv.log"))
+    monkeypatch.setenv("FAKE_AUDIO_TARGET_DIR", str(env["bin"]))
+    local = env["tmp"] / "audio-noverify-vault"
+    init_vault(local, "audio-noverify-vault")
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer",
+        "--with", "audio", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "plugin_audio")
+    assert step["status"] == "fail"
+    assert "verify failed" in step["detail"]

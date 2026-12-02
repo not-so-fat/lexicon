@@ -1344,3 +1344,168 @@ def test_doctor_fix_broken_codex_markers_preserved(
         assert again["fix"]["ok"] is False
         assert codex_path.read_bytes() == raw
         assert not Path(f"{codex_path}.lexicon-bak").exists()
+
+
+# audio (optional transcription dependencies)
+
+
+_FAKE_AUDIO_DOCTOR = """\
+#!/usr/bin/env python3
+import os
+import sys
+if sys.argv[1:] == ["--help"]:
+    print("usage: audio-transcribe FILE [--format json] (fake)")
+elif sys.argv[1:] == ["--check-key"]:
+    if os.environ.get("ASSEMBLYAI_API_KEY"):
+        print("key ok")
+        sys.exit(0)
+    print("no key", file=sys.stderr)
+    sys.exit(1)
+else:
+    sys.exit(2)
+"""
+
+
+def _hide_audio(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    _hide_on_which(monkeypatch, *names)
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+
+
+def test_audio_checks_skip_when_optional_missing(
+    doctor_env, capsys, monkeypatch
+):
+    _hide_audio(monkeypatch, "ffmpeg", "ffprobe", "audio-transcribe")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "audio_ffmpeg")["status"] == "skip"
+    assert _check(result, "audio_processor")["status"] == "skip"
+    assert "audio-transcribe not found" in _check(result, "audio_processor")["detail"]
+    assert _check(result, "audio_key")["status"] == "skip"
+    for check_id in ("audio_ffmpeg", "audio_processor", "audio_key"):
+        assert _check(result, check_id)["status"] != "fail"
+
+
+def test_audio_ffmpeg_ok(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe")
+    _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_ffmpeg")
+    assert check["status"] == "ok"
+    assert "ffmpeg at" in check["detail"]
+    assert "ffprobe at" in check["detail"]
+
+
+def test_audio_ffmpeg_missing_ffprobe_warns(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe", "ffprobe")
+    _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_ffmpeg")
+    assert check["status"] == "warn"
+    assert "ffprobe not found" in check["detail"]
+    assert "ffmpeg at" in check["detail"]
+    assert "fix" in check
+
+
+def test_audio_ffmpeg_missing_ffmpeg_warns(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe", "ffmpeg")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_ffmpeg")
+    assert check["status"] == "warn"
+    assert "ffmpeg not found" in check["detail"]
+    assert "ffprobe at" in check["detail"]
+
+
+def test_audio_processor_ok_warn_and_missing(doctor_env, capsys, monkeypatch):
+    _write_exe(doctor_env["bin"] / "audio-transcribe", _FAKE_AUDIO_DOCTOR)
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_processor")
+    assert check["status"] == "ok"
+    assert "usage: audio-transcribe FILE [--format json] (fake)" in check["detail"]
+
+    _write_exe(doctor_env["bin"] / "audio-transcribe", "#!/bin/sh\nexit 1\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_processor")
+    assert check["status"] == "warn"
+    assert "did not respond to --help" in check["detail"]
+
+    _hide_audio(monkeypatch, "audio-transcribe")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "audio_processor")["status"] == "skip"
+
+
+def test_audio_processor_bad_override_warns(doctor_env, capsys, monkeypatch):
+    missing = str(doctor_env["tmp"] / "no-transcribe")
+    monkeypatch.setenv("AUDIO_TRANSCRIBE_BIN", missing)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_processor")
+    assert check["status"] == "warn"
+    assert "AUDIO_TRANSCRIBE_BIN" in check["detail"]
+    assert missing in check["detail"]
+
+
+def test_audio_key_ok_missing_and_never_exposes_key(
+    doctor_env, capsys, monkeypatch
+):
+    _write_exe(doctor_env["bin"] / "audio-transcribe", _FAKE_AUDIO_DOCTOR)
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "secret-key-abc")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "audio_key")["status"] == "ok"
+    assert "secret-key-abc" not in json.dumps(result)
+
+    monkeypatch.delenv("ASSEMBLYAI_API_KEY")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_key")
+    assert check["status"] == "warn"
+    assert "--check-key failed" in check["detail"]
+    assert "ASSEMBLYAI_API_KEY" in check["detail"]
+    assert "ASSEMBLYAI_API_KEY" in check["fix"]
+
+
+def test_audio_key_skipped_without_processor(doctor_env, capsys, monkeypatch):
+    _hide_audio(monkeypatch, "audio-transcribe")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "audio_key")
+    assert check["status"] == "skip"
+    assert "no audio-transcribe" in check["detail"]
+
+
+def test_audio_missing_does_not_fail_core_doctor(doctor_env, capsys, monkeypatch):
+    _make_healthy(doctor_env, capsys)
+    _hide_audio(monkeypatch, "ffmpeg", "ffprobe", "audio-transcribe")
+    result, code = _run_doctor(doctor_env, capsys=capsys)
+    assert code == 0
+    assert result["ok"] is True
+
+
+def test_audio_probes_use_argv_without_shell_and_no_provider(
+    doctor_env, capsys, monkeypatch
+):
+    exe = _write_exe(doctor_env["bin"] / "audio-transcribe", _FAKE_AUDIO_DOCTOR)
+    _write_exe(doctor_env["bin"] / "ffmpeg", "#!/bin/sh\nexit 0\n")
+    _write_exe(doctor_env["bin"] / "ffprobe", "#!/bin/sh\nexit 0\n")
+    monkeypatch.delenv("AUDIO_TRANSCRIBE_BIN", raising=False)
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "secret-key-abc")
+    seen: list = []
+    real_run = subprocess.run
+
+    def recording_run(argv, *args, **kwargs):
+        seen.append((argv, kwargs))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "audio_processor")["status"] == "ok"
+    assert _check(result, "audio_key")["status"] == "ok"
+    audio_calls = [
+        (argv, kwargs) for argv, kwargs in seen
+        if argv and argv[0] == str(exe)
+    ]
+    assert audio_calls, "expected audio-transcribe probes"
+    for argv, kwargs in audio_calls:
+        assert isinstance(argv, list)
+        assert kwargs.get("shell") in (None, False)
+        assert argv[1:] in (["--help"], ["--check-key"])

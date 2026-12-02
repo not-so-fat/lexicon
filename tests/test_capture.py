@@ -1503,3 +1503,97 @@ def test_meeting_capture_preserves_colliding_extra_headings_verbatim(
     assert "Latency risk." not in legal_body
     for placeholder in MEETING_PLACEHOLDERS:
         assert placeholder not in body
+
+
+def _record_transcript(stable_id: str, body: str, title: str = "T") -> str:
+    return json.dumps(
+        {
+            "kind": "transcript",
+            "origin": "manual",
+            "stable_id": stable_id,
+            "title": title,
+            "body": body,
+        }
+    )
+
+
+def test_dedupe_stable_id_returns_existing_despite_changed_body(open_vault):
+    first = capture_api(
+        open_vault,
+        kind="transcript",
+        origin="manual",
+        raw=_record_transcript("audio-dedupe-001", "First version.\n"),
+        dedupe="stable_id",
+    )
+    assert first["created"] is True
+    before = (open_vault.root / first["path"]).read_bytes()
+
+    second = capture_api(
+        open_vault,
+        kind="transcript",
+        origin="manual",
+        raw=_record_transcript("audio-dedupe-001", "Second version.\n"),
+        dedupe="stable_id",
+    )
+    assert second["created"] is False
+    assert second["path"] == first["path"]
+    assert second["revision"] == 1
+    assert second["stable_id"] == "audio-dedupe-001"
+    assert (open_vault.root / first["path"]).read_bytes() == before
+    assert not list(
+        (open_vault.root / "Sources/Transcripts/Manual").glob("*.r2.md")
+    )
+
+
+def test_dedupe_stable_id_yields_latest_revision(open_vault):
+    capture_api(
+        open_vault,
+        kind="transcript",
+        origin="manual",
+        raw=_record_transcript("audio-dedupe-002", "First version.\n"),
+    )
+    rev2 = capture_api(
+        open_vault,
+        kind="transcript",
+        origin="manual",
+        raw=_record_transcript("audio-dedupe-002", "Second version.\n"),
+    )
+    assert rev2["revision"] == 2
+
+    third = capture_api(
+        open_vault,
+        kind="transcript",
+        origin="manual",
+        raw=_record_transcript("audio-dedupe-002", "Third version.\n"),
+        dedupe="stable_id",
+    )
+    assert third["created"] is False
+    assert third["path"] == rev2["path"]
+    assert third["revision"] == 2
+
+
+def test_dedupe_unknown_mode_raises(open_vault):
+    with pytest.raises(Exception) as excinfo:
+        capture_api(
+            open_vault,
+            kind="transcript",
+            origin="manual",
+            raw=_record_transcript("audio-dedupe-003", "Body.\n"),
+            dedupe="bogus",
+        )
+    assert excinfo.value.code == "invalid_params"
+
+
+def test_dedupe_stable_id_rejected_for_simple_kinds(open_vault, tmp_path):
+    from lexicon.errors import LexiconError
+
+    with pytest.raises(LexiconError) as excinfo:
+        capture_api(
+            open_vault,
+            kind="meeting",
+            raw="notes",
+            title="T",
+            area="acme",
+            dedupe="stable_id",
+        )
+    assert excinfo.value.code == "invalid_params"

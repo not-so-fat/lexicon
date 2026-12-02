@@ -281,11 +281,12 @@ Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git 
 
 ## Optional plugins
 
-The base setup needs only the engine, the vault, and QMD. Two optional ingestion plugins feed transcripts through the same capture contract. Both ship inside `lexicon-kb`, so enabling one only prepares its credentials:
+The base setup needs only the engine, the vault, and QMD. Three optional ingestion plugins feed transcripts through the same capture contract. All ship inside `lexicon-kb`, so enabling one only prepares its credentials (or, for audio, installs its processor):
 
 ```bash
 lexicon setup --with fireflies
 lexicon setup --with hidock
+lexicon setup --with audio
 ```
 
 Credentials live in `~/.config/lexicon/plugins/*.env`, never in the vault (the environment wins when both are set):
@@ -300,6 +301,12 @@ lexicon fireflies fetch-date 2026-03-10 --account personal
 
 ```bash
 lexicon hidock run
+```
+
+- [Audio transcription](plugins/audio.md), which turns a phone video or recording into a Manual transcript on a Mac or a headless box:
+
+```bash
+lexicon audio transcribe call.mp4 --title "Call with Acme" --area acme
 ```
 
 See the plugin pages for accounts, options, and the two-host HiDock flow.

@@ -201,3 +201,157 @@ def test_timestamp_normalizes_organizer_dates():
     assert hd.timestamp_for("2026/03/12") == "2026-03-12T00:00:00Z"
     assert hd.timestamp_for("") is None
     assert hd.timestamp_for("not a date") is None
+
+
+_STUB_PIPELINE = (
+    "import os\n"
+    "import re\n"
+    "import sys\n"
+    "\n"
+    "config = sys.argv[sys.argv.index('--config') + 1]\n"
+    "text = open(config, encoding='utf-8').read()\n"
+    "match = re.search(r'^\\s*dir:\\s*[\"\\']?(.*?)[\"\\']?\\s*$', text, re.M)\n"
+    "out = match.group(1)\n"
+    "os.makedirs(out, exist_ok=True)\n"
+    "open(os.path.join(out, 'stub-recording.md'), 'w', encoding='utf-8').write(\n"
+    "    '---\\nsignature: {signature}\\ntitle: {title}\\n'\n"
+    "    'date: 2026-03-13\\n---\\n\\nSpeaker 1: From the stub pipeline.\\n'\n"
+    ")\n"
+)
+
+_STUB_CONSOLE_SCRIPT = (
+    "#!/usr/bin/env python3\n"
+    "import os\n"
+    "import re\n"
+    "import sys\n"
+    "\n"
+    "config = sys.argv[sys.argv.index('--config') + 1]\n"
+    "text = open(config, encoding='utf-8').read()\n"
+    "match = re.search(r'^\\s*dir:\\s*[\"\\']?(.*?)[\"\\']?\\s*$', text, re.M)\n"
+    "out = match.group(1)\n"
+    "os.makedirs(out, exist_ok=True)\n"
+    "open(os.path.join(out, 'stub-recording.md'), 'w', encoding='utf-8').write(\n"
+    "    '---\\nsignature: sig-console-001\\ntitle: Console Run\\n'\n"
+    "    'date: 2026-03-13\\n---\\n\\nSpeaker 1: From the console script.\\n'\n"
+    ")\n"
+)
+
+
+def _write_stub_pipeline(path: Path, signature: str, title: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        _STUB_PIPELINE.format(signature=signature, title=title), encoding="utf-8"
+    )
+
+
+def _new_layout_organizer(tmp_path: Path) -> tuple[Path, Path]:
+    organizer = tmp_path / "hinotes_organizer"
+    _write_stub_pipeline(
+        organizer / "src" / "hinotes_organizer" / "pipeline.py",
+        "sig-new-layout-001",
+        "New Layout Run",
+    )
+    real_output = tmp_path / "real-output"
+    (organizer / "config.yaml").write_text(
+        f"output:\n  dir: {real_output}\n", encoding="utf-8"
+    )
+    return organizer, real_output
+
+
+def test_run_supports_new_organizer_layout(vault, tmp_path, capsys, monkeypatch):
+    organizer, real_output = _new_layout_organizer(tmp_path)
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
+
+    code = main(["--root", str(vault), "hidock", "run"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "created Sources/Transcripts/HiDock/sig-new-layout-001.md" in out
+    assert not real_output.exists()
+
+
+def test_run_prefers_legacy_pipeline(vault, tmp_path, capsys, monkeypatch):
+    organizer, _ = _new_layout_organizer(tmp_path)
+    _write_stub_pipeline(
+        organizer / "scripts" / "pipeline.py", "sig-legacy-001", "Legacy Run"
+    )
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
+
+    code = main(["--root", str(vault), "hidock", "run"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "created Sources/Transcripts/HiDock/sig-legacy-001.md" in out
+    assert "sig-new-layout-001" not in out
+
+
+def test_run_without_any_pipeline_fails(vault, tmp_path, capsys, monkeypatch):
+    import shutil
+
+    organizer = tmp_path / "hinotes_organizer"
+    organizer.mkdir()
+    (organizer / "config.yaml").write_text(
+        "output:\n  dir: /tmp/nowhere\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *a, **k: (
+            None
+            if name in ("hinotes-organize", "hinotes_organizer")
+            else real_which(name, *a, **k)
+        ),
+    )
+
+    code = main(["--root", str(vault), "hidock", "run"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "pipeline" in err
+    assert "HIDOCK_ORGANIZER_ROOT" in err
+
+
+def test_run_uses_console_script_when_no_checkout_pipeline(
+    vault, tmp_path, capsys, monkeypatch
+):
+    import os
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    script = fake_bin / "hinotes-organize"
+    script.write_text(_STUB_CONSOLE_SCRIPT, encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
+    organizer = tmp_path / "hinotes_organizer"
+    organizer.mkdir()
+    real_output = tmp_path / "real-output"
+    (organizer / "config.yaml").write_text(
+        f"output:\n  dir: {real_output}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
+
+    code = main(["--root", str(vault), "hidock", "run"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "created Sources/Transcripts/HiDock/sig-console-001.md" in out
+    assert not real_output.exists()
+
+
+def test_resolve_pipeline_entry_prefers_checkout_over_console(
+    tmp_path, monkeypatch
+):
+    import os
+
+    organizer, _ = _new_layout_organizer(tmp_path)
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    script = fake_bin / "hinotes-organize"
+    script.write_text(_STUB_CONSOLE_SCRIPT, encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    )
+
+    entry = hd.resolve_pipeline_entry(str(organizer))
+    assert entry is not None
+    assert entry[-1].endswith("src/hinotes_organizer/pipeline.py")
