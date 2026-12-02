@@ -34,6 +34,12 @@ def register(subparsers) -> None:
         choices=("fireflies", "hidock"), metavar="PLUGIN",
         help="Prepare an optional plugin (repeatable): fireflies, hidock.",
     )
+    parser.add_argument(
+        "--agent", dest="agents", action="append", default=None,
+        choices=("claude", "codex", "cursor"), metavar="AGENT",
+        help="Register the MCP server with an agent client "
+        "(repeatable): claude, codex, cursor.",
+    )
     parser.set_defaults(func=run)
 
 
@@ -48,6 +54,7 @@ def run(args) -> tuple[dict, int]:
         no_index=bool(getattr(args, "no_index", False)),
         dry_run=bool(getattr(args, "dry_run", False)),
         with_plugins=getattr(args, "with_plugins", None),
+        agents=getattr(args, "agents", None),
     )
     return result, 0 if result["ok"] else 1
 
@@ -76,5 +83,7 @@ def render(result: dict) -> str:
         lines.append("next:")
         lines.append("  lexicon doctor")
         lines.append('  lexicon search "..."')
-        lines.append(f'  claude mcp add lexicon -- lexicon --root "{root}" mcp')
+        lines.append(f'  lexicon setup --agent claude --path "{root}"')
+        lines.append(
+            f'  claude mcp add lexicon --scope user -- lexicon --root "{root}" mcp')
     return "\n".join(lines)

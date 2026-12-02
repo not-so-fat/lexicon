@@ -100,23 +100,28 @@ See [Updating](UPDATING.md) for the full upgrade notes, including the pre-rename
 
 ## Register the MCP server
 
-`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, and triage tools; approval stays on the owner-only CLI, so there are no approve or reject tools.
+`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, triage, and guide tools plus the workflow prompts; approval stays on the owner-only CLI, so there are no approve or reject tools.
 
-In Claude Code, register the server once:
+Register from setup (repeatable, idempotent, backs up before changing):
 
 ```bash
-claude mcp add lexicon -- lexicon --root "$HOME/vault" mcp
+lexicon setup --agent claude --path "$HOME/vault"
+lexicon setup --agent codex --agent cursor --path "$HOME/vault"
 ```
 
-In Codex, add a server entry to `~/.codex/config.toml`:
+Setup registers the user scope for Claude Code (`claude mcp add` with `--scope user`), `[mcp_servers.lexicon]` in `~/.codex/config.toml` for Codex, and the `lexicon` entry in `~/.cursor/mcp.json` for Cursor — each bound to the selected vault via `--root` argv. Existing servers and configuration are preserved, repeats are no-ops, and nothing is written into the vault. Without `--agent`, setup registers nothing. Like the Claude CLI, setup honors `CLAUDE_CONFIG_DIR`: when set, the Claude user config lives at `$CLAUDE_CONFIG_DIR/.claude.json` instead of `~/.claude.json`. An existing-but-different Claude entry is updated via `claude mcp remove` followed by `claude mcp add`.
+
+Manual equivalents (setup runs these shapes for you):
+
+```bash
+claude mcp add lexicon --scope user -- lexicon --root "$HOME/vault" mcp
+```
 
 ```toml
 [mcp_servers.lexicon]
 command = "lexicon"
 args = ["--root", "/path/to/vault", "mcp"]
 ```
-
-In Cursor, add a server entry to `.cursor/mcp.json` in the vault, or to the user-level MCP config:
 
 ```json
 {
@@ -130,6 +135,15 @@ In Cursor, add a server entry to `.cursor/mcp.json` in the vault, or to the user
 ```
 
 Any authorized agent can drive the same operations through the CLI without any of these harnesses.
+
+## Workflow guides
+
+Packaged workflows for agents ship inside the engine and are never copied into the vault. List them with `lexicon guide --list`; print one with `lexicon guide process_meeting` (also `triage_area` and `weekly_review`). The same texts are the MCP prompts and the `lexicon_guide` tool, so CLI and MCP agents follow the same steps: Fireflies/HiDock/manual meeting processing, per-area triage through submit and pending, and the weekly review over `Synthesis/Direction/` plus `Synthesis/Objectives.md`. Owner approval stays on the CLI — guides never approve or reject.
+
+```bash
+lexicon guide --list
+lexicon template --list
+```
 
 ## Capture a chat
 

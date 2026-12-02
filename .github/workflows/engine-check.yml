@@ -43,6 +43,9 @@ jobs:
           /tmp/lexicon-smoke/bin/pip install dist/*.whl
           VERSION="$(PYTHONPATH=src python -c 'import lexicon; print(lexicon.__version__)')"
           test "$(/tmp/lexicon-smoke/bin/lexicon --version)" = "lexicon $VERSION"
+          GUIDE_OUT="$(cd /tmp && /tmp/lexicon-smoke/bin/lexicon guide process_meeting)"
+          test -n "$GUIDE_OUT"
+          printf '%s\n' "$GUIDE_OUT" | grep -q '^# Process meetings$'
 
   qmd:
     runs-on: ubuntu-latest

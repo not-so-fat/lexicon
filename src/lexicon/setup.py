@@ -17,6 +17,7 @@ from pathlib import Path
 from lexicon import __version__
 from lexicon import deny_rules as deny_rules_mod
 from lexicon import index as index_mod
+from lexicon import mcp_clients as mcp_clients_mod
 from lexicon import obsidian_git
 from lexicon.commands import sync as sync_cmd
 from lexicon.config import MARKER_NAME
@@ -815,6 +816,86 @@ def _plugin_steps(
     return steps
 
 
+# MCP clients (--agent)
+
+
+def check_agent_client(
+    agent: str,
+    vault_root: str | Path | None,
+    dry_run: bool = False,
+) -> dict:
+    """Register the Lexicon MCP server with one agent client.
+
+    ``vault_root`` is the selected vault the server binds to via argv.
+    Without a vault the step fails without writing anything. Unknown
+    agents fail the same way unknown plugins do.
+    """
+    name = f"agent_{agent}"
+    if agent not in mcp_clients_mod.KNOWN_AGENTS:
+        return _step(
+            name, "fail", f"unknown agent: {agent}",
+            "lexicon setup --agent claude  # or: --agent codex --agent cursor",
+        )
+    if vault_root is None:
+        return _step(
+            name, "fail",
+            f"no vault; cannot register the {agent} MCP server",
+            SETUP_USAGE,
+        )
+    outcome = mcp_clients_mod.install_mcp_clients(
+        vault_root, [agent], dry_run=dry_run)
+    result = outcome["agents"][agent]
+    if not result.get("ok"):
+        return _step(name, "fail", str(result.get("detail", "failed")))
+    if result.get("changed"):
+        return _step(name, "changed", str(result.get("detail", "")))
+    return _step(name, "ok", str(result.get("detail", "")))
+
+
+def _agent_steps(
+    agents: list[str] | None,
+    vault_root: str | Path | None,
+    dry_run: bool = False,
+) -> list[dict]:
+    steps: list[dict] = []
+    seen: set[str] = set()
+    for name in agents or []:
+        if name in seen:
+            continue
+        seen.add(name)
+        steps.append(check_agent_client(name, vault_root, dry_run=dry_run))
+    return steps
+
+
+def _planned_agent_steps(
+    agents: list[str] | None, directory: Path
+) -> list[dict]:
+    """Report agent registrations for a planned dry-run clone."""
+    steps: list[dict] = []
+    seen: set[str] = set()
+    for name in agents or []:
+        if name in seen:
+            continue
+        seen.add(name)
+        if name not in mcp_clients_mod.KNOWN_AGENTS:
+            steps.append(
+                _step(
+                    f"agent_{name}", "fail", f"unknown agent: {name}",
+                    "lexicon setup --agent claude"
+                    "  # or: --agent codex --agent cursor",
+                )
+            )
+        else:
+            steps.append(
+                _step(
+                    f"agent_{name}", "changed",
+                    f"would register the {name} MCP server"
+                    f" for {directory} after cloning",
+                )
+            )
+    return steps
+
+
 # PATH
 
 
@@ -916,6 +997,7 @@ def run_setup(
     platform: str | None = None,
     lexicon_exe: str | None = None,
     with_plugins: list[str] | None = None,
+    agents: list[str] | None = None,
 ) -> dict:
     """Run every setup step in order and return the machine-readable report."""
     steps: list[dict] = []
@@ -954,6 +1036,7 @@ def run_setup(
                     vault_root=str(planned),
                 )
             )
+            steps.extend(_planned_agent_steps(agents, planned))
             steps.append(check_path(lexicon_exe=lexicon_exe))
             failed = any(step["status"] == "fail" for step in steps)
             return {
@@ -971,6 +1054,7 @@ def run_setup(
                 vault_root=path,
             )
         )
+        steps.extend(_agent_steps(agents, None, dry_run=dry_run))
         steps.append(check_path(lexicon_exe=lexicon_exe))
         failed = any(step["status"] == "fail" for step in steps)
         return {
@@ -1045,6 +1129,7 @@ def run_setup(
                 vault_root=str(vault.root),
             )
         )
+    steps.extend(_agent_steps(agents, str(vault.root), dry_run=dry_run))
     steps.append(check_path(lexicon_exe=lexicon_exe))
 
     failed = any(step["status"] == "fail" for step in steps)

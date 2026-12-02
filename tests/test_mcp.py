@@ -36,6 +36,13 @@ EXPECTED_TOOLS = (
     "lexicon_triage_pending",
     "lexicon_template_list",
     "lexicon_template_get",
+    "lexicon_guide",
+)
+
+EXPECTED_PROMPTS = (
+    "process_meeting",
+    "triage_area",
+    "weekly_review",
 )
 
 VOLATILE_KEYS = frozenset({
@@ -192,7 +199,7 @@ def _assert_parity(cli_result: dict, mcp_result: dict) -> None:
 # ------------------------------------------------------------- protocol ---
 
 
-def test_initialize_then_tools_list_returns_exactly_eleven(mcp_env: dict):
+def test_initialize_then_tools_list_returns_exactly_twelve(mcp_env: dict):
     root = mcp_env["tmp"] / "v"
     _init_vault(root)
     client = McpClient(root)
@@ -202,6 +209,7 @@ def test_initialize_then_tools_list_returns_exactly_eleven(mcp_env: dict):
         assert hello["serverInfo"] == {"name": "lexicon",
                                        "version": __version__}
         assert "tools" in hello["capabilities"]
+        assert "prompts" in hello["capabilities"]
         listed = client.request("tools/list")
         tools = listed["result"]["tools"]
         assert [tool["name"] for tool in tools] == list(EXPECTED_TOOLS)
@@ -1058,5 +1066,124 @@ def test_capture_meeting_merges_sections_via_mcp(mcp_env: dict):
         linted = client.call("lexicon_lint", {"paths": [path]})
         assert linted["isError"] is False
         assert linted["structuredContent"]["ok"] is True
+    finally:
+        client.close()
+
+
+# ------------------------------------------------ guides & prompts (NOT-732) ---
+
+
+def test_guide_tool_schema_lists_name_param(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        listed = client.request("tools/list")
+        tool = next(
+            entry for entry in listed["result"]["tools"]
+            if entry["name"] == "lexicon_guide"
+        )
+        assert tool["inputSchema"]["required"] == ["name"]
+        assert "name" in tool["inputSchema"]["properties"]
+    finally:
+        client.close()
+
+
+def test_parity_guide(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for name in EXPECTED_PROMPTS:
+            cli_result, code = run_cli(root, "guide", name)
+            assert code == 0
+            _assert_parity(cli_result, client.call(
+                "lexicon_guide", {"name": name}))
+    finally:
+        client.close()
+
+
+def test_guide_unknown_name_is_error(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        result = client.call("lexicon_guide", {"name": "nope"})
+        assert result["isError"] is True
+        error = result["structuredContent"]["error"]
+        assert error["code"] == "unknown_guide"
+        for name in EXPECTED_PROMPTS:
+            assert name in error["message"]
+        missing = client.call("lexicon_guide", {})
+        assert missing["isError"] is True
+        assert missing["structuredContent"]["error"]["code"] == \
+            "invalid_params"
+    finally:
+        client.close()
+
+
+def test_prompts_list_returns_three_guides(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        listed = client.request("prompts/list")
+        prompts = listed["result"]["prompts"]
+        assert [entry["name"] for entry in prompts] == list(EXPECTED_PROMPTS)
+        for entry in prompts:
+            assert {"name", "description", "arguments"} <= set(entry)
+            assert entry["description"].strip()
+            assert entry["arguments"] == []
+    finally:
+        client.close()
+
+
+def test_prompts_get_matches_cli_and_tool(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for name in EXPECTED_PROMPTS:
+            cli_result, code = run_cli(root, "guide", name)
+            assert code == 0
+            gotten = client.request("prompts/get", {"name": name})
+            assert "result" in gotten, gotten
+            payload = gotten["result"]
+            assert payload["description"].strip()
+            messages = payload["messages"]
+            assert len(messages) == 1
+            assert messages[0]["role"] == "user"
+            assert messages[0]["content"]["type"] == "text"
+            assert messages[0]["content"]["text"] == cli_result["text"]
+            tool = client.call("lexicon_guide", {"name": name})
+            assert tool["isError"] is False
+            assert tool["structuredContent"]["text"] == cli_result["text"]
+    finally:
+        client.close()
+
+
+def test_prompts_get_unknown_and_missing_are_errors(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    client = McpClient(root)
+    try:
+        client.initialize()
+        unknown = client.request("prompts/get", {"name": "nope"})
+        assert "error" in unknown, unknown
+        assert unknown["error"]["code"] == -32602
+        for name in EXPECTED_PROMPTS:
+            assert name in unknown["error"]["message"]
+        assert unknown["error"]["data"] == {"code": "unknown_guide"}
+        missing = client.request("prompts/get", {})
+        assert "error" in missing, missing
+        assert missing["error"]["code"] == -32602
+        bare = client.request("prompts/get")
+        assert "error" in bare, bare
+        assert bare["error"]["code"] == -32602
     finally:
         client.close()

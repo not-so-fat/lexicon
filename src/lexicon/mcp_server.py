@@ -21,6 +21,7 @@ from lexicon.commands import read as read_cmd
 from lexicon.commands import sync as sync_cmd
 from lexicon.commands.search import SCOPES
 from lexicon.errors import LexiconError
+from lexicon import guides as guides_mod
 from lexicon.lint import lint_paths
 from lexicon.note_templates import get_template, list_templates
 from lexicon.search import search_vault
@@ -171,6 +172,35 @@ def _tool_template_list(vault: Vault, args: dict) -> dict:
 def _tool_template_get(vault: Vault, args: dict) -> dict:
     kind = _need_str(args, "kind")
     return {"ok": True, "kind": kind, "text": get_template(kind)}
+
+
+def _tool_guide(vault: Vault, args: dict) -> dict:
+    name = _need_str(args, "name")
+    return {"ok": True, "name": name, "text": guides_mod.get_guide(name)}
+
+
+def list_prompts() -> list[dict]:
+    """Describe every packaged workflow guide as an MCP prompt."""
+    return [
+        {"name": entry["name"], "description": entry["description"],
+         "arguments": []}
+        for entry in guides_mod.list_guides()
+    ]
+
+
+def get_prompt(name: object) -> dict:
+    """Return one prompt payload, or raise ``LexiconError`` when unknown."""
+    if not isinstance(name, str) or not name:
+        raise LexiconError("invalid_params", "name must be a non-empty string")
+    text = guides_mod.get_guide(name)  # raises unknown_guide with valid names
+    entry = guides_mod.describe_guide(name)
+    return {
+        "description": entry["description"],
+        "messages": [
+            {"role": "user",
+             "content": {"type": "text", "text": text}},
+        ],
+    }
 
 
 TOOLS: list[dict] = [
@@ -342,6 +372,18 @@ TOOLS: list[dict] = [
             "required": ["kind"],
         },
     },
+    {
+        "name": "lexicon_guide",
+        "description": "Return one packaged workflow guide by name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string",
+                         "description": "Guide name (see prompts/list)."},
+            },
+            "required": ["name"],
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -356,6 +398,7 @@ TOOL_HANDLERS = {
     "lexicon_triage_pending": _tool_triage_pending,
     "lexicon_template_list": _tool_template_list,
     "lexicon_template_get": _tool_template_get,
+    "lexicon_guide": _tool_guide,
 }
 
 TOOL_NAMES = tuple(tool["name"] for tool in TOOLS)
@@ -420,12 +463,27 @@ def handle_message(vault: Vault, message: object) -> dict | None:
             "id": request_id,
             "result": {
                 "protocolVersion": negotiate_protocol_version(requested),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "prompts": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": request_id,
+                "result": {"prompts": list_prompts()}}
+    if method == "prompts/get":
+        try:
+            payload = get_prompt(params.get("name"))
+        except LexiconError as exc:
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "error": {"code": -32602, "message": exc.message,
+                              "data": {"code": exc.code}}}
+        except Exception as exc:  # never break the stream on a bug
+            log(f"prompt get failed: {exc}\n{traceback.format_exc()}")
+            return {"jsonrpc": "2.0", "id": request_id,
+                    "error": {"code": -32603, "message": "Internal error"}}
+        return {"jsonrpc": "2.0", "id": request_id, "result": payload}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": request_id,
                 "result": {"tools": TOOLS}}

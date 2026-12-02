@@ -19,6 +19,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sources/Clippings/`, deduplicate by content hash under the vault
   write lock, and commit/sync like other captures. See
   `docs/CAPTURE.md` for the exact CLI and MCP inputs.
+- Packaged workflow guides (`process_meeting`, `triage_area`,
+  `weekly_review`) served by the engine through `lexicon guide`,
+  the `lexicon_guide` MCP tool, and MCP prompts (`prompts/list` /
+  `prompts/get`); included in the wheel and never copied into the
+  vault. The guides synthesize the Fireflies/HiDock/manual meeting
+  flow, per-area triage via submit/pending, and the weekly review
+  over `Synthesis/Direction/` plus `Synthesis/Objectives.md`, with
+  owner-only approval boundaries.
+- Register the local MCP server from setup with
+  `lexicon setup --agent claude|codex|cursor` (repeatable): Claude
+  Code user scope via `claude mcp add`, Codex
+  `[mcp_servers.lexicon]` in `~/.codex/config.toml`, and Cursor
+  `~/.cursor/mcp.json`, each bound to the selected vault via
+  `--root` argv. Existing servers/configuration are preserved,
+  backups precede changes, repeats are no-ops, and nothing is
+  written into the vault. Without `--agent`, setup registers
+  nothing.
 
 ## [0.1.0] - 2026-12-01
 
