@@ -21,7 +21,8 @@ brew install git node@22
 On Debian/Ubuntu:
 
 ```bash
-sudo apt-get install -y git nodejs  # need Node 22; use NodeSource if your release ships an older Node
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y git nodejs
 ```
 
 `lexicon setup` checks these prerequisites and prints the fix when one is missing.
@@ -300,7 +301,14 @@ The default search mode is BM25 keyword retrieval over per-tier QMD collections,
 
 ## Appendix: manual install
 
-If you cannot pipe the installer to `sh`, do by hand what the one-liner automates. Install the [Requirements](#requirements) above, then the pinned QMD search backend:
+If you cannot pipe the installer to `sh`, do by hand what the one-liner automates. Install the [Requirements](#requirements) above, then install uv itself — the Requirements rely on the one-liner to fetch it, which this path skips — without piping to `sh`:
+
+```bash
+brew install uv   # macOS
+pipx install uv   # Linux with pipx (or `pip install --user uv`)
+```
+
+Then install the pinned QMD search backend:
 
 ```bash
 npm install -g @tobilu/qmd@2.9.0
