@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   template and organizer report. Plugin docs moved from `plugins/` to
   `docs/plugins/`.
 
+### Changed
+
+- Rewrote the user docs around the one-liner as the primary install path:
+  `docs/SETUP.md` leads with `install.sh` → `lexicon setup`, upgrading is
+  re-running the one-liner, health is `lexicon doctor`, and the old manual
+  steps survive only as an appendix; `docs/UPDATING.md` and `README.md`
+  updated to match.
+
 ## [0.1.0] - 2026-12-01
 
 First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
