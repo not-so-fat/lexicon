@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 
 from lexicon.capture import formats
+from lexicon.capture.areas import validate_area
 from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
 from lexicon.capture.sanitize import (
     compile_redactions,
@@ -14,7 +16,19 @@ from lexicon.capture.sanitize import (
     normalize_text,
     redact_text,
 )
-from lexicon.capture.store import parse_frontmatter, quote, render_chat_body, render_note
+from lexicon.capture.store import (
+    hash_simple_note,
+    note_dir,
+    parse_frontmatter,
+    quote,
+    render_chat_body,
+    render_note,
+    render_simple_note,
+    scan_simple_existing,
+    slugify_title,
+    unique_filename,
+    validate_simple_frontmatter,
+)
 from lexicon.capture.store import safe_id as _safe_id
 from lexicon.capture.store import scan_existing, tier_dir, transcript_dir
 from lexicon.errors import LexiconError
@@ -25,6 +39,7 @@ __all__ = [
     "AUTO_FORMATS",
     "FORMATS",
     "ORIGIN_RE",
+    "SIMPLE_KINDS",
     "capture",
     "parse_frontmatter",
     "quote",
@@ -48,6 +63,11 @@ AUTO_FORMATS = {
     "cursor-cli": "cursor-stream-json",
     "cursor-ide": "cursor-markdown",
 }
+
+#: Plain-text note kinds: template-filled, area-registered, origin-optional.
+SIMPLE_KINDS = ("meeting", "idea", "clipping")
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def safe_id(stable_id: str) -> str:
@@ -73,11 +93,177 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _one_line(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _resolve_simple_date(
+    kind: str, date: str | None, captured: str
+) -> str:
+    if date is None:
+        return captured[:10]
+    candidate = date.strip()
+    if not _DATE_RE.match(candidate):
+        raise LexiconError(
+            "invalid_params", f"invalid date: {date!r} (want YYYY-MM-DD)"
+        )
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        raise LexiconError(
+            "invalid_params", f"invalid date: {date!r} (want YYYY-MM-DD)"
+        ) from None
+    return candidate
+
+
+def _capture_simple(
+    vault: Vault,
+    *,
+    kind: str,
+    origin: str | None,
+    raw: str,
+    fmt: str,
+    stable_id_override: str | None,
+    area: str | None,
+    title: str | None,
+    redact: list[str] | None,
+    now: str | None,
+    account: str | None,
+    source: str | None,
+    url: str | None,
+    date: str | None,
+) -> dict:
+    """Capture a meeting, idea, or clipping note.
+
+    The input is plain text or Markdown. ``--title`` and a registered
+    ``--area`` are required; ``--origin`` is optional. The matching
+    packaged template is filled, required frontmatter and area membership
+    are validated before any mutation, and repeating unchanged content
+    returns the existing path instead of writing.
+    """
+    if account is not None:
+        raise LexiconError(
+            "invalid_params", "--account only supports --kind transcript"
+        )
+    if fmt not in FORMATS:
+        raise LexiconError("invalid_format", f"unknown format: {fmt}")
+    if origin is None or (isinstance(origin, str) and not origin.strip()):
+        final_origin = None
+    elif not ORIGIN_RE.fullmatch(origin):
+        raise LexiconError("invalid_origin", f"invalid origin: {origin!r}")
+    else:
+        final_origin = origin
+
+    final_title = _one_line(title) if isinstance(title, str) else ""
+    if not final_title:
+        raise LexiconError(
+            "invalid_params", f"--title is required for --kind {kind}"
+        )
+    if area is None or not (isinstance(area, str) and area.strip()):
+        raise LexiconError(
+            "invalid_params", f"--area is required for --kind {kind}"
+        )
+    final_area = validate_area(vault, area)
+
+    final_source = _one_line(source) if isinstance(source, str) else ""
+    final_url = _one_line(url) if isinstance(url, str) else ""
+    if kind != "clipping" and (final_source or final_url):
+        raise LexiconError(
+            "invalid_params", "--source/--url only support --kind clipping"
+        )
+
+    extra = compile_redactions(redact)
+    body_text = redact_text(normalize_text(raw), extra)
+    if body_text.strip() == "":
+        raise LexiconError("invalid_record", f"{kind} input is empty")
+
+    captured = now or _utc_now_iso()
+    final_date = _resolve_simple_date(kind, date, captured)
+    content_sha256 = hash_simple_note(
+        kind,
+        final_title,
+        final_area,
+        body_text,
+        final_source or None,
+        final_url or None,
+    )
+
+    if stable_id_override is not None:
+        stem_input = stable_id_override.strip()
+        if not stem_input:
+            raise LexiconError("invalid_record", "--id must be non-empty")
+        base = _safe_id(stem_input)
+        stable_id = stem_input
+    else:
+        base = f"{final_date}-{slugify_title(final_title)}"
+        stable_id = base
+
+    dir_rel = note_dir(kind, final_area)
+    note = render_simple_note(
+        kind=kind,
+        title=final_title,
+        date=final_date,
+        area=final_area,
+        body=body_text,
+        content_sha256=content_sha256,
+        captured=captured,
+        origin=final_origin,
+        source=final_source or None,
+        url=final_url or None,
+    )
+    validate_simple_frontmatter(note, kind)
+
+    # Scan, dedupe decision, filename allocation, and write all happen
+    # inside one serialized write session so concurrent captures cannot
+    # pick the same destination or lose a note.
+    with write_session(
+        vault, f"capture {kind} {final_area} {final_title[:60]}"
+    ) as session:
+        existing = scan_simple_existing(vault, dir_rel)
+        hit = None
+        for item in existing:
+            if item["content_sha256"] == content_sha256:
+                hit = item
+                break
+        rel = None
+        if hit is None:
+            filename = unique_filename(vault, dir_rel, base)
+            rel = f"{dir_rel}/{filename}"
+            session.write_text(rel, note)
+    assert session.result is not None
+    if hit is not None:
+        return {
+            "ok": True,
+            "path": hit["rel"],
+            "created": False,
+            "revision": 1,
+            "revision_of": None,
+            "origin": final_origin,
+            "stable_id": stable_id,
+            "content_sha256": content_sha256,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }
+    assert rel is not None
+    return {
+        "ok": True,
+        "path": rel,
+        "created": True,
+        "revision": 1,
+        "revision_of": None,
+        "origin": final_origin,
+        "stable_id": stable_id,
+        "content_sha256": content_sha256,
+        "sync": session.result["sync"],
+        "index": session.result["index"],
+    }
+
+
 def capture(
     vault: Vault,
     *,
     kind: str,
-    origin: str,
+    origin: str | None = None,
     raw: str,
     fmt: str = "auto",
     stable_id_override: str | None = None,
@@ -86,10 +272,39 @@ def capture(
     redact: list[str] | None = None,
     now: str | None = None,
     account: str | None = None,
+    source: str | None = None,
+    url: str | None = None,
+    date: str | None = None,
 ) -> dict:
     """Capture an export into the vault, deduplicating by content hash."""
+    if kind in SIMPLE_KINDS:
+        return _capture_simple(
+            vault,
+            kind=kind,
+            origin=origin,
+            raw=raw,
+            fmt=fmt,
+            stable_id_override=stable_id_override,
+            area=area,
+            title=title,
+            redact=redact,
+            now=now,
+            account=account,
+            source=source,
+            url=url,
+            date=date,
+        )
     if kind not in ("chat", "transcript"):
         raise LexiconError("invalid_kind", f"unknown kind: {kind}")
+    if source is not None or url is not None or date is not None:
+        raise LexiconError(
+            "invalid_params",
+            "--source/--url/--date only support --kind meeting|idea|clipping",
+        )
+    if origin is None:
+        raise LexiconError(
+            "invalid_params", "--origin is required for --kind chat|transcript"
+        )
     if not ORIGIN_RE.fullmatch(origin):
         raise LexiconError("invalid_origin", f"invalid origin: {origin!r}")
     if account is not None:

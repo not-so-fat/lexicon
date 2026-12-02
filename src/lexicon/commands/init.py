@@ -29,6 +29,7 @@ TEMPLATE_FILES = {
     "evidence_README.md": "Evidence/README.md",
     "synthesis_README.md": "Synthesis/README.md",
     "metadata_README.md": "Metadata/README.md",
+    "area_registry.md": "Metadata/area_registry.md",
     "objectives.md": "Synthesis/Objectives.md",
 }
 

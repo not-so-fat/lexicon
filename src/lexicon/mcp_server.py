@@ -90,7 +90,11 @@ def _tool_read(vault: Vault, args: dict) -> dict:
 
 def _tool_capture(vault: Vault, args: dict) -> dict:
     kind = _need_str(args, "kind")
-    origin = _need_str(args, "origin")
+    if kind in ("chat", "transcript"):
+        # Chat/transcript callers keep their contract: origin required.
+        origin: str | None = _need_str(args, "origin")
+    else:
+        origin = _opt_str(args, "origin")
     raw = args.get("input")
     if not isinstance(raw, str):
         raise LexiconError("invalid_params", "input must be inline export text")
@@ -116,6 +120,9 @@ def _tool_capture(vault: Vault, args: dict) -> dict:
         title=_opt_str(args, "title"),
         redact=redact,
         account=_opt_str(args, "account"),
+        source=_opt_str(args, "source"),
+        url=_opt_str(args, "url"),
+        date=_opt_str(args, "date"),
     )
 
 
@@ -200,31 +207,54 @@ TOOLS: list[dict] = [
     },
     {
         "name": "lexicon_capture",
-        "description": "Validate and store a chat or transcript record.",
+        "description": "Validate and store a chat, transcript, meeting, "
+                       "idea, or clipping record.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["chat", "transcript"]},
+                "kind": {"type": "string", "enum": [
+                    "chat", "transcript", "meeting", "idea", "clipping"]},
                 "origin": {"type": "string",
-                           "description": "Source namespace (e.g. claude-code)."},
+                           "description": "Source namespace "
+                           "(required for chat/transcript; optional for "
+                           "meeting/idea/clipping)."},
                 "input": {"type": "string",
                           "description": "Inline export text to capture."},
                 "format": {"type": "string", "enum": list(FORMATS),
                            "description": "Export format (default: auto)."},
                 "id": {"type": "string",
-                       "description": "Stable ID override."},
-                "area": {"type": "string", "description": "Area hint."},
-                "title": {"type": "string", "description": "Note title."},
+                       "description": "Stable ID override (chat/transcript) "
+                       "or filename stem (meeting/idea/clipping)."},
+                "area": {"type": "string",
+                         "description": "Area hint (chat/transcript) or "
+                         "registered area, required "
+                         "(meeting/idea/clipping)."},
+                "title": {"type": "string",
+                          "description": "Note title (required for "
+                          "meeting/idea/clipping)."},
                 "account": {
                     "type": "string",
                     "description": "Transcript account subfolder (transcripts only).",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Clipping source name (clipping only).",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Clipping URL (clipping only).",
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Note date YYYY-MM-DD (meeting/idea/clipping; "
+                    "default: today UTC).",
                 },
                 "redact": {
                     "type": "array", "items": {"type": "string"},
                     "description": "Extra redaction patterns.",
                 },
             },
-            "required": ["kind", "origin", "input"],
+            "required": ["kind", "input"],
         },
     },
     {
