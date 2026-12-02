@@ -7,24 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Fireflies and HiDock ingestion plugins ship inside `lexicon-kb` as
-  `lexicon fireflies fetch-date|fetch` and
-  `lexicon hidock export|capture-dir|run` (stdlib only; the Fireflies
-  client now uses `urllib.request` instead of `requests`), with
-  `lexicon setup --with fireflies|hidock` preparing the credential
-  template and organizer report. Plugin docs moved from `plugins/` to
-  `docs/plugins/`.
-
-### Changed
-
-- Rewrote the user docs around the one-liner as the primary install path:
-  `docs/SETUP.md` leads with `install.sh` → `lexicon setup`, upgrading is
-  re-running the one-liner, health is `lexicon doctor`, and the old manual
-  steps survive only as an appendix; `docs/UPDATING.md` and `README.md`
-  updated to match.
-
 ## [0.1.0] - 2026-12-01
 
 First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
@@ -54,3 +36,18 @@ version `0.1.0`, `lexicon --version`, and a tag-triggered release pipeline.
   evidence-log handling, and warnings for engine artefacts inside a vault.
 - Packaged note templates (`lexicon template`, seven kinds) served by the
   engine and never copied into the vault.
+- Fireflies and HiDock ingestion plugins ship inside `lexicon-kb` as
+  `lexicon fireflies fetch-date|fetch` and
+  `lexicon hidock export|capture-dir|run` (stdlib only; the Fireflies
+  client now uses `urllib.request` instead of `requests`), with
+  `lexicon setup --with fireflies|hidock` preparing the credential
+  template and organizer report. Plugin docs moved from `plugins/` to
+  `docs/plugins/`.
+
+### Changed
+
+- Rewrote the user docs around the one-liner as the primary install path:
+  `docs/SETUP.md` leads with `install.sh` → `lexicon setup`, upgrading is
+  re-running the one-liner, health is `lexicon doctor`, and the old manual
+  steps survive only as an appendix; `docs/UPDATING.md` and `README.md`
+  updated to match.
