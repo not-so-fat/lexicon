@@ -27,6 +27,11 @@ def _read(vault, rel, capsys) -> tuple[int, dict]:
     return code, json.loads(capsys.readouterr().out)
 
 
+def _lint(vault, rel, capsys) -> tuple[int, dict]:
+    code = main(["--root", str(vault), "--json", "lint", rel])
+    return code, json.loads(capsys.readouterr().out)
+
+
 CASES = [
     {
         "id": "claude-jsonl",
@@ -1198,3 +1203,201 @@ def test_simple_capture_commits_and_syncs_all_kinds(
     )
     assert proc.returncode == 0, proc.stderr
     assert "Followup body." in proc.stdout
+
+
+MEETING_TEMPLATE_HEADINGS = (
+    "# Context",
+    "# Atmosphere",
+    "# Summary (factual)",
+    "# Decisions",
+    "# Action Items",
+    "# Unresolved Points",
+    "# Signals (neutral)",
+    "# Transcript Link",
+    "# AI Evaluation (for the user)",
+    "# Distilled",
+)
+
+MEETING_PLACEHOLDERS = (
+    "Brief notes on tone",
+    "What the user did well",
+    "What they could improve",
+    "One concrete experiment",
+    "- Goal:",
+    "- Background:",
+)
+
+
+def _heading_lines(body: str) -> list[str]:
+    return [line.strip() for line in body.splitlines()]
+
+
+def _section_between(body: str, heading: str, next_heading: str | None) -> str:
+    start = body.index(heading) + len(heading)
+    end = body.index(next_heading, start) if next_heading else len(body)
+    return body[start:end]
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_lints_clean(vault, capsys, tmp_path, case):
+    """Each new kind captures through the CLI and lints clean."""
+    _write_registry(vault, ["acme"])
+    args = _simple_args(
+        tmp_path, case, f"Lintable {case['kind']}", f"{case['kind']} body.\n"
+    )
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["created"] is True
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+    assert linted["errors"] == []
+    assert linted["checked"] == 1
+
+
+def test_meeting_capture_merges_sections_without_duplicates(
+    vault, capsys, tmp_path
+):
+    _write_registry(vault, ["acme"])
+    structured = (
+        "Intro line before any heading.\n"
+        "\n"
+        "# Context\n"
+        "Pilot kickoff with acme.\n"
+        "\n"
+        "## Summary\n"
+        "We agreed to start Monday.\n"
+        "\n"
+        "# Decisions\n"
+        "- Start Monday\n"
+        "\n"
+        "# Action Items\n"
+        "- Alice ships notes\n"
+    )
+    input_path = _write_text_input(tmp_path, "structured.md", structured)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Structured Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # Every template heading appears exactly once: no duplicated sections.
+    for heading in MEETING_TEMPLATE_HEADINGS:
+        assert lines.count(heading) == 1, heading
+
+    # Supplied content merged into its section, in template order.
+    context = _section_between(body, "# Context", "# Atmosphere")
+    assert "Pilot kickoff with acme." in context
+    assert "(None)" not in context
+    summary = _section_between(body, "# Summary (factual)", "# Decisions")
+    assert "Intro line before any heading." in summary
+    assert "We agreed to start Monday." in summary
+    assert summary.index("Intro line before any heading.") < summary.index(
+        "We agreed to start Monday."
+    )
+    assert "(None)" not in summary
+    decisions = _section_between(body, "# Decisions", "# Action Items")
+    assert "- Start Monday" in decisions
+    assert "(None)" not in decisions
+    actions = _section_between(body, "# Action Items", "# Unresolved Points")
+    assert "- Alice ships notes" in actions
+    assert "(None)" not in actions
+
+    # Empty sections stay neutral; instructional prompts never ship.
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body
+    atmosphere = _section_between(body, "# Atmosphere", "# Summary (factual)")
+    assert atmosphere.strip() == "- (None)"
+    ai_eval = _section_between(
+        body, "# AI Evaluation (for the user)", "# Distilled"
+    )
+    assert ai_eval.strip() == "- (None)"
+
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+
+
+def test_meeting_capture_unstructured_goes_to_summary(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(
+        tmp_path, "plain.md", "Discussed the pilot rollout.\n"
+    )
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Plain Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+    for heading in MEETING_TEMPLATE_HEADINGS:
+        assert lines.count(heading) == 1, heading
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body
+
+    # Unstructured input lives inside Summary, not before Context.
+    assert body.index("# Context") < body.index("# Summary (factual)")
+    assert body.index("# Summary (factual)") < body.index(
+        "Discussed the pilot rollout."
+    ) < body.index("# Decisions")
+    assert body.index("Discussed the pilot rollout.") > body.index("# Context")
+
+    code, linted = _lint(vault, result["path"], capsys=capsys)
+    assert code == 0, linted
+    assert linted["ok"] is True
+
+
+def test_meeting_capture_stray_title_dedupes_and_extras_append(
+    vault, capsys, tmp_path
+):
+    _write_registry(vault, ["acme"])
+    raw = (
+        "# Plain Sync\n"
+        "\n"
+        "Hallway note.\n"
+        "\n"
+        "# Context\n"
+        "First context.\n"
+        "\n"
+        "# Context\n"
+        "Second context.\n"
+        "\n"
+        "# Risks\n"
+        "Risk body.\n"
+    )
+    input_path = _write_text_input(tmp_path, "stray.md", raw)
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Plain Sync", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    body = text.split("---", 2)[2]
+    lines = _heading_lines(body)
+
+    # The stray H1 title drops its heading; only the note title remains.
+    assert lines.count("# Plain Sync") == 1
+    # Duplicate Context sections merge under one heading.
+    assert lines.count("# Context") == 1
+    context = _section_between(body, "# Context", "# Atmosphere")
+    assert "First context." in context
+    assert "Second context." in context
+    # The stray title body becomes unstructured Summary input.
+    summary = _section_between(body, "# Summary (factual)", "# Decisions")
+    assert "Hallway note." in summary
+    # Unrecognized sections after the first recognized one are preserved.
+    assert lines.count("# Risks") == 1
+    assert "Risk body." in body
+    assert body.index("# Distilled") < body.index("# Risks")
+    for placeholder in MEETING_PLACEHOLDERS:
+        assert placeholder not in body

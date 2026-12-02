@@ -906,3 +906,93 @@ def test_parity_capture_simple_kinds(mcp_env: dict):
                 "title": f"Parity {kind}", "area": "acme", **extra}))
         finally:
             client.close()
+
+
+def test_capture_simple_kinds_lint_clean_via_mcp(mcp_env: dict):
+    """Each new kind captures through MCP and lints clean."""
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind, _area_dir, extra in _SIMPLE_CASES:
+            if kind == "meeting":
+                content = (
+                    "# Context\nPilot kickoff.\n\n"
+                    "# Decisions\n- Start Monday\n"
+                )
+            else:
+                content = f"{kind} MCP lint body.\n"
+            captured = client.call("lexicon_capture", {
+                "kind": kind, "input": content,
+                "title": f"{kind} lint note", "area": "acme", **extra})
+            assert captured["isError"] is False, kind
+            path = captured["structuredContent"]["path"]
+            linted = client.call("lexicon_lint", {"paths": [path]})
+            assert linted["isError"] is False, kind
+            payload = linted["structuredContent"]
+            assert payload["ok"] is True, payload
+            assert payload["errors"] == []
+            assert payload["checked"] == 1
+    finally:
+        client.close()
+
+
+def test_capture_meeting_merges_sections_via_mcp(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        captured = client.call("lexicon_capture", {
+            "kind": "meeting",
+            "input": (
+                "# Context\nPilot kickoff.\n\n"
+                "## Summary\nAgreed Monday.\n\n"
+                "# Decisions\n- Start Monday\n\n"
+                "# Action Items\n- Alice ships notes\n"
+            ),
+            "title": "MCP Structured",
+            "area": "acme",
+        })
+        assert captured["isError"] is False
+        path = captured["structuredContent"]["path"]
+        read_back = client.call("lexicon_read", {"path": path})
+        assert read_back["isError"] is False
+        body = read_back["structuredContent"]["content"].split("---", 2)[2]
+        lines = [line.strip() for line in body.splitlines()]
+        for heading in (
+            "# Context",
+            "# Atmosphere",
+            "# Summary (factual)",
+            "# Decisions",
+            "# Action Items",
+            "# Unresolved Points",
+            "# Signals (neutral)",
+            "# Transcript Link",
+            "# AI Evaluation (for the user)",
+            "# Distilled",
+        ):
+            assert lines.count(heading) == 1, heading
+        for placeholder in (
+            "Brief notes on tone",
+            "What the user did well",
+            "What they could improve",
+            "One concrete experiment",
+            "- Goal:",
+            "- Background:",
+        ):
+            assert placeholder not in body
+        assert "Pilot kickoff." in body
+        assert "Agreed Monday." in body
+        summary_at = body.index("# Summary (factual)")
+        assert summary_at < body.index("Agreed Monday.") < body.index(
+            "# Decisions"
+        )
+        linted = client.call("lexicon_lint", {"paths": [path]})
+        assert linted["isError"] is False
+        assert linted["structuredContent"]["ok"] is True
+    finally:
+        client.close()

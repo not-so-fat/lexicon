@@ -211,16 +211,178 @@ def _template_body(kind: str) -> str:
     return "".join(lines)
 
 
+_MEETING_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MEETING_TEMPLATE_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
+_MEETING_PAREN_RE = re.compile(r"\s*\(.*?\)")
+_MEETING_NEUTRAL_DEFAULTS = frozenset({"- (None)", "(Triage distills this later)"})
+
+
+def _normalize_meeting_heading(name: str) -> str:
+    """Canonical key for matching input sections to template sections.
+
+    Case-insensitive; parenthetical qualifiers (``(factual)``), extra
+    whitespace, and a trailing colon are ignored so ``Summary``,
+    ``summary (factual)``, and ``## Summary:`` all match the template's
+    ``Summary (factual)`` section.
+    """
+    base = _MEETING_PAREN_RE.sub("", name).strip()
+    base = base.rstrip(":").strip()
+    return re.sub(r"\s+", " ", base).lower()
+
+
+def _parse_template_meeting_sections(template_body: str) -> list[tuple[str, str]]:
+    """Split the packaged meeting template into ``(heading, default)`` pairs."""
+    sections: list[tuple[str, str]] = []
+    current: str | None = None
+    lines: list[str] = []
+    for line in template_body.splitlines():
+        match = _MEETING_TEMPLATE_HEADING_RE.match(line)
+        if match:
+            if current is not None:
+                sections.append((current, "\n".join(lines).strip()))
+            current = match.group(1).strip()
+            lines = []
+        elif current is not None:
+            lines.append(line)
+    if current is not None:
+        sections.append((current, "\n".join(lines).strip()))
+    return sections
+
+
+def _parse_meeting_input(body: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split meeting input into a preamble plus ``(heading, content)`` pairs.
+
+    Headings at any level (``#`` through ``######``) start a section; text
+    before the first heading is the preamble.
+    """
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, str]] = []
+    current: str | None = None
+    current_lines: list[str] = []
+    in_section = False
+    for line in body.splitlines():
+        match = _MEETING_HEADING_RE.match(line)
+        if match:
+            if in_section and current is not None:
+                sections.append((current, "\n".join(current_lines).strip()))
+                current_lines = []
+            in_section = True
+            current = match.group(2).strip()
+        elif in_section:
+            current_lines.append(line)
+        else:
+            preamble_lines.append(line)
+    if in_section and current is not None:
+        sections.append((current, "\n".join(current_lines).strip()))
+    return "\n".join(preamble_lines).strip(), sections
+
+
+def _neutral_meeting_default(default: str) -> str:
+    """Neutral content for a meeting section with no supplied input.
+
+    The packaged template's instructional prompts (Atmosphere guidance, AI
+    Evaluation bullets, ``Goal:``/``Background:`` scaffolding, empty bullets)
+    must never ship as captured content, so anything that is not already the
+    neutral ``- (None)`` marker or the triage ``Distilled`` marker collapses
+    to ``- (None)``.
+    """
+    stripped = default.strip()
+    if stripped in _MEETING_NEUTRAL_DEFAULTS:
+        return stripped
+    return "- (None)"
+
+
+def _render_meeting_body(title: str, body: str, template: str) -> str:
+    """Merge meeting input into the packaged template's sections.
+
+    Recognized Markdown sections replace the matching template section;
+    unstructured text (the preamble, plus any unrecognized heading bodies
+    before the first recognized section) lands in ``Summary (factual)``;
+    unrecognized sections after the first recognized one are appended
+    verbatim so no input is lost. Every template heading appears exactly
+    once.
+    """
+    tmpl_sections = _parse_template_meeting_sections(template)
+    if not tmpl_sections:
+        return f"# {title}\n\n{body.strip()}\n"
+    tmpl_keys = {
+        _normalize_meeting_heading(heading) for heading, _ in tmpl_sections
+    }
+    summary_key = _normalize_meeting_heading("Summary (factual)")
+    preamble, input_sections = _parse_meeting_input(body)
+
+    first_recognized: int | None = None
+    for index, (heading, _content) in enumerate(input_sections):
+        if _normalize_meeting_heading(heading) in tmpl_keys:
+            first_recognized = index
+            break
+
+    preamble_parts = [preamble] if preamble.strip() else []
+    recognized: dict[str, list[str]] = {}
+    extras: dict[str, tuple[str, list[str]]] = {}
+    extras_order: list[str] = []
+    for index, (heading, content) in enumerate(input_sections):
+        key = _normalize_meeting_heading(heading)
+        if key in tmpl_keys:
+            recognized.setdefault(key, []).append(content)
+        elif first_recognized is None or index < first_recognized:
+            # Before any recognized section: a stray H1 title or note —
+            # drop the heading line and keep its body as unstructured input.
+            if content.strip():
+                preamble_parts.append(content.strip())
+        else:
+            if key not in extras:
+                extras[key] = (heading, [])
+                extras_order.append(key)
+            if content.strip():
+                extras[key][1].append(content.strip())
+    preamble_combined = "\n\n".join(
+        part for part in preamble_parts if part.strip()
+    ).strip()
+
+    out: list[str] = [f"# {title}", ""]
+    for heading, default in tmpl_sections:
+        key = _normalize_meeting_heading(heading)
+        if key == summary_key:
+            parts: list[str] = []
+            if preamble_combined:
+                parts.append(preamble_combined)
+            for part in recognized.get(key, []):
+                if part.strip():
+                    parts.append(part.strip())
+            content = "\n\n".join(parts) if parts else _neutral_meeting_default(
+                default
+            )
+        elif key in recognized:
+            combined = "\n\n".join(
+                part.strip() for part in recognized[key] if part.strip()
+            ).strip()
+            content = combined if combined else _neutral_meeting_default(default)
+        else:
+            content = _neutral_meeting_default(default)
+        out.append(f"# {heading}")
+        out.append(content)
+        out.append("")
+    for key in extras_order:
+        original, parts = extras[key]
+        combined = "\n\n".join(parts).strip()
+        out.append(f"# {original}")
+        out.append(combined if combined else "- (None)")
+        out.append("")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
 def render_simple_body(kind: str, title: str, body: str) -> str:
     """Fill the packaged template body with the title and input text.
 
     Ideas and clippings replace the ``# Title`` heading and the placeholder
-    HTML comment; meetings keep every template section verbatim under the
-    title and notes.
+    HTML comment; meetings merge supplied Markdown sections into the
+    matching template sections and place unstructured text in
+    ``Summary (factual)``.
     """
     template = _template_body(kind).lstrip("\n")
     if kind == "meeting":
-        return f"# {title}\n\n{body}\n\n" + template
+        return _render_meeting_body(title, body.strip(), template)
     out = template.replace("# Title", f"# {title}", 1)
     replaced, count = re.subn(r"<!--.*?-->", lambda _m: body, out, flags=re.DOTALL)
     if count:

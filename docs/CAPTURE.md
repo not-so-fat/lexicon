@@ -8,7 +8,7 @@ Markdown and fill the matching packaged template
 
 ## Meetings, ideas, clippings
 
-CLI:
+### CLI inputs (exact)
 
 ```bash
 lexicon capture --kind meeting --input notes.md --title "Q3 sync" --area acme
@@ -17,13 +17,188 @@ lexicon capture --kind clipping --input page.md --title "Cool tool" --area acme 
   --source "Example" --url "https://example.com/x"
 ```
 
-MCP `lexicon_capture` params: `kind`, `input` (inline text), `title`,
-`area`, plus `source`/`url` for clippings. `origin` is optional for
-these three kinds (`--origin` on the CLI); `--date YYYY-MM-DD`
-overrides the note date (default: today UTC), and `--id` overrides the
-filename stem.
+| Flag | Required | Kinds | Shape |
+| --- | --- | --- | --- |
+| `--kind` | yes | `meeting`\|`idea`\|`clipping` | literal |
+| `--input` | yes | all three | file path, or `-` for stdin |
+| `--title` | yes | all three | one-line string; becomes `# <title>` and `title:` |
+| `--area` | yes | all three | registered slug from `Metadata/area_registry.md` |
+| `--source` | no | clipping only | one-line string → `source:` frontmatter |
+| `--url` | no | clipping only | one-line string → `url:` frontmatter |
+| `--origin` | no | all three | slug `[A-Za-z0-9][A-Za-z0-9._-]*`, or omit |
+| `--date` | no | all three | `YYYY-MM-DD` (default: today UTC) |
+| `--id` | no | all three | filename stem override (default: `YYYY-MM-DD-<slug>`) |
+| `--redact` | no | all three | repeatable extra redaction regex |
+| `--format` | no | all three | accepted, ignored for these kinds (`auto` default) |
 
-Area registry: `--area` must match an entry in
+`--account` is rejected for these kinds. `--source`/`--url` are rejected
+for meeting and idea. Empty input (after normalization) fails with
+`invalid_record` before anything is written.
+
+### MCP inputs (exact)
+
+Tool: `lexicon_capture`. Required fields: `kind`, `input`.
+
+```json
+{
+  "kind": "meeting",
+  "input": "# Context\nPilot kickoff.\n\n# Decisions\n- Start Monday\n",
+  "title": "Q3 sync",
+  "area": "acme"
+}
+```
+
+```json
+{
+  "kind": "idea",
+  "input": "What if the pilot ran in libraries?\n",
+  "title": "Pilot hunch",
+  "area": "acme"
+}
+```
+
+```json
+{
+  "kind": "clipping",
+  "input": "Summary or pasted article text.\n",
+  "title": "Cool tool",
+  "area": "acme",
+  "source": "Example",
+  "url": "https://example.com/x"
+}
+```
+
+| Field | Required | Shape |
+| --- | --- | --- |
+| `kind` | yes | `meeting`\|`idea`\|`clipping` |
+| `input` | yes | inline text (plain text or Markdown) |
+| `title` | yes | non-empty string |
+| `area` | yes | registered slug |
+| `source` | no | clipping only, string |
+| `url` | no | clipping only, string |
+| `origin` | no | slug, or omit |
+| `date` | no | `YYYY-MM-DD` string |
+| `id` | no | filename stem override |
+| `redact` | no | string or list of strings |
+| `format` | no | accepted, ignored for these kinds |
+| `account` | never | rejected for these kinds |
+
+The MCP result is the same dict as CLI `--json`: `ok`, `path`,
+`created`, `revision`, `revision_of`, `origin`, `stable_id`,
+`content_sha256`, `sync`, `index`.
+
+### Meeting sections (exact)
+
+The packaged meeting template carries, in order:
+
+`Context`, `Atmosphere`, `Summary (factual)`, `Decisions`,
+`Action Items`, `Unresolved Points`, `Signals (neutral)`,
+`Transcript Link`, `AI Evaluation (for the user)`, `Distilled`.
+
+Input sections merge into the matching template section:
+
+- Headings at any level (`#` through `######`) start a section.
+- Matching is case-insensitive; parenthetical qualifiers, extra
+  whitespace, and a trailing colon are ignored. `Summary`,
+  `summary (factual)`, and `## Summary:` all match `Summary (factual)`;
+  `AI Evaluation` matches `AI Evaluation (for the user)`.
+- Each template heading appears exactly once in the note. Duplicate
+  input sections with the same heading are concatenated under the one
+  heading.
+- Unstructured text — the preamble before the first heading, plus any
+  unrecognized heading bodies before the first recognized section (a
+  stray `# My notes` title drops its heading line and keeps its body) —
+  lands in `Summary (factual)`. When both a preamble and a `# Summary`
+  section are supplied, the preamble comes first.
+- Unrecognized sections after the first recognized one are appended
+  after `Distilled` verbatim so no input is lost.
+- Sections with no supplied input render as `- (None)`, except
+  `Distilled` which keeps `(Triage distills this later)`. The template's
+  instructional prompts (Atmosphere guidance, AI Evaluation bullets,
+  `Goal:`/`Background:` scaffolding, empty bullets) never ship as
+  captured content.
+
+Unstructured meeting input:
+
+```markdown
+Discussed the pilot rollout; Monday start looks likely.
+```
+
+renders as:
+
+```markdown
+# Q3 sync
+
+# Context
+- (None)
+
+# Atmosphere
+- (None)
+
+# Summary (factual)
+Discussed the pilot rollout; Monday start looks likely.
+
+# Decisions
+- (None)
+
+...
+
+# Distilled
+(Triage distills this later)
+```
+
+Structured meeting input:
+
+```markdown
+# Context
+Pilot kickoff with acme.
+
+## Summary
+We agreed to start Monday.
+
+# Decisions
+- Start Monday
+
+# Action Items
+- Alice ships notes
+```
+
+renders as:
+
+```markdown
+# Q3 sync
+
+# Context
+Pilot kickoff with acme.
+
+# Atmosphere
+- (None)
+
+# Summary (factual)
+We agreed to start Monday.
+
+# Decisions
+- Start Monday
+
+# Action Items
+- Alice ships notes
+
+# Unresolved Points
+- (None)
+
+...
+
+# Distilled
+(Triage distills this later)
+```
+
+### Ideas and clippings
+
+Ideas and clippings take the input text verbatim: `# Title` becomes
+`# <title>` and the template's `<!-- ... -->` placeholder comment is
+replaced by the input. No section parsing applies.
+
+Area registry: `--area` / `area` must match an entry in
 `Metadata/area_registry.md` exactly (one slug per bullet; `lexicon init`
 creates the file). Unknown or unsafe areas fail with `unknown_area` or
 `invalid_params` before anything is written.
@@ -31,8 +206,7 @@ creates the file). Unknown or unsafe areas fail with `unknown_area` or
 Placement and files:
 
 - Meetings: `Sources/Meetings/<area>/YYYY-MM-DD-<slug>.md` with the
-  template's sections (`# Context`, `# Summary (factual)`, `# Decisions`,
-  `# Action Items`, …) under the title and notes.
+  template's sections merged as above.
 - Ideas: `Sources/Ideas/<area>/YYYY-MM-DD-<slug>.md`, tagged `idea`.
 - Clippings: `Sources/Clippings/YYYY-MM-DD-<slug>.md`, tagged `clipping`,
   with `source:`/`url:` frontmatter when provided.
