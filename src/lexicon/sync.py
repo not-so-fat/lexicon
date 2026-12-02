@@ -14,6 +14,8 @@ where ``status`` is one of ``pushed``, ``up_to_date``, ``no_remote``,
 
 from __future__ import annotations
 
+import json
+import os
 import socket
 import subprocess
 from datetime import datetime, timezone
@@ -257,13 +259,61 @@ def _sync_with_message(vault, commit_message: str) -> dict:
     )
 
 
+SYNC_DIR_NAME = "sync"
+LAST_SYNC_NAME = "last.json"
+
+
+def last_sync_path(vault) -> Path:
+    """Return ``<cache_dir>/sync/last.json`` for a vault (never in the vault)."""
+    return vault.cache_dir / SYNC_DIR_NAME / LAST_SYNC_NAME
+
+
+def read_last_sync(vault) -> dict | None:
+    """Return the parsed last-sync record, or ``None`` when missing/invalid."""
+    path = last_sync_path(vault)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _record_last_sync(vault, result: dict) -> None:
+    """Atomically record the last sync result. Never raises."""
+    try:
+        record = {
+            "status": result.get("status"),
+            "at": datetime.now(timezone.utc).isoformat(),
+            "message": result.get("message", ""),
+            "commit": result.get("commit"),
+            "conflicts": list(result.get("conflicts") or []),
+        }
+        path = last_sync_path(vault)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{LAST_SYNC_NAME}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def sync_vault(vault) -> dict:
     """Commit, pull with rebase and push for ``lexicon sync``. Never raises."""
     try:
         stamp = datetime.now(timezone.utc).isoformat()
-        return _sync_with_message(vault, f"lexicon sync: {socket.gethostname()} {stamp}")
+        result = _sync_with_message(vault, f"lexicon sync: {socket.gethostname()} {stamp}")
     except Exception as exc:
-        return _result("error", message=f"sync failed: {exc}")
+        result = _result("error", message=f"sync failed: {exc}")
+    _record_last_sync(vault, result)
+    return result
 
 
 def post_write(vault, changed, message) -> dict:

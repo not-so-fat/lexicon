@@ -33,6 +33,16 @@ Re-running `lexicon init` on an existing vault is safe at any time: it adds miss
 lexicon init "$HOME/vault"
 ```
 
+## Verify with `lexicon doctor`
+
+After upgrading, confirm the machine is healthy in one command:
+
+```bash
+lexicon doctor
+```
+
+`lexicon doctor` reports one line per check — engine version, Python, Node, git, QMD, vault, index freshness, sync timer, last sync, conflicts, Obsidian Git, and the agent approval deny rules — and exits 1 when any check fails (warnings alone exit 0). Add `--json` for the machine-readable report. Doctor is read-only: it prints `fix:` hints but never changes anything; `lexicon setup` applies the fixes.
+
 ## Compatibility: `schema_version`
 
 Each vault root carries a `.lexicon.toml` marker with `vault_id` and `schema_version`. The engine supports exactly one schema version (currently 1) and refuses anything else before touching the vault:
