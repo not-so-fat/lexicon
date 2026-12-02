@@ -855,6 +855,70 @@ def test_capture_simple_invalid_and_unsafe_area_via_mcp(mcp_env: dict):
     assert after == before
 
 
+def test_capture_simple_pristine_registry_rejects_commented_example(
+    mcp_env: dict,
+):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    reg = root / "Metadata" / "area_registry.md"
+    assert "- acme" in reg.read_text(encoding="utf-8")  # packaged example
+    before = {path.relative_to(root) for path in root.rglob("*")
+              if path.is_file()}
+    client = McpClient(root)
+    try:
+        client.initialize()
+        for kind, _area_dir, extra in _SIMPLE_CASES:
+            failed = client.call("lexicon_capture", {
+                "kind": kind, "input": "Body.\n",
+                "title": f"Pristine {kind}", "area": "acme", **extra,
+            })
+            assert failed["isError"] is True, kind
+            assert failed["structuredContent"]["error"]["code"] == \
+                "unknown_area", kind
+        assert {path.relative_to(root) for path in root.rglob("*")
+               if path.is_file()} == before
+        _write_registry(root, ["acme"])
+        for kind, area_dir, extra in _SIMPLE_CASES:
+            ok = client.call("lexicon_capture", {
+                "kind": kind, "input": "Body.\n",
+                "title": f"Pristine {kind}", "area": "acme", **extra,
+            })
+            assert ok["isError"] is False, kind
+            assert ok["structuredContent"]["created"] is True
+            assert ok["structuredContent"]["path"].startswith(
+                area_dir + "/"), kind
+    finally:
+        client.close()
+
+
+def test_capture_redact_accepts_string_or_list(mcp_env: dict):
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _write_registry(root, ["acme"])
+    client = McpClient(root)
+    try:
+        client.initialize()
+        listed = client.request("tools/list")
+        capture_tool = next(
+            tool for tool in listed["result"]["tools"]
+            if tool["name"] == "lexicon_capture"
+        )
+        redact_schema = capture_tool["inputSchema"]["properties"]["redact"]
+        assert {"string", "array"} == {
+            option["type"] for option in redact_schema["anyOf"]}
+        for redact in ("s3cr3t", ["s3cr3t"]):
+            result = client.call("lexicon_capture", {
+                "kind": "idea", "input": "The s3cr3t launch plan.\n",
+                "title": "Redacted Idea", "area": "acme", "redact": redact,
+            })
+            assert result["isError"] is False, redact
+            text = (root / result["structuredContent"]["path"]).read_text(
+                encoding="utf-8")
+            assert "s3cr3t" not in text
+    finally:
+        client.close()
+
+
 def test_capture_simple_origin_optional_chat_still_requires_it(mcp_env: dict):
     root = mcp_env["tmp"] / "v"
     _init_vault(root)

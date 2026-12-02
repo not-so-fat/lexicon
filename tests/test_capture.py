@@ -12,6 +12,7 @@ import pytest
 
 from lexicon.cli import main
 from lexicon.capture import capture as capture_api
+from lexicon.capture.areas import load_registered_areas
 from lexicon.capture.store import parse_frontmatter
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "capture"
@@ -908,6 +909,33 @@ def test_simple_capture_missing_registry_leaves_vault_unchanged(
     assert _vault_files(vault) == before
 
 
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_pristine_init_ignores_commented_example(
+    vault, capsys, tmp_path, case
+):
+    """The packaged registry's commented ``- acme`` example registers nothing.
+
+    A freshly initialized vault rejects the example slug with
+    ``unknown_area`` (no note, and the failure precedes any commit), and
+    the same capture succeeds only after an active entry is added.
+    """
+    reg = vault / "Metadata" / "area_registry.md"
+    assert "- acme" in reg.read_text(encoding="utf-8")  # still the packaged file
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Pristine Note", "Body text.\n")
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+    _write_registry(vault, ["acme"])
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["created"] is True
+    assert result["path"].startswith(case["area_dir"] + "/")
+
+
 @pytest.mark.parametrize(
     "unsafe", ["../x", "..", ".", "a/b", "a\\b", "", "has space", "README.md"]
 )
@@ -1127,6 +1155,30 @@ def test_init_creates_area_registry(vault):
     reg = vault / "Metadata" / "area_registry.md"
     assert reg.is_file()
     assert "area" in reg.read_text(encoding="utf-8").lower()
+
+
+def test_registry_strips_html_comment_variants(open_vault, vault):
+    """Only active lines register slugs; comments never do.
+
+    Multi-line, chained, inline, and unclosed ``<!--`` spans are all
+    stripped before parsing, while ordinary bullets, tables, and
+    ``areas:`` lines keep working.
+    """
+    (vault / "Metadata" / "area_registry.md").write_text(
+        "# Area registry\n"
+        "\n"
+        "<!-- Example:\n"
+        "- acme\n"
+        "-->\n"
+        "<!-- one --> <!-- two -->\n"
+        "- beta <!-- inline note -->\n"
+        "| delta | Team Delta |\n"
+        "areas: epsilon\n"
+        "<!-- trailing unclosed comment\n"
+        "- gamma\n",
+        encoding="utf-8",
+    )
+    assert load_registered_areas(open_vault) == {"beta", "delta", "epsilon"}
 
 
 def test_simple_capture_commits_and_syncs_all_kinds(

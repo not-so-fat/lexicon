@@ -250,7 +250,10 @@ TOOLS: list[dict] = [
                     "default: today UTC).",
                 },
                 "redact": {
-                    "type": "array", "items": {"type": "string"},
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
                     "description": "Extra redaction patterns.",
                 },
             },

@@ -4,7 +4,8 @@ Meeting, idea, and clipping captures require a registered area. The
 registry is a Markdown file listing one area slug per bullet (canonical),
 with plain single-slug lines, ``areas:``/``area:`` frontmatter entries,
 and first-column table cells accepted leniently so hand-edited files keep
-working. Membership is exact and case-sensitive.
+working. HTML comments (``<!-- ... -->``) are stripped before parsing, so
+commented examples register nothing. Membership is exact and case-sensitive.
 """
 
 from __future__ import annotations
@@ -21,10 +22,28 @@ AREA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _BULLET_RE = re.compile(r"^[-*+]\s+(.+)$")
 _ORDERED_RE = re.compile(r"^\d+[.)]\s+(.+)$")
 _AREAS_KEY_RE = re.compile(r"^areas?\s*:\s*(.+)$", re.IGNORECASE)
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def _clean_token(raw: str) -> str:
     return raw.strip().strip("`'\".,;:!?()[]")
+
+
+def _strip_html_comments(text: str) -> str:
+    """Remove ``<!-- ... -->`` spans so commented examples stay inactive.
+
+    Closed spans (single-line, multi-line, chained, or inline) are
+    replaced by the newlines they contain, preserving the surrounding
+    line structure; a trailing unclosed ``<!--`` comments out the rest
+    of the file.
+    """
+    stripped = _COMMENT_RE.sub(
+        lambda match: "\n" * match.group(0).count("\n"), text
+    )
+    opener = stripped.find("<!--")
+    if opener != -1:
+        stripped = stripped[:opener]
+    return stripped
 
 
 def load_registered_areas(vault) -> set[str]:
@@ -35,7 +54,7 @@ def load_registered_areas(vault) -> set[str]:
     """
     try:
         path = vault.resolve_path(REGISTRY_REL)
-        text = path.read_text(encoding="utf-8")
+        text = _strip_html_comments(path.read_text(encoding="utf-8"))
     except (OSError, LexiconError):
         return set()
     areas: set[str] = set()
@@ -49,7 +68,7 @@ def load_registered_areas(vault) -> set[str]:
             continue
         if in_fence:
             continue
-        if line.startswith("#") or line.startswith("<!--"):
+        if line.startswith("#"):
             continue
         if line in ("---", "..."):
             continue
