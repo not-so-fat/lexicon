@@ -183,6 +183,21 @@ def test_weekly_review_keeps_review_schema_and_kind_review():
     assert "numeric score" in text
 
 
+def test_guides_keep_agent_runnable_blocks_owner_safe():
+    """No bare approve/reject command; logs are engine-owned."""
+    for name in EXPECTED:
+        text = _packaged_text(name)
+        assert "\nlexicon triage approve" not in text, name
+        assert "\nlexicon triage reject" not in text, name
+        # Owner-boundary prose still names the forbidden commands.
+        assert "`lexicon triage approve`" in text, name
+    for name in ("triage_area", "weekly_review"):
+        text = _packaged_text(name)
+        assert "agent records" not in text, name
+        assert "engine-owned" in text, name
+        assert "log_path" in text, name
+
+
 def test_guides_never_reference_legacy_top_level_paths():
     """Engine layout only: no bare ``Direction/`` or ``Objectives.md``."""
     import re

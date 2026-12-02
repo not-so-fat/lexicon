@@ -99,10 +99,13 @@ Retire closes the idea.
 
 ### 5. Log
 
-The agent records the pass in `Metadata/recap/<area>/YYYY-MM.md`:
-recap, synthesis changes, decisions touched, ideas processed and
-remaining, candidates staged, pending approval IDs, unresolved items,
-and carry-forward.
+`lexicon triage submit` writes the pass log atomically to
+`Metadata/recap/<area>/YYYY-MM.md` and returns its `log_path`. The
+log is engine-owned: the agent never writes it directly, and owner
+decisions append their own lines. Report the returned `log_path` and
+its contents: recap, synthesis changes, decisions touched, ideas
+processed and remaining, candidates staged, pending approval IDs,
+unresolved items, and carry-forward.
 
 ### 6. Lint gate
 

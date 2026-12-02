@@ -190,20 +190,24 @@ disposes:
 ```bash
 lexicon triage submit review-2026-49.json
 lexicon triage pending
-lexicon triage approve op-obj-1
 ```
 
-The last line is owner-only: agents never approve or reject. The plan
-carries `"kind": "review"`, `sources` (often `[]`), and typed
-operations with stable IDs, `expected_revision` values read just now,
-and full replacement `content` for the edited notes.
+The plan carries `"kind": "review"`, `sources` (often `[]`), and
+typed operations with stable IDs, `expected_revision` values read
+just now, and full replacement `content` for the edited notes. The
+owner reviews the pending diffs separately and runs the owner-only
+`lexicon triage approve` / `lexicon triage reject`: agents never
+approve or reject.
 
 ### 9. Log
 
-The agent records the review in `Metadata/review/YYYY-Www.md` by ISO
-week: status per objective, retirements with outcomes, what was routed
-out, the WIG for the coming week, linked evidence, decisions, and any
-pending approval IDs.
+`lexicon triage submit` writes the review log atomically to
+`Metadata/review/YYYY-Www.md` by ISO week and returns its `log_path`.
+The log is engine-owned: the agent never writes it directly, and
+owner decisions append their own lines. Report the returned
+`log_path` and its contents: status per objective, retirements with
+outcomes, what was routed out, the WIG for the coming week, linked
+evidence, decisions, and any pending approval IDs.
 
 ### 10. Verify (scoped lint gate)
 
