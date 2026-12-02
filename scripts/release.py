@@ -45,8 +45,10 @@ RELEASE_BRANCH_RE = re.compile(r"^release/(\d+\.\d+\.\d+)$")
 # Registered version pins: (relative path, regex with a (?P<v>...) group).
 # ``check`` fails when the captured group differs from ``__version__`` and
 # ``prepare`` rewrites the group to the new version. Later tickets register
-# more pins here (e.g. install.sh) instead of scattering version strings.
-PINNED_FILES: list[tuple[str, str]] = []
+# more pins here instead of scattering version strings.
+PINNED_FILES: list[tuple[str, str]] = [
+    ("install.sh", r'^LEXICON_VERSION="(?P<v>[^"]+)"$'),
+]
 
 
 class ReleaseError(Exception):
