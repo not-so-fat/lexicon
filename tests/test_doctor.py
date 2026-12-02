@@ -1,0 +1,805 @@
+"""``lexicon doctor``: every check's ok/warn/fail path, exit code, JSON, read-only."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from lexicon import __version__
+from lexicon import doctor as doctor_mod
+from lexicon.cli import main
+from lexicon.qmd_pin import QMD_VERSION
+
+VAULT_ID = "doctor-vault"
+
+
+@pytest.fixture
+def doctor_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Isolated HOME/XDG dirs, fake bin first on PATH, temp vault, hermetic git."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".local" / "bin").mkdir(parents=True)
+    config = tmp_path / "config"
+    config.mkdir()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    monkeypatch.delenv("LEXICON_QMD_BIN", raising=False)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Doctor Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "doctor@test.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Doctor Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "doctor@test.invalid")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    orig_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{orig_path}")
+    monkeypatch.chdir(work)
+    _write_exe(fake_bin / "node", _fake_node(f"v22.14.0"))
+    _write_exe(fake_bin / "qmd", _fake_qmd(f"qmd {QMD_VERSION} (fake)"))
+    _write_exe(fake_bin / "systemctl", "#!/bin/sh\necho active\nexit 0\n")
+    _write_exe(fake_bin / "launchctl", "#!/bin/sh\nexit 0\n")
+    vault = tmp_path / "vault"
+    assert main(["init", str(vault), "--vault-id", VAULT_ID]) == 0
+    return {
+        "home": home, "config": config, "cache": cache, "work": work,
+        "bin": fake_bin, "tmp": tmp_path, "vault": vault,
+    }
+
+
+def _write_exe(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _fake_node(version: str) -> str:
+    return f"#!/usr/bin/env python3\nprint({version!r})\n"
+
+
+def _fake_qmd(version_output: str) -> str:
+    return f"#!/usr/bin/env python3\nprint({version_output!r})\n"
+
+
+def _hide_on_which(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    hidden = set(names)
+    real_which = shutil.which
+
+    def fake_which(name: str, *args, **kwargs):
+        if name in hidden:
+            return None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+
+
+def _run_doctor(doctor_env: dict, *extra: str, capsys) -> tuple[dict, int]:
+    code = main(["--root", str(doctor_env["vault"]), "--json", "doctor", *extra])
+    return json.loads(capsys.readouterr().out), code
+
+
+def _check(result: dict, check_id: str) -> dict:
+    for check in result["checks"]:
+        if check["id"] == check_id:
+            return check
+    raise AssertionError(f"missing check {check_id}")
+
+
+def _cache_dir(env: dict) -> Path:
+    return env["cache"] / "lexicon" / VAULT_ID
+
+
+def _write_fresh_index(env: dict, vault: Path) -> None:
+    qmd_dir = _cache_dir(env) / "qmd"
+    qmd_dir.mkdir(parents=True, exist_ok=True)
+    (qmd_dir / "index.sqlite").write_bytes(b"fake-index")
+    (qmd_dir / "index.yml").write_text("collections: {}\n", encoding="utf-8")
+    future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    state = {"indexed_at": future, "qmd_version": f"qmd {QMD_VERSION} (fake)",
+             "root": str(vault)}
+    (qmd_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def _install_timer(env: dict, capsys, platform: str = "systemd") -> None:
+    code = main(["--root", str(env["vault"]), "sync", "install-timer",
+                 "--platform", platform, "--no-enable"])
+    assert code == 0
+    capsys.readouterr()
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    if not root.exists():
+        return found
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            try:
+                found[path.relative_to(root).as_posix()] = path.read_bytes()
+            except OSError:
+                pass
+    return found
+
+
+# lexicon_version / python / node / git
+
+
+def test_lexicon_version_always_ok(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "lexicon_version")
+    assert check["status"] == "ok"
+    assert f"lexicon {__version__}" in check["detail"]
+    assert "fix" not in check
+
+
+def test_python_ok_and_old_fails_with_fix(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "python")
+    assert check["status"] == "ok"
+    assert "python 3." in check["detail"]
+
+    failed = doctor_mod.run_doctor(
+        explicit_root=str(doctor_env["vault"]), python_version=(3, 10, 4)
+    )
+    check = _check(failed, "python")
+    assert check["status"] == "fail"
+    assert "python 3.10.4" in check["detail"]
+    assert "python3.11" in check["fix"]
+
+    macos = doctor_mod.run_doctor(
+        explicit_root=str(doctor_env["vault"]),
+        python_version=(3, 10, 4), platform="darwin",
+    )
+    assert "brew install python@3.11" in _check(macos, "python")["fix"]
+
+
+def test_node_ok_old_and_missing(doctor_env, capsys, monkeypatch):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "node")
+    assert check["status"] == "ok"
+    assert "node v22" in check["detail"]
+
+    _write_exe(doctor_env["bin"] / "node", _fake_node("v20.11.0"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "node")
+    assert check["status"] == "fail"
+    assert "node v20.11.0" in check["detail"]
+    assert "setup_22.x" in check["fix"]
+
+    _hide_on_which(monkeypatch, "node")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "node")
+    assert check["status"] == "fail"
+    assert "node not found" in check["detail"]
+    assert "setup_22.x" in check["fix"]
+
+
+def test_node_unparseable_version_fails(doctor_env, capsys):
+    _write_exe(doctor_env["bin"] / "node", _fake_node("not-a-version"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "node")
+    assert check["status"] == "fail"
+    assert "need >=22" in check["detail"]
+
+
+def test_git_ok_and_missing(doctor_env, capsys, monkeypatch):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "git")
+    assert check["status"] == "ok"
+
+    _hide_on_which(monkeypatch, "git")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "git")
+    assert check["status"] == "fail"
+    assert "git not found" in check["detail"]
+    assert "git" in check["fix"]
+    assert _check(result, "conflicts")["status"] == "skip"
+
+
+# qmd
+
+
+def test_qmd_ok_warn_and_missing(doctor_env, capsys, monkeypatch):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "ok"
+    assert QMD_VERSION in check["detail"]
+
+    _write_exe(doctor_env["bin"] / "qmd", _fake_qmd("qmd 2.8.0 (old)"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "warn"
+    assert "2.8.0" in check["detail"]
+    assert QMD_VERSION in check["detail"]
+
+    _hide_on_which(monkeypatch, "qmd")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "fail"
+    assert "qmd not found" in check["detail"]
+    assert check["fix"] == "lexicon setup"
+
+
+def test_qmd_falls_back_to_user_install(doctor_env, capsys, monkeypatch):
+    _hide_on_which(monkeypatch, "qmd")
+    local = doctor_env["home"] / ".local" / "bin" / "qmd"
+    _write_exe(local, _fake_qmd(f"qmd {QMD_VERSION} (local)"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "ok"
+    assert str(local) in check["detail"]
+
+
+def test_qmd_env_override_and_broken_binary(doctor_env, capsys, monkeypatch):
+    other = doctor_env["tmp"] / "other-qmd"
+    _write_exe(other, _fake_qmd(f"qmd {QMD_VERSION} (env)"))
+    monkeypatch.setenv("LEXICON_QMD_BIN", str(other))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "qmd")["status"] == "ok"
+
+    monkeypatch.setenv("LEXICON_QMD_BIN", str(doctor_env["tmp"] / "nope"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "fail"
+    assert "LEXICON_QMD_BIN" in check["detail"]
+
+    monkeypatch.delenv("LEXICON_QMD_BIN")
+    _write_exe(doctor_env["bin"] / "qmd", "#!/bin/sh\nexit 1\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "warn"
+    assert "unknown" in check["detail"]
+
+
+# vault
+
+
+def test_vault_resolution_sources(doctor_env, capsys, monkeypatch):
+    vault = doctor_env["vault"]
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "vault")
+    assert check["status"] == "ok"
+    assert str(vault) in check["detail"]
+    assert VAULT_ID in check["detail"]
+    assert "--root" in check["detail"]
+
+    monkeypatch.setenv("LEXICON_ROOT", str(vault))
+    code = main(["--json", "doctor"])
+    env_result = json.loads(capsys.readouterr().out)
+    assert code == 1  # index/timer fail, but vault resolves
+    assert "LEXICON_ROOT" in _check(env_result, "vault")["detail"]
+    monkeypatch.delenv("LEXICON_ROOT")
+
+    monkeypatch.chdir(vault / "Synthesis")
+    code = main(["--json", "doctor"])
+    walk_result = json.loads(capsys.readouterr().out)
+    assert _check(walk_result, "vault")["status"] == "ok"
+    assert "walk-up" in _check(walk_result, "vault")["detail"]
+    monkeypatch.chdir(doctor_env["work"])
+
+    from lexicon.vault import write_default_root
+
+    _, changed = write_default_root(vault)
+    assert changed is True
+    code = main(["--json", "doctor"])
+    default_result = json.loads(capsys.readouterr().out)
+    assert _check(default_result, "vault")["status"] == "ok"
+    assert "default_root" in _check(default_result, "vault")["detail"]
+
+
+def test_vault_unresolvable_fails_and_skips_vault_checks(doctor_env, capsys):
+    code = main(["--json", "doctor"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert result["ok"] is False
+    check = _check(result, "vault")
+    assert check["status"] == "fail"
+    assert ".lexicon.toml" in check["detail"]
+    for check_id in ("index", "timer", "last_sync", "conflicts", "obsidian_git"):
+        skipped = _check(result, check_id)
+        assert skipped["status"] == "skip", check_id
+        assert "no vault" in skipped["detail"]
+    # approval_deny is HOME-dependent, not vault-dependent: still runs.
+    assert _check(result, "approval_deny")["status"] == "skip"
+    assert "settings.json" in _check(result, "approval_deny")["detail"]
+
+
+def test_vault_explicit_without_marker_fails(doctor_env, capsys):
+    empty = doctor_env["tmp"] / "empty"
+    empty.mkdir()
+    code = main(["--root", str(empty), "--json", "doctor"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    check = _check(result, "vault")
+    assert check["status"] == "fail"
+    assert check["fix"] == "lexicon setup --vault <git-url> --path <dir>"
+
+
+# index
+
+
+def test_index_missing_stale_and_fresh(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "index")
+    assert check["status"] == "fail"
+    assert "missing" in check["detail"]
+    assert check["fix"] == "lexicon index"
+
+    _write_fresh_index(doctor_env, doctor_env["vault"])
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "index")
+    assert check["status"] == "ok"
+    assert "fresh" in check["detail"]
+
+    (doctor_env["vault"] / "Synthesis" / "Objectives.md").write_text(
+        "# objectives\n\n- new\n", encoding="utf-8"
+    )
+    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    state_path = _cache_dir(doctor_env) / "qmd" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["indexed_at"] = old
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "index")
+    assert check["status"] == "warn"
+    assert "stale" in check["detail"]
+    assert check["fix"] == "lexicon index"
+
+
+def test_index_wrong_qmd_version_warns(doctor_env, capsys):
+    _write_fresh_index(doctor_env, doctor_env["vault"])
+    state_path = _cache_dir(doctor_env) / "qmd" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["qmd_version"] = "qmd 2.8.0 (old)"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "index")
+    assert check["status"] == "warn"
+    assert "2.8.0" in check["detail"]
+
+
+def test_index_deleted_after_healthy_fails(doctor_env, capsys):
+    _write_fresh_index(doctor_env, doctor_env["vault"])
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "index")["status"] == "ok"
+    (_cache_dir(doctor_env) / "qmd" / "index.sqlite").unlink()
+    result, code = _run_doctor(doctor_env, capsys=capsys)
+    assert code == 1
+    assert _check(result, "index")["status"] == "fail"
+
+
+# timer
+
+
+def test_timer_missing_installed_and_inactive(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "fail"
+    assert "not installed" in check["detail"]
+    assert check["fix"] == "lexicon sync install-timer"
+
+    _install_timer(doctor_env, capsys)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "ok"
+    assert "active" in check["detail"]
+
+    _write_exe(doctor_env["bin"] / "systemctl", "#!/bin/sh\nexit 1\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "warn"
+    assert "not active" in check["detail"]
+
+
+def test_timer_active_state_unknown_when_helper_missing(
+    doctor_env, capsys, monkeypatch
+):
+    _install_timer(doctor_env, capsys)
+    real_run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if argv and argv[0] == "systemctl":
+            raise FileNotFoundError(2, "No such file", "systemctl")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "ok"
+    assert "unknown" in check["detail"]
+
+
+def test_timer_launchd_platform(doctor_env, capsys, monkeypatch):
+    from lexicon.commands import sync as sync_cmd
+
+    monkeypatch.setattr(
+        sync_cmd, "resolve_platform", lambda platform: "launchd"
+    )
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "fail"
+    assert "launchd" in check["detail"]
+
+    _install_timer(doctor_env, capsys, platform="launchd")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "ok"
+    assert "launchd" in check["detail"]
+
+    _write_exe(doctor_env["bin"] / "launchctl", "#!/bin/sh\nexit 1\n")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "timer")
+    assert check["status"] == "warn"
+    assert "not active" in check["detail"] or "not loaded" in check["detail"]
+
+
+# last_sync
+
+
+def _write_last_sync(env: dict, **fields) -> None:
+    record = {
+        "status": "up_to_date",
+        "at": datetime.now(timezone.utc).isoformat(),
+        "message": "already up to date",
+        "commit": None,
+        "conflicts": [],
+    }
+    record.update(fields)
+    path = _cache_dir(env) / "sync" / "last.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_last_sync_never_recorded_ok_and_failures(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "last_sync")
+    assert check["status"] == "warn"
+    assert "never recorded" in check["detail"]
+
+    code = main(["--root", str(doctor_env["vault"]), "--json", "sync"])
+    assert code == 0
+    capsys.readouterr()
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "last_sync")
+    assert check["status"] == "ok"
+    assert "not_a_repo" in check["detail"]
+    assert "ago" in check["detail"]
+
+    _write_last_sync(
+        doctor_env, status="conflict", message="pull failed",
+        conflicts=["Synthesis/Objectives.md"],
+    )
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "last_sync")
+    assert check["status"] == "fail"
+    assert "conflict" in check["detail"]
+
+    _write_last_sync(doctor_env, status="error", message="git push failed")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "last_sync")["status"] == "fail"
+
+
+def test_last_sync_stale_warns(doctor_env, capsys):
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    _write_last_sync(doctor_env, status="pushed", at=old)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "last_sync")
+    assert check["status"] == "warn"
+    assert "older than" in check["detail"]
+
+
+def test_last_sync_invalid_timestamp_warns(doctor_env, capsys):
+    _write_last_sync(doctor_env, at="not-a-timestamp")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "last_sync")
+    assert check["status"] == "warn"
+    assert "never recorded" in check["detail"]
+
+
+# conflicts
+
+
+def _git(args: list[str], cwd: Path) -> None:
+    subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                   check=True)
+
+
+def test_conflicts_not_a_repo_and_clean(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "conflicts")
+    assert check["status"] == "ok"
+    assert "not a git repository" in check["detail"]
+
+    _git(["init", "-b", "main"], cwd=doctor_env["vault"])
+    _git(["add", "-A"], cwd=doctor_env["vault"])
+    _git(["commit", "-m", "init"], cwd=doctor_env["vault"])
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "conflicts")
+    assert check["status"] == "ok"
+    assert "no conflicts" in check["detail"]
+
+
+def test_conflicts_rebase_and_merge_in_progress(doctor_env, capsys):
+    vault = doctor_env["vault"]
+    _git(["init", "-b", "main"], cwd=vault)
+    _git(["add", "-A"], cwd=vault)
+    _git(["commit", "-m", "init"], cwd=vault)
+
+    (vault / ".git" / "rebase-merge").mkdir()
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "conflicts")
+    assert check["status"] == "fail"
+    assert "rebase in progress" in check["detail"]
+    (vault / ".git" / "rebase-merge").rmdir()
+
+    (vault / ".git" / "MERGE_HEAD").write_text("deadbeef\n", encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "conflicts")
+    assert check["status"] == "fail"
+    assert "merge in progress" in check["detail"]
+
+
+def test_conflicts_unmerged_paths_listed(doctor_env, capsys):
+    vault = doctor_env["vault"]
+    target = vault / "Synthesis" / "Objectives.md"
+    _git(["init", "-b", "main"], cwd=vault)
+    _git(["add", "-A"], cwd=vault)
+    _git(["commit", "-m", "init"], cwd=vault)
+    _git(["checkout", "-qb", "feature"], cwd=vault)
+    target.write_text("# objectives\n\n- feature\n", encoding="utf-8")
+    _git(["add", "-A"], cwd=vault)
+    _git(["commit", "-m", "feature"], cwd=vault)
+    _git(["checkout", "-q", "main"], cwd=vault)
+    target.write_text("# objectives\n\n- main\n", encoding="utf-8")
+    _git(["add", "-A"], cwd=vault)
+    _git(["commit", "-m", "main"], cwd=vault)
+    merged = subprocess.run(["git", "merge", "feature"], cwd=vault,
+                            capture_output=True, text=True)
+    assert merged.returncode != 0
+
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "conflicts")
+    assert check["status"] == "fail"
+    assert "Synthesis/Objectives.md" in check["detail"]
+
+
+# obsidian_git
+
+
+def _write_obsidian_git(vault: Path, data: dict) -> Path:
+    path = vault / ".obsidian" / "plugins" / "obsidian-git" / "data.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_obsidian_git_skip_ok_and_warn(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "obsidian_git")
+    assert check["status"] == "skip"
+
+    _write_obsidian_git(doctor_env["vault"], {
+        "autoSaveInterval": 0, "autoPushInterval": 0, "autoPullInterval": 0,
+        "autoPullOnBoot": False, "autoBackupAfterFileChange": False,
+    })
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "obsidian_git")
+    assert check["status"] == "ok"
+
+    _write_obsidian_git(doctor_env["vault"], {
+        "autoSaveInterval": 10, "autoPushInterval": 0, "autoPullInterval": 0,
+        "autoPullOnBoot": False, "autoBackupAfterFileChange": False,
+    })
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "obsidian_git")
+    assert check["status"] == "warn"
+    assert "autoSaveInterval" in check["detail"]
+    assert check["fix"] == "lexicon setup --fix-obsidian-git"
+
+
+def test_obsidian_git_invalid_warns(doctor_env, capsys):
+    path = _write_obsidian_git(doctor_env["vault"], {"autoSaveInterval": 0})
+    path.write_text("{not json", encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "obsidian_git")
+    assert check["status"] == "warn"
+    assert "cannot parse" in check["detail"]
+
+
+# approval_deny
+
+
+def _write_settings(home: Path, deny: object) -> Path:
+    path = home / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"permissions": {"deny": deny}}), encoding="utf-8")
+    return path
+
+
+def _reject_examples() -> list[str]:
+    return [rule.replace("approve", "reject") for rule in doctor_mod.APPROVAL_EXAMPLES]
+
+
+def test_approval_deny_skip_ok_and_warn(doctor_env, capsys):
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "skip"
+    assert "settings.json" in check["detail"]
+
+    _write_settings(doctor_env["home"],
+                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples())
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "ok"
+    assert "approve" in check["detail"] and "reject" in check["detail"]
+
+    _write_settings(doctor_env["home"], list(doctor_mod.APPROVAL_EXAMPLES))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "warn"
+    assert "lexicon triage reject" in check["detail"]
+    for example in doctor_mod.APPROVAL_EXAMPLES:
+        assert example in check["fix"]
+
+
+def test_approval_deny_partial_coverage_warns(doctor_env, capsys):
+    # Bare invocation covered but the absolute-path invocation is not.
+    _write_settings(doctor_env["home"],
+                    ["Bash(lexicon triage approve*)"] + _reject_examples())
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "warn"
+    assert "lexicon triage approve" in check["detail"]
+    assert "reject" not in check["detail"]
+
+
+def test_approval_deny_invalid_or_missing_deny_warns(doctor_env, capsys):
+    path = doctor_env["home"] / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "warn"
+    assert "lexicon triage approve" in check["detail"]
+    assert "lexicon triage reject" in check["detail"]
+
+    path.write_text(json.dumps({"permissions": {}}), encoding="utf-8")
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "approval_deny")["status"] == "warn"
+
+
+def test_approval_deny_broad_globs_cover(doctor_env, capsys):
+    _write_settings(doctor_env["home"],
+                    ["Bash(*triage approve*)", "Bash(*triage reject*)"])
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    assert _check(result, "approval_deny")["status"] == "ok"
+
+
+# exit code, JSON shape, human render
+
+
+def _make_healthy(env: dict, capsys) -> None:
+    _write_fresh_index(env, env["vault"])
+    _install_timer(env, capsys)
+    code = main(["--root", str(env["vault"]), "--json", "sync"])
+    assert code == 0
+    capsys.readouterr()
+
+
+def test_healthy_doctor_exits_zero(doctor_env, capsys):
+    _make_healthy(doctor_env, capsys)
+    result, code = _run_doctor(doctor_env, capsys=capsys)
+    assert code == 0
+    assert result["ok"] is True
+    assert result["version"] == __version__
+    assert [check["id"] for check in result["checks"]] == list(doctor_mod.CHECK_IDS)
+    assert set(result) == {"ok", "checks", "version"}
+    for check in result["checks"]:
+        assert set(check) >= {"id", "status", "detail"}
+        assert check["status"] in ("ok", "warn", "fail", "skip")
+
+
+def test_warnings_alone_exit_zero(doctor_env, capsys):
+    _write_fresh_index(doctor_env, doctor_env["vault"])
+    state_path = _cache_dir(doctor_env) / "qmd" / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["indexed_at"] = (
+        datetime.now(timezone.utc) - timedelta(hours=1)
+    ).isoformat()
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _install_timer(doctor_env, capsys)
+    _write_exe(doctor_env["bin"] / "qmd", _fake_qmd("qmd 2.8.0 (old)"))
+    _write_exe(doctor_env["bin"] / "systemctl", "#!/bin/sh\nexit 1\n")
+    _write_settings(doctor_env["home"], list(doctor_mod.APPROVAL_EXAMPLES))
+
+    result, code = _run_doctor(doctor_env, capsys=capsys)
+    assert code == 0
+    assert result["ok"] is True
+    statuses = {check["id"]: check["status"] for check in result["checks"]}
+    assert statuses["index"] == "warn"
+    assert statuses["qmd"] == "warn"
+    assert statuses["timer"] == "warn"
+    assert statuses["last_sync"] == "warn"
+    assert statuses["approval_deny"] == "warn"
+    assert "fail" not in statuses.values()
+
+
+def test_any_fail_exits_one(doctor_env, capsys):
+    result, code = _run_doctor(doctor_env, capsys=capsys)
+    assert code == 1
+    assert result["ok"] is False
+    assert _check(result, "index")["status"] == "fail"
+    assert _check(result, "timer")["status"] == "fail"
+
+
+def test_human_render_lists_checks_fixes_and_summary(doctor_env, capsys):
+    code = main(["--root", str(doctor_env["vault"]), "doctor"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "[ok] lexicon_version" in out
+    assert "[FAIL] index" in out
+    assert "[FAIL] timer" in out
+    assert "[warn] last_sync" in out
+    assert "[skip] obsidian_git" in out
+    assert "fix: lexicon index" in out
+    assert "fix: lexicon sync install-timer" in out
+    assert "doctor: " in out
+    summary = out.strip().splitlines()[-1]
+    assert summary.startswith("doctor: ")
+    assert "fail" in summary
+
+
+def test_trailing_json_flag_matches_global(doctor_env, capsys):
+    _make_healthy(doctor_env, capsys)
+    code = main(["--root", str(doctor_env["vault"]), "doctor", "--json"])
+    trailing = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert trailing["ok"] is True
+    global_result, global_code = _run_doctor(doctor_env, capsys=capsys)
+    assert global_code == 0
+    # last_sync ages between the two runs; compare everything else exactly.
+    for payload in (trailing, global_result):
+        for check in payload["checks"]:
+            if check["id"] == "last_sync":
+                check["detail"] = "last sync"
+    assert trailing == global_result
+
+
+# read-only
+
+
+def test_doctor_is_read_only(doctor_env, capsys):
+    _make_healthy(doctor_env, capsys)
+    _write_obsidian_git(doctor_env["vault"], {"autoSaveInterval": 10})
+    _write_settings(doctor_env["home"],
+                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples())
+    before = (
+        _tree(doctor_env["vault"]),
+        _tree(doctor_env["cache"]),
+        _tree(doctor_env["home"]),
+        _tree(doctor_env["config"]),
+    )
+
+    code = main(["--root", str(doctor_env["vault"]), "doctor"])
+    assert code == 0
+    capsys.readouterr()
+    _, json_code = _run_doctor(doctor_env, capsys=capsys)
+    assert json_code == 0
+
+    after = (
+        _tree(doctor_env["vault"]),
+        _tree(doctor_env["cache"]),
+        _tree(doctor_env["home"]),
+        _tree(doctor_env["config"]),
+    )
+    assert after == before

@@ -300,7 +300,9 @@ def check_timer(vault) -> dict:
             f"{platform} timer installed but not active ({reason})",
             "lexicon sync install-timer",
         )
-    return _check("timer", "ok", f"{platform} timer installed ({reason})")
+    return _check(
+        "timer", "ok", f"{platform} timer installed (active state unknown: {reason})"
+    )
 
 
 def _parse_at(value: object) -> float | None:
