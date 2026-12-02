@@ -1880,6 +1880,144 @@ def test_setup_fix_deny_preserves_existing_and_backs_up(
     ) == before_backups
 
 
+def test_setup_fix_deny_backups_are_private(
+    setup_env, capsys, monkeypatch
+):
+    """Deny-rule backups are byte-identical and owner-only (umask 022)."""
+    import stat
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-perms"
+    init_vault(local, "deny-perms")
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": ["Bash(rm -rf*)"]}}) + "\n",
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        f"# my header\n{_CODEX_ALLOW_LINE}\n", encoding="utf-8",
+    )
+    paths = (claude_path, codex_path)
+    for path in paths:
+        path.chmod(0o600)
+        # A stale permissive backup from an older version must be both
+        # overwritten and tightened, not left world-readable.
+        stale = Path(f"{path}.lexicon-bak")
+        stale.write_bytes(b"stale")
+        stale.chmod(0o644)
+    before = tuple(path.read_bytes() for path in paths)
+    old_umask = os.umask(0o022)
+    try:
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+    finally:
+        os.umask(old_umask)
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+    for path, original in zip(paths, before):
+        backup = Path(f"{path}.lexicon-bak")
+        assert backup.read_bytes() == original, path
+        assert stat.S_IMODE(backup.stat().st_mode) == 0o600, path
+
+
+def test_setup_fix_deny_codex_update_backup_is_private(
+    setup_env, capsys, monkeypatch
+):
+    """The Codex managed-block update branch also writes 0600 backups."""
+    import stat
+
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch)
+    _fake_lexicon_bin(env)
+    local = env["tmp"] / "deny-update"
+    init_vault(local, "deny-update")
+    _, codex_path = _deny_paths(env["home"])
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "# my header\n"
+        "# BEGIN lexicon-managed\n"
+        "# stale managed block\n"
+        "# END lexicon-managed\n",
+        encoding="utf-8",
+    )
+    codex_path.chmod(0o600)
+    stale = Path(f"{codex_path}.lexicon-bak")
+    stale.write_bytes(b"stale")
+    stale.chmod(0o644)
+    before = codex_path.read_bytes()
+    old_umask = os.umask(0o022)
+    try:
+        result, code = _run_setup_json(
+            "--path", str(local), "--no-index", "--no-timer",
+            "--fix-deny", capsys=capsys,
+        )
+    finally:
+        os.umask(old_umask)
+    assert code == 0
+    assert _step(result, "deny_rules")["status"] == "changed"
+    backup = Path(f"{codex_path}.lexicon-bak")
+    assert backup.read_bytes() == before
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+
+
+def test_private_backup_replaces_symlink_without_following(tmp_path):
+    """The shared writer replaces a backup symlink; the target is untouched."""
+    import stat
+
+    from lexicon.private_backup import write_private_backup
+
+    source = tmp_path / "settings.json"
+    source.write_bytes(b'{"a": 1}\n')
+    target = tmp_path / "elsewhere.txt"
+    target.write_bytes(b"sentinel")
+    link = tmp_path / "settings.json.lexicon-bak"
+    link.symlink_to(target)
+    old_umask = os.umask(0o022)
+    try:
+        backup = write_private_backup(source, b'{"a": 1}\n')
+    finally:
+        os.umask(old_umask)
+    assert backup == link
+    assert not backup.is_symlink()
+    assert backup.read_bytes() == b'{"a": 1}\n'
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert target.read_bytes() == b"sentinel"
+    # No leftover temp files next to the backup.
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "elsewhere.txt", "settings.json", "settings.json.lexicon-bak",
+    ]
+
+
+def test_install_codex_mcp_backup_symlink_replaced_not_followed(tmp_path):
+    """The Codex installer replaces a backup symlink instead of following it."""
+    from lexicon import mcp_clients as mcp_clients_mod
+
+    home = tmp_path / "home"
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    path = mcp_clients_mod.codex_config_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = '[mcp_servers.other]\ncommand = "other"\n'
+    path.write_text(original, encoding="utf-8")
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"sentinel")
+    link = Path(f"{path}.lexicon-bak")
+    link.symlink_to(target)
+    result = mcp_clients_mod.install_codex_mcp(vault, home=home)
+    assert result["ok"] and result["changed"]
+    assert not link.is_symlink()
+    assert link.read_bytes() == original.encode("utf-8")
+    assert target.read_bytes() == b"sentinel"
+
+
 def test_setup_without_fix_deny_writes_nothing(
     setup_env, capsys, monkeypatch
 ):

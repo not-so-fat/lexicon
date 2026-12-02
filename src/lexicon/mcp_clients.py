@@ -21,12 +21,17 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from lexicon.private_backup import (
+    BACKUP_MODE,
+    BACKUP_SUFFIX,
+    backup_path_for,
+    write_private_backup,
+)
+
 SERVER_NAME = "lexicon"
 LEXICON_COMMAND = "lexicon"
 
 KNOWN_AGENTS: tuple[str, ...] = ("claude", "codex", "cursor")
-
-BACKUP_SUFFIX = ".lexicon-bak"
 
 CODEX_TABLE = "[mcp_servers.lexicon]"
 
@@ -82,38 +87,15 @@ def cursor_mcp_path(home: str | Path | None = None) -> Path:
     return base / ".cursor" / "mcp.json"
 
 
-def backup_path_for(path: str | Path) -> Path:
-    """Return the ``.lexicon-bak`` backup path next to ``path``."""
-    return Path(f"{path}{BACKUP_SUFFIX}")
-
-
-#: Owner-only mode for ``.lexicon-bak`` backups. Agent MCP configs may
-#: carry env values or other credentials, so backups must never be more
-#: permissive than the source file — even under a permissive umask or
-#: when overwriting a permissive backup left by an older version.
-BACKUP_MODE = 0o600
-
-
 def _write_backup(source: str | Path, raw: bytes) -> Path:
     """Write ``raw`` to the ``.lexicon-bak`` backup with owner-only mode.
 
-    Creates the file with mode ``0o600`` (no group/other read window
-    under a permissive umask) and re-applies ``0o600`` after the write
-    so an already-existing permissive backup is tightened as well.
+    Shared atomic writer (see :mod:`lexicon.private_backup`): a
+    same-directory ``0o600`` temporary file is atomically replaced over
+    the backup, so sensitive bytes never touch a stale permissive
+    inode and a backup-path symlink is replaced, not followed.
     """
-    backup = backup_path_for(source)
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BACKUP_MODE)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    os.chmod(backup, BACKUP_MODE)
-    return backup
+    return write_private_backup(source, raw)
 
 
 def normalize_vault_root(vault_root: str | Path) -> str:

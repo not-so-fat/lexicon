@@ -19,6 +19,12 @@ import re
 import shutil
 from pathlib import Path
 
+from lexicon.private_backup import (
+    BACKUP_SUFFIX,
+    backup_path_for,
+    write_private_backup,
+)
+
 APPROVAL_VERBS = ("approve", "reject")
 
 #: Bare approve globs for Claude ``permissions.deny``. Reject variants are
@@ -35,8 +41,6 @@ CLAUDE_DENY_RULES: tuple[str, ...] = tuple(
     list(CLAUDE_APPROVE_RULES)
     + [rule.replace("approve", "reject") for rule in CLAUDE_APPROVE_RULES]
 )
-
-BACKUP_SUFFIX = ".lexicon-bak"
 
 MANAGED_BEGIN = "# BEGIN lexicon-managed"
 MANAGED_END = "# END lexicon-managed"
@@ -65,11 +69,6 @@ def codex_rules_path(home: str | Path | None = None) -> Path:
     """Return ``~/.codex/rules/lexicon.rules``."""
     base = Path(home) if home is not None else Path.home()
     return base / ".codex" / "rules" / "lexicon.rules"
-
-
-def backup_path_for(path: str | Path) -> Path:
-    """Return the ``.lexicon-bak`` backup path next to ``path``."""
-    return Path(f"{path}{BACKUP_SUFFIX}")
 
 
 def resolve_lexicon_exe(explicit: str | None = None) -> str | None:
@@ -355,8 +354,7 @@ def install_claude_rules(
                 "backup": None, "added": missing,
                 "detail": f"would add {len(missing)} deny rule(s) to {path}",
             }
-        backup = backup_path_for(path)
-        backup.write_bytes(raw)
+        backup = write_private_backup(path, raw)
         indent = _detect_indent(text)
         trailing_newline = text.endswith("\n")
         new_text = json.dumps(data, indent=indent, ensure_ascii=False)
@@ -493,8 +491,7 @@ def install_codex_rules(
                     "detail": f"would update managed block in {path}"
                     f" ({len(rule_lines)} prefix_rule(s))",
                 }
-            backup = backup_path_for(path)
-            backup.write_bytes(raw)
+            backup = write_private_backup(path, raw)
             keep = text.splitlines(keepends=True)
             begin_start = sum(len(item) for item in keep[:begin])
             end_end = sum(len(item) for item in keep[: end + 1])
@@ -514,8 +511,7 @@ def install_codex_rules(
                 "detail": f"would append managed block to {path}"
                 f" ({len(rule_lines)} prefix_rule(s))",
             }
-        backup = backup_path_for(path)
-        backup.write_bytes(raw)
+        backup = write_private_backup(path, raw)
         if text and not text.endswith("\n"):
             text += "\n"
         path.write_text(text + desired_block, encoding="utf-8")
