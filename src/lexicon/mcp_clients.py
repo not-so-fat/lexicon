@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,9 +30,42 @@ BACKUP_SUFFIX = ".lexicon-bak"
 
 CODEX_TABLE = "[mcp_servers.lexicon]"
 
+#: Matches ``[mcp_servers.lexicon]`` with optional inner whitespace and an
+#: optional trailing ``#`` comment (both valid TOML header forms).
+_CODEX_LEXICON_HEADER_RE = re.compile(
+    r"^\[\s*mcp_servers\.lexicon\s*\]\s*(#.*)?$"
+)
 
-def claude_mcp_path(home: str | Path | None = None) -> Path:
-    """Return the Claude user-scope MCP file (``~/.claude.json``)."""
+#: Conservative TOML table-header detector for ending a skipped block:
+#: starts with ``[`` and contains a closing ``]`` (covers ``[t]``,
+#: ``[[array]]``, and trailing comments, not array-value lines).
+_TABLE_HEADER_RE = re.compile(r"^\[[^\]]+\].*$")
+
+#: Env var the real Claude CLI honors for its config location.
+CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
+
+
+def claude_mcp_path(
+    home: str | Path | None = None,
+    config_dir: str | Path | None = None,
+) -> Path:
+    """Return the Claude user-scope MCP file.
+
+    Honors ``CLAUDE_CONFIG_DIR`` like the real Claude CLI: when set to a
+    non-empty directory, the file is ``$CLAUDE_CONFIG_DIR/.claude.json``.
+    Otherwise it is ``~/.claude.json``. The explicit ``config_dir``
+    argument wins over the environment (mainly for tests).
+    """
+    override = config_dir
+    if override is None:
+        override = os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+    if override is not None:
+        text = os.fspath(override)
+        if not isinstance(text, str):
+            text = str(text)
+        text = text.strip()
+        if text:
+            return Path(os.path.expanduser(text)) / ".claude.json"
     base = Path(home) if home is not None else Path.home()
     return base / ".claude.json"
 
@@ -81,12 +115,22 @@ def claude_add_argv(vault_root: str | Path) -> list[str]:
     ]
 
 
+def claude_remove_argv() -> list[str]:
+    """Return the ``claude mcp remove`` argv (user scope).
+
+    Used to reconcile an existing-but-different lexicon entry before
+    re-adding: plain ``claude mcp add`` exits when the server already
+    exists, so an update is remove-then-add.
+    """
+    return ["claude", "mcp", "remove", SERVER_NAME, "--scope", "user"]
+
+
 def _run_capture(argv: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
 
 def _claude_current(path: Path) -> dict | None:
-    """Return the current lexicon entry in ``~/.claude.json``, or None.
+    """Return the current lexicon entry in the Claude config, or None.
 
     None means missing, unreadable, or unparseable — the caller treats
     all three as "needs registration" and lets ``claude mcp add``
@@ -108,34 +152,68 @@ def _claude_current(path: Path) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
+def _claude_matches(
+    current: dict | None, want_command: str, want_args: list[str]
+) -> bool:
+    """Return True when the stored entry already binds this vault.
+
+    Compares only the relevant ``command``/``args`` fields: the real
+    Claude CLI stores extra ``type``/``env`` keys alongside them, so a
+    whole-object comparison would miss an equivalent registration and
+    needlessly re-invoke ``claude mcp add`` (which then exits because
+    the server already exists).
+    """
+    if not isinstance(current, dict):
+        return False
+    return (
+        current.get("command") == want_command
+        and current.get("args") == want_args
+    )
+
+
 def install_claude_mcp(
     vault_root: str | Path,
     home: str | Path | None = None,
     dry_run: bool = False,
+    config_dir: str | Path | None = None,
 ) -> dict:
     """Register via ``claude mcp add`` (user scope).
 
-    No-op when ``~/.claude.json`` already carries the matching lexicon
-    entry. Otherwise backs up the existing file (when present) and runs
-    ``claude mcp add lexicon --scope user -- lexicon --root <vault>
-    mcp``. Vault paths with spaces travel as one argv element.
+    No-op when the Claude config already carries a lexicon entry with
+    matching ``command``/``args`` (extra stored keys like ``type`` and
+    ``env`` are ignored). Otherwise backs up the existing file (when
+    present); an existing-but-different entry is reconciled with
+    ``claude mcp remove`` before ``claude mcp add`` (plain ``add``
+    exits when the server already exists). Vault paths with spaces
+    travel as one argv element. Honors ``CLAUDE_CONFIG_DIR`` like the
+    real CLI (see :func:`claude_mcp_path`).
     """
-    path = claude_mcp_path(home=home)
+    path = claude_mcp_path(home=home, config_dir=config_dir)
     vault = normalize_vault_root(vault_root)
-    want = desired_entry(vault)
+    want_command = LEXICON_COMMAND
+    want_args = desired_args(vault)
     current = _claude_current(path)
-    if current == want:
+    if _claude_matches(current, want_command, want_args):
         return {
             "ok": True, "path": str(path), "changed": False,
             "backup": None,
             "detail": f"{path} already registers {SERVER_NAME} for {vault}",
         }
-    argv = claude_add_argv(vault)
+    add_argv = claude_add_argv(vault)
+    needs_remove = current is not None
+    remove_argv = claude_remove_argv()
     if dry_run:
+        if needs_remove:
+            detail = (
+                "would run: "
+                f"{' '.join(remove_argv)} ; {' '.join(add_argv)}"
+            )
+        else:
+            detail = f"would run: {' '.join(add_argv)}"
         return {
             "ok": True, "path": str(path), "changed": True,
             "backup": None,
-            "detail": f"would run: {' '.join(argv)}",
+            "detail": detail,
         }
     claude_bin = shutil.which("claude")
     if claude_bin is None:
@@ -164,8 +242,27 @@ def install_claude_mcp(
                 "detail": f"cannot back up {path}: {exc}",
             }
         backup = str(backup_path)
+    if needs_remove:
+        try:
+            removed = _run_capture(remove_argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": backup,
+                "detail": f"claude mcp remove failed: {exc}",
+            }
+        if removed.returncode != 0:
+            detail = (
+                (removed.stderr or removed.stdout or "").strip()
+                or "claude mcp remove failed"
+            )
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": backup,
+                "detail": detail,
+            }
     try:
-        proc = _run_capture(argv)
+        proc = _run_capture(add_argv)
     except (OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False, "path": str(path), "changed": False,
@@ -179,7 +276,8 @@ def install_claude_mcp(
             "backup": backup,
             "detail": detail,
         }
-    detail = f"registered {SERVER_NAME} for {vault} via claude mcp add"
+    verb = "updated" if needs_remove else "registered"
+    detail = f"{verb} {SERVER_NAME} for {vault} via claude mcp add"
     if backup:
         detail += f" (backup {backup})"
     return {
@@ -228,17 +326,32 @@ def _codex_current(path: Path) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
+def _is_codex_lexicon_header(stripped: str) -> bool:
+    """Return True for a ``[mcp_servers.lexicon]`` header line.
+
+    Accepts the safe TOML header forms: optional whitespace inside the
+    brackets and an optional trailing ``#`` comment.
+    """
+    return bool(_CODEX_LEXICON_HEADER_RE.match(stripped))
+
+
 def _strip_codex_lexicon_block(text: str) -> str:
-    """Remove every ``[mcp_servers.lexicon]`` block, preserving the rest."""
+    """Remove every ``[mcp_servers.lexicon]`` block, preserving the rest.
+
+    Recognizes header lines with trailing comments or inner whitespace
+    (both valid TOML); a stale entry such as
+    ``[mcp_servers.lexicon] # existing server`` is removed like a bare
+    header so the replacement never creates a duplicate table.
+    """
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
     skipping = False
     for line in lines:
         stripped = line.strip()
-        if stripped == CODEX_TABLE:
+        if _is_codex_lexicon_header(stripped):
             skipping = True
             continue
-        if skipping and stripped.startswith("["):
+        if skipping and _TABLE_HEADER_RE.match(stripped):
             skipping = False
         if not skipping:
             kept.append(line)
@@ -319,8 +432,6 @@ def install_codex_mcp(
                 "backup": None,
                 "detail": f"would register [mcp_servers.lexicon] in {path}",
             }
-        backup = backup_path_for(path)
-        backup.write_bytes(raw)
         stripped = _strip_codex_lexicon_block(text)
         if stripped and not stripped.endswith("\n"):
             stripped += "\n"
@@ -330,7 +441,24 @@ def install_codex_mcp(
                 stripped += "\n"
             elif stripped.strip():
                 stripped += "\n"
-        path.write_text(stripped + desired_codex_block(vault), encoding="utf-8")
+        proposed = stripped + desired_codex_block(vault)
+        try:
+            import tomllib
+
+            tomllib.loads(proposed)
+        except ValueError as exc:
+            return {
+                "ok": False, "path": str(path), "changed": False,
+                "backup": None,
+                "detail": (
+                    f"cannot merge into {path}: proposed TOML is invalid"
+                    f" ({exc}); fix or remove the file, then re-run "
+                    "`lexicon setup --agent codex` (original left unchanged)"
+                ),
+            }
+        backup = backup_path_for(path)
+        backup.write_bytes(raw)
+        path.write_text(proposed, encoding="utf-8")
         return {
             "ok": True, "path": str(path), "changed": True,
             "backup": str(backup),
@@ -473,13 +601,15 @@ def install_mcp_clients(
     agents: list[str],
     home: str | Path | None = None,
     dry_run: bool = False,
+    config_dir: str | Path | None = None,
 ) -> dict:
     """Register each requested agent client (shared installer)."""
     results: dict[str, dict] = {}
     for name in agents:
         if name == "claude":
             results[name] = install_claude_mcp(
-                vault_root, home=home, dry_run=dry_run)
+                vault_root, home=home, dry_run=dry_run,
+                config_dir=config_dir)
         elif name == "codex":
             results[name] = install_codex_mcp(
                 vault_root, home=home, dry_run=dry_run)
