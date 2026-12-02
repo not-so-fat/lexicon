@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written into the vault. Without `--agent`, setup registers
   nothing.
 
+## [0.2.0] - 2026-12-02
+
+Make setup uv-first, install triage deny rules, add meeting, idea, and clipping capture, and ship workflow guides and MCP client registration.
+
+- 9be134d NOT-732: Lexicon: package workflow guides and register MCP clients from setup (#34)
+- e5f100c NOT-731: Lexicon: install owner-only triage deny rules from setup and doctor (#33)
+- f9f390c NOT-730: Lexicon: capture meetings, ideas, and clippings through CLI and MCP (#32)
+- fbd472c NOT-729: Lexicon: lead SETUP.md with uv installation (#31)
+
 ## [0.1.0] - 2026-12-01
 
 First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
