@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+Make setup uv-first, install triage deny rules, add meeting, idea, and clipping capture, and ship workflow guides and MCP client registration.
+
 ### Added
 
 - Capture meetings, ideas, and clippings through `lexicon capture
@@ -18,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sources/Meetings/<area>/`, `Sources/Ideas/<area>/`, and
   `Sources/Clippings/`, deduplicate by content hash under the vault
   write lock, and commit/sync like other captures. See
-  `docs/CAPTURE.md` for the exact CLI and MCP inputs.
+  `docs/CAPTURE.md` for the exact CLI and MCP inputs (#32).
 - Packaged workflow guides (`process_meeting`, `triage_area`,
   `weekly_review`) served by the engine through `lexicon guide`,
   the `lexicon_guide` MCP tool, and MCP prompts (`prompts/list` /
@@ -35,16 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--root` argv. Existing servers/configuration are preserved,
   backups precede changes, repeats are no-ops, and nothing is
   written into the vault. Without `--agent`, setup registers
-  nothing.
+  nothing (#34).
 
-## [0.2.0] - 2026-12-02
+### Changed
 
-Make setup uv-first, install triage deny rules, add meeting, idea, and clipping capture, and ship workflow guides and MCP client registration.
-
-- 9be134d NOT-732: Lexicon: package workflow guides and register MCP clients from setup (#34)
-- e5f100c NOT-731: Lexicon: install owner-only triage deny rules from setup and doctor (#33)
-- f9f390c NOT-730: Lexicon: capture meetings, ideas, and clippings through CLI and MCP (#32)
-- fbd472c NOT-729: Lexicon: lead SETUP.md with uv installation (#31)
+- Lead `docs/SETUP.md` with `uv tool install lexicon-kb` and
+  `lexicon setup`, with `install.sh` available as a fallback (#31).
+- Install owner-only triage deny rules for Claude Code and Codex with
+  `lexicon setup --fix-deny` or repair them with `lexicon doctor --fix`
+  (#33).
 
 ## [0.1.0] - 2026-12-01
 
