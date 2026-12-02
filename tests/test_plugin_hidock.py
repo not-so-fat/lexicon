@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 
-PLUGIN = (
-    Path(__file__).resolve().parent.parent / "plugins" / "hidock" / "lexicon_hidock.py"
-)
-_spec = importlib.util.spec_from_file_location("lexicon_hidock", PLUGIN)
-hd = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hd)
+from lexicon.cli import main
+from lexicon.plugins import hidock as hd
 
 RECORDED = """---
 signature: sig-meeting-001
@@ -58,7 +53,9 @@ def test_export_writes_one_record_per_recording(tmp_path, capsys):
     org = _organizer(tmp_path)
     out = tmp_path / "records"
 
-    code = hd.main(["export", "--organizer-output", str(org), "--out", str(out)])
+    code = main(
+        ["hidock", "export", "--organizer-output", str(org), "--out", str(out)]
+    )
     assert code == 0
 
     files = sorted(out.glob("*.json"))
@@ -93,11 +90,12 @@ def test_capture_dir_into_temp_vault_and_rerun_dedupes(vault, tmp_path, capsys):
     org = _organizer(tmp_path)
     out = tmp_path / "records"
     assert (
-        hd.main(["export", "--organizer-output", str(org), "--out", str(out)]) == 0
+        main(["hidock", "export", "--organizer-output", str(org),
+              "--out", str(out)]) == 0
     )
     capsys.readouterr()
 
-    code = hd.main(["capture-dir", str(out), "--root", str(vault)])
+    code = main(["--root", str(vault), "hidock", "capture-dir", str(out)])
     assert code == 0
     first_out = capsys.readouterr().out
     assert "created Sources/Transcripts/HiDock/sig-meeting-001.md" in first_out
@@ -118,7 +116,7 @@ def test_capture_dir_into_temp_vault_and_rerun_dedupes(vault, tmp_path, capsys):
     assert "Speaker 1: Did you see the new outline?" in text
     before = {path.name: path.read_bytes() for path in notes}
 
-    rerun = hd.main(["capture-dir", str(out), "--root", str(vault)])
+    rerun = main(["--root", str(vault), "hidock", "capture-dir", str(out)])
     assert rerun == 0
     second_out = capsys.readouterr().out
     assert "exists Sources/Transcripts/HiDock/sig-meeting-001.md" in second_out
@@ -131,10 +129,11 @@ def test_lexicon_root_honored_without_flag(vault, tmp_path, capsys, monkeypatch)
     org = _organizer(tmp_path)
     out = tmp_path / "records"
     assert (
-        hd.main(["export", "--organizer-output", str(org), "--out", str(out)]) == 0
+        main(["hidock", "export", "--organizer-output", str(org),
+              "--out", str(out)]) == 0
     )
     monkeypatch.setenv("LEXICON_ROOT", str(vault))
-    assert hd.main(["capture-dir", str(out)]) == 0
+    assert main(["hidock", "capture-dir", str(out)]) == 0
     assert (vault / "Sources/Transcripts/HiDock/sig-meeting-001.md").is_file()
 
 
@@ -165,12 +164,28 @@ def test_run_uses_temp_output_then_exports_and_captures(
     )
     monkeypatch.setenv("HIDOCK_ORGANIZER_ROOT", str(organizer))
 
-    code = hd.main(["run", "--root", str(vault)])
+    code = main(["--root", str(vault), "hidock", "run"])
     assert code == 0
     out = capsys.readouterr().out
     assert "created Sources/Transcripts/HiDock/sig-stub-001.md" in out
     # The organizer wrote to a temp dir, not its configured output.
     assert not real_output.exists()
+
+
+def test_export_missing_organizer_dir_fails(tmp_path, capsys):
+    code = main(
+        ["hidock", "export", "--organizer-output", str(tmp_path / "nope"),
+         "--out", str(tmp_path / "records")]
+    )
+    assert code == 2
+    assert "not_found" in capsys.readouterr().err
+
+
+def test_run_without_organizer_root_fails(vault, capsys, monkeypatch):
+    monkeypatch.delenv("HIDOCK_ORGANIZER_ROOT", raising=False)
+    code = main(["--root", str(vault), "hidock", "run"])
+    assert code == 2
+    assert "missing_config" in capsys.readouterr().err
 
 
 def test_stable_id_prefers_signature_else_filename_hash():

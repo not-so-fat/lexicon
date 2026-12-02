@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fireflies ingestion plugin for Lexicon (optional).
 
 Fetches Fireflies transcripts over GraphQL and feeds them to the engine as
@@ -7,12 +6,12 @@ and the fetch/dedupe rules; the engine owns paths, validation, dedupe of
 stored notes, and indexing.
 
 Usage:
-  python3 plugins/fireflies/lexicon_fireflies.py fetch-date YYYY-MM-DD --account ACCOUNT [--emit-only] [--root PATH]
-  python3 plugins/fireflies/lexicon_fireflies.py fetch ID --account ACCOUNT [--emit-only] [--root PATH]
+  lexicon fireflies fetch-date YYYY-MM-DD --account ACCOUNT [--emit-only]
+  lexicon fireflies fetch ID --account ACCOUNT [--emit-only]
 
   --emit-only  Print records as JSON Lines instead of capturing them.
-  --root PATH  Vault root passed through to `lexicon capture`
-               (otherwise the engine resolves LEXICON_ROOT or walks up).
+  The global --root selects the vault for capture (otherwise the engine
+  resolves LEXICON_ROOT or walks up).
 
 Credentials (per account) come from the environment, or from
 `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/fireflies.env`:
@@ -36,42 +35,40 @@ Each transcript becomes one record::
    "timestamp": <ISO UTC>, "title": <title>, "area": <area>?,
    "account": <account>, "body": <markdown>}
 
-Without --emit-only, each record is piped to::
+Without --emit-only, each record is captured in-process through the
+engine capture path (the equivalent of ``lexicon capture --kind
+transcript --origin fireflies --format record``). Notes land under
+`Sources/Transcripts/Fireflies/<account>/`.
 
-  lexicon capture --kind transcript --origin fireflies --format record --input -
-
-Notes land under `Sources/Transcripts/Fireflies/<account>/`.
-
-Requires: requests (see requirements.txt).
+Stdlib only (``urllib.request`` for one GraphQL POST).
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
-import subprocess
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
-import requests
+from lexicon.capture import capture as engine_capture
+from lexicon.commands import capture as capture_cmd
+from lexicon.errors import LexiconError
+from lexicon.plugins import plugins_dir
+from lexicon.vault import Vault
 
 URL = "https://api.fireflies.ai/graphql"
 ORIGIN = "fireflies"
 MIN_DURATION_MIN = 5
 TIME_BUCKET_MS = 15 * 60 * 1000
-
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(os.path.dirname(PLUGIN_DIR))
+GRAPHQL_TIMEOUT = 30
 
 
 def plugin_env_path() -> str:
     """Config file holding credentials. Always outside any vault."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
-        os.path.expanduser("~"), ".config"
-    )
-    return os.path.join(base, "lexicon", "plugins", "fireflies.env")
+    return str(plugins_dir() / "fireflies.env")
 
 
 def load_plugin_env(path: str | None = None) -> None:
@@ -101,7 +98,7 @@ def get_config(account: str) -> dict:
 
 
 def validate_config(config: dict, account: str) -> None:
-    """Exit with a friendly message when required variables are missing."""
+    """Raise when required variables are missing."""
     key = config["name"]
     missing = []
     if not config["api_key"]:
@@ -110,66 +107,102 @@ def validate_config(config: dict, account: str) -> None:
         missing.append(f"EMAIL_{key}")
     if not missing:
         return
-    print(f"Configuration error for account '{account}':", file=sys.stderr)
-    print("  Missing or empty: " + ", ".join(missing), file=sys.stderr)
-    print(
-        f"  Set them in the environment or in {plugin_env_path()} "
-        "(see plugins/fireflies/README.md).",
-        file=sys.stderr,
+    raise LexiconError(
+        "missing_config",
+        f"Configuration error for account '{account}': missing or empty "
+        f"{', '.join(missing)}; set them in the environment or in "
+        f"{plugin_env_path()} (see docs/plugins/fireflies.md).",
     )
-    sys.exit(1)
 
 
-def run_query(query: str, config: dict, variables: dict | None = None) -> dict:
-    """POST one GraphQL query. Exits 1 on transport or API errors."""
+def _api_error(status: int, reason: str, detail: object, account: str) -> LexiconError:
+    message = f"API request failed ({status} {reason}). {detail}"
+    if status in (401, 403):
+        message += (
+            f" Check that FIREFLIES_API_KEY_{account} is correct and not expired."
+        )
+    return LexiconError("fireflies_api_error", message)
+
+
+def _error_body(raw: bytes) -> object:
+    try:
+        text = raw.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return text.strip()
+    if isinstance(parsed, dict):
+        return parsed.get("errors", parsed) or text.strip()
+    return parsed
+
+
+def run_query(
+    query: str, config: dict, variables: dict | None = None,
+    timeout: int = GRAPHQL_TIMEOUT,
+) -> dict:
+    """POST one GraphQL query. Raises LexiconError on transport or API errors."""
     if not config["api_key"]:
         validate_config(config, config["name"])
-    headers = {
-        "Authorization": f"Bearer {config['api_key']}",
-        "Content-Type": "application/json",
-    }
+    payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+    request = urllib.request.Request(
+        URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {config['api_key']}")
     try:
-        response = requests.post(
-            URL, json={"query": query, "variables": variables}, headers=headers
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            raw = response.read()
+            headers = getattr(response, "headers", None)
+            content_type = headers.get("content-type", "") if headers else ""
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+        raise _api_error(
+            exc.code, exc.reason or "", _error_body(raw), config["name"]
+        ) from exc
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        raise LexiconError(
+            "fireflies_unavailable", f"API request failed: {reason}"
+        ) from exc
+    body: dict = {}
+    if content_type.startswith("application/json"):
+        try:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError) as exc:
+            raise LexiconError(
+                "fireflies_api_error",
+                f"API request failed ({status}): invalid JSON response.",
+            ) from exc
+        if isinstance(parsed, dict):
+            body = parsed
+    if status >= 400:
+        raise _api_error(
+            status, "", body.get("errors", body) if body else "", config["name"]
         )
-        body = (
-            response.json()
-            if response.headers.get("content-type", "").startswith("application/json")
-            else {}
-        )
-        if not response.ok:
-            err = body.get("errors", body) or response.text
-            print(
-                f"API request failed ({response.status_code} {response.reason}).",
-                file=sys.stderr,
-            )
-            print(err, file=sys.stderr)
-            if response.status_code in (401, 403):
-                print(
-                    f"Check that FIREFLIES_API_KEY_{config['name']} is correct "
-                    "and not expired.",
-                    file=sys.stderr,
-                )
-            sys.exit(1)
-        return body.get("data", {})
-    except requests.exceptions.RequestException as exc:
-        print(f"FATAL: API request failed. {exc}", file=sys.stderr)
-        sys.exit(1)
+    return body.get("data", {})
 
 
 def parse_date(date_str: str) -> datetime:
-    """Return datetime for date_str. Exit with friendly error if format is wrong."""
+    """Return datetime for date_str. Raise on a wrong format."""
     if not date_str or not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str.strip()):
-        print("Invalid date. Use YYYY-MM-DD (e.g. 2026-02-17).", file=sys.stderr)
-        sys.exit(1)
+        raise LexiconError(
+            "invalid_params", "Invalid date. Use YYYY-MM-DD (e.g. 2026-02-17)."
+        )
     try:
         return datetime.strptime(date_str.strip(), "%Y-%m-%d")
-    except ValueError:
-        print(
+    except ValueError as exc:
+        raise LexiconError(
+            "invalid_params",
             f"Invalid date '{date_str}'. Use YYYY-MM-DD (e.g. 2026-02-17).",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        ) from exc
 
 
 def dedup_transcripts(
@@ -282,60 +315,33 @@ def list_for_date(date_str: str, config: dict) -> list[dict]:
     return transcripts
 
 
-def _lexicon_env() -> dict:
-    """Subprocess env where `python -m lexicon` resolves from this checkout.
-
-    The plugin ships with the engine, so the checkout's `src/` always wins
-    when present; otherwise fall back to whatever `lexicon` is installed.
-    """
-    env = dict(os.environ)
-    src = os.path.join(REPO_ROOT, "src")
-    if os.path.isdir(src):
-        parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-        if not parts or parts[0] != src:
-            parts.insert(0, src)
-        env["PYTHONPATH"] = os.pathsep.join(parts)
-    return env
-
-
-def capture_record(record: dict, root: str | None) -> tuple[bool, str]:
-    """Pipe one record through `lexicon capture`. Returns (ok, output)."""
-    cmd = [sys.executable, "-m", "lexicon"]
-    if root:
-        cmd += ["--root", root]
-    cmd += [
-        "capture",
-        "--kind",
-        "transcript",
-        "--origin",
-        ORIGIN,
-        "--format",
-        "record",
-        "--input",
-        "-",
-    ]
-    proc = subprocess.run(
-        cmd,
-        input=json.dumps(record),
-        capture_output=True,
-        text=True,
-        env=_lexicon_env(),
-    )
-    output = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode == 0, output.strip()
+def capture_record(record: dict, vault: Vault) -> tuple[bool, str]:
+    """Capture one record through the engine (in-process). Returns (ok, output)."""
+    try:
+        result = engine_capture(
+            vault,
+            kind="transcript",
+            origin=ORIGIN,
+            raw=json.dumps(record),
+            fmt="record",
+        )
+    except LexiconError as exc:
+        return False, f"error [{exc.code}]: {exc.message}"
+    return True, capture_cmd.render(result)
 
 
 def emit_or_capture(
-    records: list[dict], *, emit_only: bool, root: str | None
+    records: list[dict], *, emit_only: bool, vault: Vault | None
 ) -> int:
     """Print records as JSON Lines, or capture each through the engine."""
     if emit_only:
         for record in records:
             print(json.dumps(record))
         return 0
+    assert vault is not None
     failures = 0
     for record in records:
-        ok, output = capture_record(record, root)
+        ok, output = capture_record(record, vault)
         if output:
             print(output)
         if not ok:
@@ -344,7 +350,7 @@ def emit_or_capture(
 
 
 def fetch_date_command(
-    date_str: str, config: dict, *, emit_only: bool, root: str | None
+    date_str: str, config: dict, *, emit_only: bool, vault: Vault | None
 ) -> int:
     """Fetch every transcript for a date, dedupe, and emit or capture records."""
     transcripts = list_for_date(date_str, config)
@@ -375,11 +381,11 @@ def fetch_date_command(
             f"Skipped {skipped_empty} transcript(s) with no sentences.",
             file=sys.stderr,
         )
-    return emit_or_capture(records, emit_only=emit_only, root=root)
+    return emit_or_capture(records, emit_only=emit_only, vault=vault)
 
 
 def fetch_command(
-    meeting_id: str, config: dict, *, emit_only: bool, root: str | None
+    meeting_id: str, config: dict, *, emit_only: bool, vault: Vault | None
 ) -> int:
     """Fetch one transcript by ID and emit or capture its record."""
     detail = fetch_detail(meeting_id, config)
@@ -390,46 +396,4 @@ def fetch_command(
     if record is None:
         print(f"Transcript {meeting_id} has no sentences.", file=sys.stderr)
         return 1
-    return emit_or_capture([record], emit_only=emit_only, root=root)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Fireflies ingestion plugin for Lexicon."
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-    date_p = sub.add_parser("fetch-date", help="Fetch transcripts for a date.")
-    date_p.add_argument("date", help="YYYY-MM-DD")
-    date_p.add_argument("--account", default="personal", help="Credential suffix.")
-    date_p.add_argument(
-        "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
-    )
-    date_p.add_argument("--root", default=None, help="Vault root for capture.")
-    fetch_p = sub.add_parser("fetch", help="Fetch one transcript by ID.")
-    fetch_p.add_argument("id", help="Fireflies transcript ID")
-    fetch_p.add_argument("--account", default="personal", help="Credential suffix.")
-    fetch_p.add_argument(
-        "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
-    )
-    fetch_p.add_argument("--root", default=None, help="Vault root for capture.")
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    load_plugin_env()
-    config = get_config(args.account)
-    validate_config(config, args.account)
-    if args.command == "fetch-date":
-        return fetch_date_command(
-            args.date, config, emit_only=args.emit_only, root=args.root
-        )
-    if args.command == "fetch":
-        return fetch_command(
-            args.id, config, emit_only=args.emit_only, root=args.root
-        )
-    raise AssertionError(f"unknown command: {args.command}")
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return emit_or_capture([record], emit_only=emit_only, vault=vault)

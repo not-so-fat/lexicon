@@ -2,39 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
+import io
 import json
-import sys
-import types
-from datetime import datetime, timezone
+import urllib.error
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-# Tests never hit the network: stub `requests` before importing the plugin so
-# this module also passes where the plugin-only dependency is not installed.
-_requests_stub = types.ModuleType("requests")
-_requests_stub.exceptions = types.SimpleNamespace(
-    RequestException=type("RequestException", (Exception,), {})
-)
-
-
-def _no_network(*args, **kwargs):  # pragma: no cover - replaced by fixtures
-    raise AssertionError("network disabled in tests")
-
-
-_requests_stub.post = _no_network
-sys.modules.setdefault("requests", _requests_stub)
-
-PLUGIN = (
-    Path(__file__).resolve().parent.parent
-    / "plugins"
-    / "fireflies"
-    / "lexicon_fireflies.py"
-)
-_spec = importlib.util.spec_from_file_location("lexicon_fireflies", PLUGIN)
-ff = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ff)
+from lexicon.cli import main
+from lexicon.plugins import fireflies as ff
 
 ACCOUNT = "acct"
 API_KEY = "ff-test-key-001"
@@ -116,17 +94,21 @@ DETAILS = {
 }
 
 
-class _FakeResponse:
+class _FakeHTTPResponse:
     def __init__(self, payload: dict):
         self._payload = payload
-        self.ok = True
-        self.status_code = 200
+        self.status = 200
         self.reason = "OK"
         self.headers = {"content-type": "application/json"}
-        self.text = json.dumps(payload)
 
-    def json(self):
-        return self._payload
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 @pytest.fixture
@@ -134,19 +116,21 @@ def graphql(monkeypatch):
     """Serve canned Fireflies responses; record which details were fetched."""
     fetched: list[str] = []
 
-    def fake_post(url, json=None, headers=None):
-        assert url == ff.URL
-        assert headers["Authorization"] == f"Bearer {API_KEY}"
-        query = (json or {}).get("query", "")
-        variables = (json or {}).get("variables") or {}
+    def fake_urlopen(request, timeout=None):
+        assert request.full_url == ff.URL
+        assert request.get_header("Authorization") == f"Bearer {API_KEY}"
+        assert "Authorization" not in request.headers
+        body = json.loads(request.data.decode("utf-8"))
+        query = body.get("query", "")
+        variables = body.get("variables") or {}
         if "transcripts(" in query:
-            return _FakeResponse({"data": {"transcripts": SUMMARIES}})
+            return _FakeHTTPResponse({"data": {"transcripts": SUMMARIES}})
         if "transcript(" in query:
             fetched.append(variables.get("id"))
-            return _FakeResponse({"data": {"transcript": DETAILS.get(variables.get("id"))}})
+            return _FakeHTTPResponse({"data": {"transcript": DETAILS.get(variables.get("id"))}})
         raise AssertionError(f"unexpected query: {query[:60]}")
 
-    monkeypatch.setattr(sys.modules["requests"], "post", fake_post)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     return fetched
 
 
@@ -170,8 +154,9 @@ def _note_paths(vault: Path, account: str = ACCOUNT) -> list[Path]:
 
 
 def test_fetch_date_captures_deduped_records(vault, capsys, graphql, creds):
-    code = ff.main(
-        ["fetch-date", "2026-03-10", "--account", ACCOUNT, "--root", str(vault)]
+    code = main(
+        ["--root", str(vault), "fireflies", "fetch-date", "2026-03-10",
+         "--account", ACCOUNT]
     )
     assert code == 0
     assert graphql == ["ff-own-001", "ff-other-004"]
@@ -196,8 +181,9 @@ def test_fetch_date_captures_deduped_records(vault, capsys, graphql, creds):
 
 
 def test_second_run_dedupes_without_rewrite(vault, capsys, graphql, creds):
-    first = ff.main(
-        ["fetch-date", "2026-03-10", "--account", ACCOUNT, "--root", str(vault)]
+    first = main(
+        ["--root", str(vault), "fireflies", "fetch-date", "2026-03-10",
+         "--account", ACCOUNT]
     )
     assert first == 0
     capsys.readouterr()
@@ -205,8 +191,9 @@ def test_second_run_dedupes_without_rewrite(vault, capsys, graphql, creds):
         path.name: path.read_bytes() for path in _note_paths(vault)
     }
 
-    second = ff.main(
-        ["fetch-date", "2026-03-10", "--account", ACCOUNT, "--root", str(vault)]
+    second = main(
+        ["--root", str(vault), "fireflies", "fetch-date", "2026-03-10",
+         "--account", ACCOUNT]
     )
     assert second == 0
     out = capsys.readouterr().out
@@ -218,7 +205,7 @@ def test_second_run_dedupes_without_rewrite(vault, capsys, graphql, creds):
 
 def test_lexicon_root_honored_without_flag(vault, capsys, graphql, creds, monkeypatch):
     monkeypatch.setenv("LEXICON_ROOT", str(vault))
-    code = ff.main(["fetch-date", "2026-03-10", "--account", ACCOUNT])
+    code = main(["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT])
     assert code == 0
     assert (
         vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
@@ -228,15 +215,10 @@ def test_lexicon_root_honored_without_flag(vault, capsys, graphql, creds, monkey
 def test_emit_only_prints_json_lines_and_writes_nothing(
     vault, capsys, graphql, creds
 ):
-    code = ff.main(
+    code = main(
         [
-            "fetch-date",
-            "2026-03-10",
-            "--account",
-            ACCOUNT,
-            "--emit-only",
-            "--root",
-            str(vault),
+            "--root", str(vault), "fireflies", "fetch-date", "2026-03-10",
+            "--account", ACCOUNT, "--emit-only",
         ]
     )
     assert code == 0
@@ -259,7 +241,10 @@ def test_emit_only_prints_json_lines_and_writes_nothing(
 
 
 def test_fetch_single_transcript(vault, capsys, graphql, creds):
-    code = ff.main(["fetch", "ff-own-001", "--account", ACCOUNT, "--root", str(vault)])
+    code = main(
+        ["--root", str(vault), "fireflies", "fetch", "ff-own-001",
+         "--account", ACCOUNT]
+    )
     assert code == 0
     assert graphql == ["ff-own-001"]
     assert (
@@ -267,8 +252,9 @@ def test_fetch_single_transcript(vault, capsys, graphql, creds):
     ).is_file()
 
     capsys.readouterr()
-    missing = ff.main(
-        ["fetch", "ff-nope-999", "--account", ACCOUNT, "--root", str(vault)]
+    missing = main(
+        ["--root", str(vault), "fireflies", "fetch", "ff-nope-999",
+         "--account", ACCOUNT]
     )
     assert missing == 1
 
@@ -294,8 +280,9 @@ def test_credentials_from_config_file(tmp_path, capsys, graphql, monkeypatch):
     monkeypatch.delenv(f"EMAIL_{ACCOUNT}", raising=False)
     monkeypatch.delenv(f"AREA_{ACCOUNT}", raising=False)
 
-    code = ff.main(
-        ["fetch-date", "2026-03-10", "--account", ACCOUNT, "--emit-only"]
+    code = main(
+        ["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT,
+         "--emit-only"]
     )
     assert code == 0
     out = capsys.readouterr().out
@@ -305,7 +292,7 @@ def test_credentials_from_config_file(tmp_path, capsys, graphql, monkeypatch):
 def test_credentials_never_read_from_or_written_to_vault(
     vault, capsys, graphql, monkeypatch, tmp_path
 ):
-    (vault / ".env").write_text(
+    (vault / "fireflies.env").write_text(
         f"FIREFLIES_API_KEY_{ACCOUNT}={API_KEY}\nEMAIL_{ACCOUNT}={EMAIL}\n",
         encoding="utf-8",
     )
@@ -316,19 +303,24 @@ def test_credentials_never_read_from_or_written_to_vault(
     monkeypatch.delenv(f"EMAIL_{ACCOUNT}", raising=False)
     monkeypatch.delenv(f"AREA_{ACCOUNT}", raising=False)
 
-    with pytest.raises(SystemExit) as excinfo:
-        ff.main(["fetch-date", "2026-03-10", "--account", ACCOUNT, "--emit-only"])
-    assert excinfo.value.code == 1
+    code = main(
+        ["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT,
+         "--emit-only"]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "missing_config" in err
 
     monkeypatch.setenv(f"FIREFLIES_API_KEY_{ACCOUNT}", API_KEY)
     monkeypatch.setenv(f"EMAIL_{ACCOUNT}", EMAIL)
     monkeypatch.setenv(f"AREA_{ACCOUNT}", AREA)
-    code = ff.main(
-        ["fetch-date", "2026-03-10", "--account", ACCOUNT, "--root", str(vault)]
+    code = main(
+        ["--root", str(vault), "fireflies", "fetch-date", "2026-03-10",
+         "--account", ACCOUNT]
     )
     assert code == 0
     for path in vault.rglob("*"):
-        if path.is_file() and path.name != ".env":
+        if path.is_file() and path.name != "fireflies.env":
             assert API_KEY not in path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -351,21 +343,67 @@ def test_fetch_with_account_kite_lands_under_kite(
     empty_config.mkdir()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(empty_config))
 
-    code = ff.main(
-        ["fetch", "ff-own-001", "--account", "kite", "--root", str(vault)]
+    code = main(
+        ["--root", str(vault), "fireflies", "fetch", "ff-own-001",
+         "--account", "kite"]
     )
     assert code == 0
     assert (vault / "Sources/Transcripts/Fireflies/kite/ff-own-001.md").is_file()
     assert not (vault / "Sources/Transcripts/fireflies").exists()
 
     capsys.readouterr()
-    code = ff.main(
+    code = main(
         [
-            "fetch", "ff-own-001", "--account", "kite",
-            "--emit-only", "--root", str(vault),
+            "--root", str(vault), "fireflies", "fetch", "ff-own-001",
+            "--account", "kite", "--emit-only",
         ]
     )
     assert code == 0
     out = capsys.readouterr().out
     record = json.loads([line for line in out.splitlines() if line.strip()][0])
     assert record["account"] == "kite"
+
+
+def test_network_error_becomes_unavailable(capsys, creds, monkeypatch):
+    def failing_urlopen(request, timeout=None):
+        raise urllib.error.URLError("boom")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
+    code = main(
+        ["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT,
+         "--emit-only"]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "error [fireflies_unavailable]" in err
+
+
+def test_unauthorized_becomes_api_error_with_hint(capsys, creds, monkeypatch):
+    body = json.dumps({"errors": [{"message": "bad key"}]}).encode("utf-8")
+
+    def denied_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            ff.URL, 401, "Unauthorized", {"content-type": "application/json"},
+            io.BytesIO(body),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", denied_urlopen)
+    code = main(
+        ["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT,
+         "--emit-only"]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "error [fireflies_api_error]" in err
+    assert f"FIREFLIES_API_KEY_{ACCOUNT}" in err
+
+
+def test_invalid_date_rejected(vault, capsys, graphql, creds):
+    code = main(
+        ["--root", str(vault), "fireflies", "fetch-date", "10 March 2026",
+         "--account", ACCOUNT, "--emit-only"]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "invalid_params" in err
+    assert _note_paths(vault) == []

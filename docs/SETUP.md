@@ -249,8 +249,8 @@ Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git 
 
 The base setup needs only the engine, the vault, and QMD. Two optional ingestion plugins feed transcripts through the same capture contract:
 
-- [Fireflies](../plugins/fireflies/README.md), a vendor transcript importer.
-- [HiDock](../plugins/hidock/README.md), which exports on a device-connected host and captures anywhere, including a headless VPS.
+- [Fireflies](plugins/fireflies.md), a vendor transcript importer.
+- [HiDock](plugins/hidock.md), which exports on a device-connected host and captures anywhere, including a headless VPS.
 
 ## Search backend
 

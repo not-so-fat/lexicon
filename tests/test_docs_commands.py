@@ -1,8 +1,8 @@
 """Every ``lexicon`` command shown in the docs must exist on this branch.
 
-Scans fenced code blocks in ``docs/*.md``, ``adapters/**``, and
-``plugins/*/README.md`` for shell lines starting with ``lexicon ``, then
-probes ``python -m lexicon <subcommand path> --help`` for each one, so no
+Scans fenced code blocks in ``docs/**/*.md`` and ``adapters/**`` for
+shell lines starting with ``lexicon ``, then probes
+``python -m lexicon <subcommand path> --help`` for each one, so no
 documented subcommand can go missing.
 """
 
@@ -18,11 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _doc_files() -> list[Path]:
-    files: list[Path] = sorted((ROOT / "docs").glob("*.md"))
+    files: list[Path] = sorted((ROOT / "docs").rglob("*.md"))
     adapters = ROOT / "adapters"
     if adapters.is_dir():
         files.extend(sorted(p for p in adapters.rglob("*") if p.is_file()))
-    files.extend(sorted((ROOT / "plugins").glob("*/README.md")))
     return files
 
 
@@ -95,7 +94,7 @@ def test_documented_lexicon_subcommands_exist():
                     f"`{' '.join(probe[2:])}` exited {proc.returncode}: "
                     f"{proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else ''}"
                 )
-    assert checked > 0, "no fenced `lexicon` lines found in docs/adapters/plugins"
+    assert checked > 0, "no fenced `lexicon` lines found in docs/adapters"
     assert not failures, "documented commands with no such subcommand:\n" + "\n".join(
         failures
     )

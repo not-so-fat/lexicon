@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """HiDock ingestion plugin for Lexicon (optional).
 
 Converts hinotes_organizer Markdown output into transcript capture records
@@ -8,21 +7,24 @@ of stored notes, and indexing.
 
 Two-host flow (device host and vault host may differ):
 
-  python3 plugins/hidock/lexicon_hidock.py export --organizer-output DIR --out DIR
-  python3 plugins/hidock/lexicon_hidock.py capture-dir DIR [--root PATH]
+  lexicon hidock export --organizer-output DIR --out DIR
+  lexicon hidock capture-dir DIR
 
   `export` runs on the device-connected host. It reads hinotes_organizer
   Markdown output from DIR (outside the vault) and writes one record JSON
   per recording to --out. Move that directory to any host, then
-  `capture-dir` captures every record file through `lexicon capture`.
+  `capture-dir` captures every record file through the engine.
 
 One-host flow (device and vault on the same machine):
 
-  python3 plugins/hidock/lexicon_hidock.py run [--limit N] [--root PATH]
+  lexicon hidock run [--limit N]
 
   Runs the organizer into a temp output directory, then exports and
   captures. Requires HIDOCK_ORGANIZER_ROOT (and optionally HIDOCK_CONFIG)
   in the environment.
+
+The global --root selects the vault for capture (otherwise the engine
+resolves LEXICON_ROOT or walks up).
 
 Each recording becomes one record::
 
@@ -38,7 +40,6 @@ Stdlib only.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -47,10 +48,12 @@ import subprocess
 import sys
 import tempfile
 
-ORIGIN = "hidock"
+from lexicon.capture import capture as engine_capture
+from lexicon.commands import capture as capture_cmd
+from lexicon.errors import LexiconError
+from lexicon.vault import Vault
 
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(os.path.dirname(PLUGIN_DIR))
+ORIGIN = "hidock"
 
 FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---", re.DOTALL)
 DATE_RE = re.compile(r"^(\d{4})[/-](\d{2})[/-](\d{2})")
@@ -121,8 +124,10 @@ def build_record(basename: str, text: str) -> dict | None:
 def export_records(organizer_output: str, out_dir: str) -> list[str]:
     """Write one record JSON per organizer Markdown file. Returns paths."""
     if not os.path.isdir(organizer_output):
-        print(f"Organizer output is not a directory: {organizer_output}", file=sys.stderr)
-        raise SystemExit(1)
+        raise LexiconError(
+            "not_found",
+            f"Organizer output is not a directory: {organizer_output}",
+        )
     os.makedirs(out_dir, exist_ok=True)
     written: list[str] = []
     for name in sorted(os.listdir(organizer_output)):
@@ -145,46 +150,23 @@ def export_records(organizer_output: str, out_dir: str) -> list[str]:
     return written
 
 
-def _lexicon_env() -> dict:
-    """Subprocess env where `python -m lexicon` resolves from this checkout.
-
-    The plugin ships with the engine, so the checkout's `src/` always wins
-    when present; otherwise fall back to whatever `lexicon` is installed.
-    """
-    env = dict(os.environ)
-    src = os.path.join(REPO_ROOT, "src")
-    if os.path.isdir(src):
-        parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-        if not parts or parts[0] != src:
-            parts.insert(0, src)
-        env["PYTHONPATH"] = os.pathsep.join(parts)
-    return env
-
-
-def capture_file(path: str, root: str | None) -> tuple[bool, str]:
-    """Capture one record file through `lexicon capture`."""
-    cmd = [sys.executable, "-m", "lexicon"]
-    if root:
-        cmd += ["--root", root]
-    cmd += [
-        "capture",
-        "--kind",
-        "transcript",
-        "--origin",
-        ORIGIN,
-        "--format",
-        "record",
-        "--input",
-        path,
-    ]
-    proc = subprocess.run(
-        cmd, capture_output=True, text=True, env=_lexicon_env()
-    )
-    output = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode == 0, output.strip()
+def capture_file(path: str, vault: Vault) -> tuple[bool, str]:
+    """Capture one record file through the engine (in-process)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return False, f"error [not_found]: cannot read {path}: {exc}"
+    try:
+        result = engine_capture(
+            vault, kind="transcript", origin=ORIGIN, raw=raw, fmt="record"
+        )
+    except LexiconError as exc:
+        return False, f"error [{exc.code}]: {exc.message}"
+    return True, capture_cmd.render(result)
 
 
-def capture_dir(records_dir: str, root: str | None) -> int:
+def capture_dir(records_dir: str, vault: Vault) -> int:
     """Capture every record JSON in DIR through the engine."""
     if not os.path.isdir(records_dir):
         print(f"Records directory not found: {records_dir}", file=sys.stderr)
@@ -200,7 +182,7 @@ def capture_dir(records_dir: str, root: str | None) -> int:
         return 0
     failures = 0
     for name in names:
-        ok, output = capture_file(os.path.join(records_dir, name), root)
+        ok, output = capture_file(os.path.join(records_dir, name), vault)
         if output:
             print(output)
         if not ok:
@@ -211,16 +193,16 @@ def capture_dir(records_dir: str, root: str | None) -> int:
 def _resolve_organizer_root() -> str:
     root = (os.getenv("HIDOCK_ORGANIZER_ROOT") or "").strip()
     if not root:
-        print(
+        raise LexiconError(
+            "missing_config",
             "Configuration error: set HIDOCK_ORGANIZER_ROOT to your "
             "hinotes_organizer checkout.",
-            file=sys.stderr,
         )
-        raise SystemExit(1)
     root = os.path.expanduser(root)
     if not os.path.isdir(root):
-        print(f"HIDOCK_ORGANIZER_ROOT is not a directory: {root}", file=sys.stderr)
-        raise SystemExit(1)
+        raise LexiconError(
+            "not_found", f"HIDOCK_ORGANIZER_ROOT is not a directory: {root}"
+        )
     return root
 
 
@@ -231,9 +213,11 @@ def _resolve_config(organizer_root: str) -> str:
     else:
         config = os.path.expanduser(config)
     if not os.path.isfile(config):
-        print(f"Missing config: {config}", file=sys.stderr)
-        print("Copy config.example.yaml to config.yaml in hinotes_organizer.", file=sys.stderr)
-        raise SystemExit(1)
+        raise LexiconError(
+            "not_found",
+            f"Missing config: {config} "
+            "(copy config.example.yaml to config.yaml in hinotes_organizer).",
+        )
     return config
 
 
@@ -264,17 +248,16 @@ def _write_temp_config(config_path: str, output_dir: str, dest_path: str) -> Non
                 patched = True
                 break
     if not patched:
-        print(
+        raise LexiconError(
+            "invalid_config",
             f"Could not find output.dir in {config_path}; "
             "set output.dir in the organizer config.",
-            file=sys.stderr,
         )
-        raise SystemExit(1)
     with open(dest_path, "w", encoding="utf-8") as fh:
         fh.writelines(lines)
 
 
-def run_pipeline(limit: int | None, root: str | None) -> int:
+def run_pipeline(limit: int | None, vault: Vault) -> int:
     """Run the organizer into a temp output, then export and capture."""
     organizer_root = _resolve_organizer_root()
     pipeline = os.path.join(organizer_root, "scripts", "pipeline.py")
@@ -305,39 +288,4 @@ def run_pipeline(limit: int | None, root: str | None) -> int:
             return result.returncode
 
         export_records(org_out, records)
-        return capture_dir(records, root)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="HiDock ingestion plugin for Lexicon.")
-    sub = parser.add_subparsers(dest="command", required=True)
-    export_p = sub.add_parser(
-        "export", help="Convert organizer Markdown to record JSON files."
-    )
-    export_p.add_argument(
-        "--organizer-output", required=True, help="Organizer Markdown dir (outside the vault)."
-    )
-    export_p.add_argument("--out", required=True, help="Record JSON output dir.")
-    cap_p = sub.add_parser("capture-dir", help="Capture every record file in DIR.")
-    cap_p.add_argument("dir", help="Record JSON directory")
-    cap_p.add_argument("--root", default=None, help="Vault root for capture.")
-    run_p = sub.add_parser("run", help="Run organizer, export, and capture.")
-    run_p.add_argument("--limit", type=int, default=None, help="Max files per phase (testing)")
-    run_p.add_argument("--root", default=None, help="Vault root for capture.")
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.command == "export":
-        export_records(args.organizer_output, args.out)
-        return 0
-    if args.command == "capture-dir":
-        return capture_dir(args.dir, args.root)
-    if args.command == "run":
-        return run_pipeline(limit=args.limit, root=args.root)
-    raise AssertionError(f"unknown command: {args.command}")
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        return capture_dir(records, vault)
