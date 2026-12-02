@@ -1,0 +1,126 @@
+name: fresh-install
+
+# Prove the one-line install on clean machines: run the real install.sh
+# from this checkout against a fixture vault in a local bare repo, then
+# assert `lexicon doctor` passes. QMD BM25 only, no models, no network
+# vault, no PyPI install (LEXICON_SOURCE points at the PR checkout).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  install:
+    name: fresh install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node 22 is the only provided prerequisite (setup does not install
+      # system packages). Deliberately no Python toolchain action and no
+      # uv provisioning: install.sh must fetch uv itself, as on a fresh
+      # machine.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # GitHub ubuntu runners have no user systemd session by default.
+      - name: Enable user systemd session (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+
+      - name: Build fixture bare repo
+        run: |
+          set -euo pipefail
+          git config --global user.name "lexicon-ci"
+          git config --global user.email "lexicon-ci@example.invalid"
+          git config --global init.defaultBranch main
+          rm -rf "$RUNNER_TEMP/vault.git" "$RUNNER_TEMP/seed"
+          git init --bare "$RUNNER_TEMP/vault.git"
+          mkdir -p "$RUNNER_TEMP/seed"
+          cp -R "$GITHUB_WORKSPACE/tests/fixtures/fresh_vault/." "$RUNNER_TEMP/seed/"
+          cd "$RUNNER_TEMP/seed"
+          git init -b main
+          git add -A
+          git commit -m "seed fresh-install fixture vault"
+          git remote add origin "$RUNNER_TEMP/vault.git"
+          git push origin main
+          git --git-dir="$RUNNER_TEMP/vault.git" symbolic-ref HEAD refs/heads/main
+
+      - name: Run install.sh from the PR checkout
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          LEXICON_SOURCE="$GITHUB_WORKSPACE" sh install.sh \
+            --vault "file://$RUNNER_TEMP/vault.git" \
+            --path "$HOME/lexicon-vault" \
+            --fix-obsidian-git 2>&1 | tee "$RUNNER_TEMP/setup.log"
+
+      - name: Sync once, then assert lexicon doctor
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          cd "$HOME/lexicon-vault"
+          lexicon sync
+          # Run both renders so doctor.json is always uploaded, then fail
+          # unless doctor exited 0.
+          lexicon doctor || DOCTOR_FAILED=1
+          lexicon --json doctor > "$RUNNER_TEMP/doctor.json" || DOCTOR_FAILED=1
+          test -z "${DOCTOR_FAILED:-}"
+          python3 - "$RUNNER_TEMP/doctor.json" <<'EOF'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              report = json.load(fh)
+          assert report.get("ok") is True, report
+          status = {check["id"]: check["status"] for check in report["checks"]}
+          for check_id in ("qmd", "vault", "index", "timer", "conflicts", "obsidian_git"):
+              assert status.get(check_id) == "ok", (check_id, status)
+          print("doctor assertions passed:", status)
+          EOF
+
+      - name: Assert second install is idempotent
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          cd "$HOME/lexicon-vault"
+          HEAD_BEFORE="$(git rev-parse HEAD)"
+          cd "$GITHUB_WORKSPACE"
+          LEXICON_SOURCE="$GITHUB_WORKSPACE" sh install.sh \
+            --vault "file://$RUNNER_TEMP/vault.git" \
+            --path "$HOME/lexicon-vault" \
+            --fix-obsidian-git 2>&1 | tee "$RUNNER_TEMP/setup-second.log"
+          cd "$HOME/lexicon-vault"
+          HEAD_AFTER="$(git rev-parse HEAD)"
+          test "$HEAD_BEFORE" = "$HEAD_AFTER"
+          test -z "$(git status --porcelain)"
+          lexicon search "Objectives"
+          HITS="$(lexicon --json search "Objectives" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["results"]))')"
+          test "$HITS" -ge 1
+
+      - name: Upload doctor report and setup logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-install-${{ runner.os }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/doctor.json
+            ${{ runner.temp }}/setup.log
+            ${{ runner.temp }}/setup-second.log
+
+      - name: Uninstall sync timer
+        if: always()
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          if command -v lexicon >/dev/null 2>&1 && [ -d "$HOME/lexicon-vault" ]; then
+            lexicon --root "$HOME/lexicon-vault" sync uninstall-timer
+          fi
