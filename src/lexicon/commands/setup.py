@@ -16,6 +16,10 @@ def register(subparsers) -> None:
         help="Zero Obsidian Git auto-sync keys (with backup).",
     )
     parser.add_argument(
+        "--fix-deny", action="store_true",
+        help="Install owner-only triage deny rules (with backup).",
+    )
+    parser.add_argument(
         "--no-timer", action="store_true", help="Skip the sync timer install."
     )
     parser.add_argument(
@@ -39,6 +43,7 @@ def run(args) -> tuple[dict, int]:
         vault_url=getattr(args, "vault", None),
         path=path_arg,
         fix_obsidian_git=bool(getattr(args, "fix_obsidian_git", False)),
+        fix_deny=bool(getattr(args, "fix_deny", False)),
         no_timer=bool(getattr(args, "no_timer", False)),
         no_index=bool(getattr(args, "no_index", False)),
         dry_run=bool(getattr(args, "dry_run", False)),

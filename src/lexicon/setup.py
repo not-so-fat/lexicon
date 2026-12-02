@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from lexicon import __version__
+from lexicon import deny_rules as deny_rules_mod
 from lexicon import index as index_mod
 from lexicon import obsidian_git
 from lexicon.commands import sync as sync_cmd
@@ -649,6 +650,65 @@ def check_obsidian_git(
     )
 
 
+# Triage deny rules (owner-only approve/reject)
+
+
+def check_deny_rules(
+    fix_deny: bool = False,
+    dry_run: bool = False,
+    lexicon_exe: str | None = None,
+    vault_root: str | Path | None = None,
+) -> dict:
+    """Install owner-only triage deny rules when ``--fix-deny`` is passed.
+
+    Merges Claude ``permissions.deny`` and maintains the Codex
+    ``lexicon.rules`` managed block via the shared installer. Codex
+    ``--root`` variants embed ``vault_root`` (or the auto-resolved vault
+    when ``None``). Without the flag this step never writes.
+    """
+    if not fix_deny:
+        return _step(
+            "deny_rules", "skipped", "skipped (pass --fix-deny to install)",
+            "lexicon setup --fix-deny",
+        )
+    outcome = deny_rules_mod.install_deny_rules(
+        lexicon_exe=lexicon_exe, vault_root=vault_root, dry_run=dry_run
+    )
+    claude = outcome.get("claude", {})
+    codex = outcome.get("codex", {})
+    if not outcome.get("ok"):
+        detail = "; ".join(
+            part for part in (
+                claude.get("detail"), codex.get("detail")
+            ) if part
+        ) or "deny rules install failed"
+        return _step("deny_rules", "fail", detail)
+    if not outcome.get("changed"):
+        return _step(
+            "deny_rules", "ok",
+            "triage approve and reject already denied"
+            f" ({claude.get('path')}, {codex.get('path')})",
+        )
+    if dry_run:
+        return _step(
+            "deny_rules", "changed",
+            f"would install triage deny rules"
+            f" ({claude.get('detail')}; {codex.get('detail')})",
+        )
+    backups = ", ".join(
+        part for part in (
+            claude.get("backup"), codex.get("backup")
+        ) if part
+    )
+    detail = (
+        f"installed triage deny rules"
+        f" ({claude.get('path')}, {codex.get('path')})"
+    )
+    if backups:
+        detail += f" (backup {backups})"
+    return _step("deny_rules", "changed", detail)
+
+
 # Optional plugins
 
 
@@ -848,6 +908,7 @@ def run_setup(
     vault_url: str | None = None,
     path: str | None = None,
     fix_obsidian_git: bool = False,
+    fix_deny: bool = False,
     no_timer: bool = False,
     no_index: bool = False,
     dry_run: bool = False,
@@ -886,6 +947,13 @@ def run_setup(
                     planned, no_timer=no_timer, no_index=no_index
                 )
             )
+            steps.append(
+                check_deny_rules(
+                    fix_deny=fix_deny, dry_run=True,
+                    lexicon_exe=lexicon_exe,
+                    vault_root=str(planned),
+                )
+            )
             steps.append(check_path(lexicon_exe=lexicon_exe))
             failed = any(step["status"] == "fail" for step in steps)
             return {
@@ -896,6 +964,13 @@ def run_setup(
                 "vault_id": None,
                 "version": __version__,
             }
+        steps.append(
+            check_deny_rules(
+                fix_deny=fix_deny, dry_run=dry_run,
+                lexicon_exe=lexicon_exe,
+                vault_root=path,
+            )
+        )
         steps.append(check_path(lexicon_exe=lexicon_exe))
         failed = any(step["status"] == "fail" for step in steps)
         return {
@@ -952,11 +1027,24 @@ def run_setup(
         steps.append(
             check_obsidian_git(vault, fix=fix_obsidian_git, dry_run=True)
         )
+        steps.append(
+            check_deny_rules(
+                fix_deny=fix_deny, dry_run=True,
+                lexicon_exe=lexicon_exe,
+                vault_root=str(vault.root),
+            )
+        )
     else:
         steps.append(check_default_vault(vault))
         steps.append(_index_step())
         steps.append(check_timer(vault, no_timer=no_timer))
         steps.append(check_obsidian_git(vault, fix=fix_obsidian_git))
+        steps.append(
+            check_deny_rules(
+                fix_deny=fix_deny, lexicon_exe=lexicon_exe,
+                vault_root=str(vault.root),
+            )
+        )
     steps.append(check_path(lexicon_exe=lexicon_exe))
 
     failed = any(step["status"] == "fail" for step in steps)

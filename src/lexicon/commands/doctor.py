@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 
+from lexicon import deny_rules as deny_rules_mod
 from lexicon import doctor as doctor_mod
 
 
@@ -18,10 +20,22 @@ def register(subparsers) -> None:
         "--json", action="store_true", default=argparse.SUPPRESS,
         help="Print the machine-readable result.",
     )
+    parser.add_argument(
+        "--fix", action="store_true",
+        help="Install owner-only triage deny rules (with backup).",
+    )
     parser.set_defaults(func=run)
 
 
 def run(args) -> tuple[dict, int]:
+    if bool(getattr(args, "fix", False)):
+        explicit = getattr(args, "root", None)
+        vault_root = os.path.abspath(explicit) if explicit is not None else None
+        applied = deny_rules_mod.install_deny_rules(vault_root=vault_root)
+        result = doctor_mod.run_doctor(explicit_root=args.root)
+        result["fix"] = applied
+        ok = bool(result.get("ok") and applied.get("ok"))
+        return result, 0 if ok else 1
     result = doctor_mod.run_doctor(explicit_root=args.root)
     return result, 0 if result["ok"] else 1
 
@@ -31,6 +45,22 @@ _STATUS_TAG = {"ok": "ok", "warn": "warn", "fail": "FAIL", "skip": "skip"}
 
 def render(result: dict) -> str:
     lines: list[str] = []
+    applied = result.get("fix")
+    if isinstance(applied, dict):
+        claude = applied.get("claude", {}) if isinstance(applied.get("claude"), dict) else {}
+        codex = applied.get("codex", {}) if isinstance(applied.get("codex"), dict) else {}
+        if applied.get("changed"):
+            lines.append(
+                "fixed deny rules:"
+                f" {claude.get('detail', '')}; {codex.get('detail', '')}".rstrip()
+            )
+        elif applied.get("ok"):
+            lines.append("deny rules: already installed")
+        else:
+            lines.append(
+                "deny rules fix failed:"
+                f" {claude.get('detail', '')}; {codex.get('detail', '')}".rstrip()
+            )
     for check in result.get("checks", []):
         status = check.get("status", "?")
         tag = _STATUS_TAG.get(status, status)
