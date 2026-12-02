@@ -16,6 +16,7 @@ On macOS:
 
 ```bash
 brew install git node@22
+export PATH="$(brew --prefix node@22)/bin:$PATH"
 ```
 
 On Debian/Ubuntu:
