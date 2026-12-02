@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 
 from lexicon import deny_rules as deny_rules_mod
 from lexicon import doctor as doctor_mod
@@ -28,10 +29,13 @@ def register(subparsers) -> None:
 
 def run(args) -> tuple[dict, int]:
     if bool(getattr(args, "fix", False)):
-        applied = deny_rules_mod.install_deny_rules()
+        explicit = getattr(args, "root", None)
+        vault_root = os.path.abspath(explicit) if explicit is not None else None
+        applied = deny_rules_mod.install_deny_rules(vault_root=vault_root)
         result = doctor_mod.run_doctor(explicit_root=args.root)
         result["fix"] = applied
-        return result, 0 if result["ok"] else 1
+        ok = bool(result.get("ok") and applied.get("ok"))
+        return result, 0 if ok else 1
     result = doctor_mod.run_doctor(explicit_root=args.root)
     return result, 0 if result["ok"] else 1
 

@@ -657,12 +657,14 @@ def check_deny_rules(
     fix_deny: bool = False,
     dry_run: bool = False,
     lexicon_exe: str | None = None,
+    vault_root: str | Path | None = None,
 ) -> dict:
     """Install owner-only triage deny rules when ``--fix-deny`` is passed.
 
-    Vault-independent: merges Claude ``permissions.deny`` and maintains
-    the Codex ``lexicon.rules`` managed block via the shared installer.
-    Without the flag this step never writes.
+    Merges Claude ``permissions.deny`` and maintains the Codex
+    ``lexicon.rules`` managed block via the shared installer. Codex
+    ``--root`` variants embed ``vault_root`` (or the auto-resolved vault
+    when ``None``). Without the flag this step never writes.
     """
     if not fix_deny:
         return _step(
@@ -670,7 +672,7 @@ def check_deny_rules(
             "lexicon setup --fix-deny",
         )
     outcome = deny_rules_mod.install_deny_rules(
-        lexicon_exe=lexicon_exe, dry_run=dry_run
+        lexicon_exe=lexicon_exe, vault_root=vault_root, dry_run=dry_run
     )
     claude = outcome.get("claude", {})
     codex = outcome.get("codex", {})
@@ -949,6 +951,7 @@ def run_setup(
                 check_deny_rules(
                     fix_deny=fix_deny, dry_run=True,
                     lexicon_exe=lexicon_exe,
+                    vault_root=str(planned),
                 )
             )
             steps.append(check_path(lexicon_exe=lexicon_exe))
@@ -965,6 +968,7 @@ def run_setup(
             check_deny_rules(
                 fix_deny=fix_deny, dry_run=dry_run,
                 lexicon_exe=lexicon_exe,
+                vault_root=path,
             )
         )
         steps.append(check_path(lexicon_exe=lexicon_exe))
@@ -1027,6 +1031,7 @@ def run_setup(
             check_deny_rules(
                 fix_deny=fix_deny, dry_run=True,
                 lexicon_exe=lexicon_exe,
+                vault_root=str(vault.root),
             )
         )
     else:
@@ -1036,7 +1041,8 @@ def run_setup(
         steps.append(check_obsidian_git(vault, fix=fix_obsidian_git))
         steps.append(
             check_deny_rules(
-                fix_deny=fix_deny, lexicon_exe=lexicon_exe
+                fix_deny=fix_deny, lexicon_exe=lexicon_exe,
+                vault_root=str(vault.root),
             )
         )
     steps.append(check_path(lexicon_exe=lexicon_exe))

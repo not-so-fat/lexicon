@@ -873,16 +873,28 @@ _DENY_EXPECTED_CLAUDE = [
     "Bash(*/lexicon * triage reject*)",
 ]
 
-_DENY_SUFFIXES = [
-    "triage {verb}",
-    "--json triage {verb}",
-    "--root * triage {verb}",
-    "--root=* triage {verb}",
-    "--json --root * triage {verb}",
-    "--json --root=* triage {verb}",
-    "--root * --json triage {verb}",
-    "--root=* --json triage {verb}",
-]
+_CODEX_ALLOW_LINE = 'prefix_rule(pattern = ["ls"], decision = "allow")'
+
+
+def _codex_token_suffixes(verb: str, vault: str) -> list[list[str]]:
+    return [
+        ["triage", verb],
+        ["--json", "triage", verb],
+        ["--root", vault, "triage", verb],
+        [f"--root={vault}", "triage", verb],
+        ["--json", "--root", vault, "triage", verb],
+        ["--json", f"--root={vault}", "triage", verb],
+        ["--root", vault, "--json", "triage", verb],
+        [f"--root={vault}", "--json", "triage", verb],
+    ]
+
+
+def _format_codex_line(pattern: list[str]) -> str:
+    return (
+        "prefix_rule(pattern = "
+        f"{json.dumps(pattern, ensure_ascii=False)}"
+        ', decision = "forbidden")'
+    )
 
 
 def _deny_paths(home: Path) -> tuple[Path, Path]:
@@ -898,36 +910,90 @@ def _fake_lexicon_bin(env: dict) -> Path:
     return path
 
 
-def _assert_codex_variants(text: str, abs_exe: str) -> None:
+def _assert_codex_variants(text: str, abs_exe: str, vault: str) -> None:
     for verb in ("approve", "reject"):
-        assert f'forbidden prefix_rule "lexicon triage {verb}"' in text
-        assert f'forbidden prefix_rule "lexicon --json triage {verb}"' in text
-        for prefix in (
-            f"lexicon --root * triage {verb}",
-            f"lexicon --root=* triage {verb}",
-            f"lexicon --json --root * triage {verb}",
-            f"lexicon --json --root=* triage {verb}",
-            f"lexicon --root * --json triage {verb}",
-            f"lexicon --root=* --json triage {verb}",
-        ):
-            assert f'forbidden prefix_rule "{prefix}"' in text
-        assert f'forbidden prefix_rule "{abs_exe} triage {verb}"' in text
-        assert f'forbidden prefix_rule "{abs_exe} --json triage {verb}"' in text
-        assert f'forbidden prefix_rule "{abs_exe} --root * triage {verb}"' in text
-        assert f'forbidden prefix_rule "{abs_exe} --root * --json triage {verb}"' in text
+        assert _format_codex_line(["lexicon", "triage", verb]) in text
+        assert _format_codex_line(["lexicon", "--json", "triage", verb]) in text
+        for suffix in _codex_token_suffixes(verb, vault)[2:]:
+            assert _format_codex_line(["lexicon", *suffix]) in text
+        assert _format_codex_line([abs_exe, "triage", verb]) in text
+        assert _format_codex_line([abs_exe, "--json", "triage", verb]) in text
+        assert _format_codex_line(
+            [abs_exe, "--root", vault, "triage", verb]
+        ) in text
+        assert _format_codex_line(
+            [abs_exe, f"--root={vault}", "triage", verb]
+        ) in text
+        assert _format_codex_line(
+            [abs_exe, "--root", vault, "--json", "triage", verb]
+        ) in text
     assert "# BEGIN lexicon-managed" in text
     assert "# END lexicon-managed" in text
 
 
-def _expected_codex_lines(abs_exe: str) -> list[str]:
+def _expected_codex_lines(abs_exe: str, vault: str) -> list[str]:
     lines: list[str] = []
     for exe in ("lexicon", abs_exe):
         for verb in ("approve", "reject"):
-            for template in _DENY_SUFFIXES:
-                lines.append(
-                    f'forbidden prefix_rule "{exe} {template.format(verb=verb)}"'
-                )
+            for suffix in _codex_token_suffixes(verb, vault):
+                lines.append(_format_codex_line([exe, *suffix]))
     return lines
+
+
+def _codex_check(rules_path: Path, cmd: list[str]) -> dict:
+    # `codex` is a node script (`#!/usr/bin/env node`); fixture PATH
+    # shadows `node` with a fake, so filter fixture bins for this call.
+    env = dict(os.environ)
+    filtered = [
+        entry for entry in env.get("PATH", "").split(os.pathsep)
+        if "pytest-of-agent" not in entry
+    ]
+    env["PATH"] = os.pathsep.join(filtered)
+    codex = shutil.which("codex", path=env["PATH"])
+    if codex is None:
+        codex = shutil.which("codex")
+    if codex is None:
+        pytest.skip("codex not installed")
+    proc = subprocess.run(
+        [codex, "execpolicy", "check", "--rules", str(rules_path), *cmd],
+        capture_output=True, text=True, env=env,
+    )
+    assert proc.returncode == 0, (
+        f"codex execpolicy failed for {cmd}: {proc.stderr}"
+    )
+    return json.loads(proc.stdout)
+
+
+def _assert_codex_denied(rules_path: Path, cmd: list[str]) -> None:
+    result = _codex_check(rules_path, cmd)
+    assert result.get("decision") == "forbidden", (
+        f"{cmd} should be forbidden: {result}"
+    )
+
+
+def _assert_codex_allowed(rules_path: Path, cmd: list[str]) -> None:
+    result = _codex_check(rules_path, cmd)
+    assert result.get("decision") != "forbidden", (
+        f"{cmd} should be allowed: {result}"
+    )
+
+
+def _assert_codex_enforced(
+    rules_path: Path, abs_exe: str, vault: str
+) -> None:
+    for exe in ("lexicon", abs_exe):
+        for verb in ("approve", "reject"):
+            for suffix in _codex_token_suffixes(verb, vault):
+                _assert_codex_denied(rules_path, [exe, *suffix, "op-1"])
+    for cmd in (
+        ["lexicon", "triage", "queue"],
+        ["lexicon", "--json", "triage", "queue"],
+        ["lexicon", "--root", vault, "triage", "queue"],
+        [abs_exe, "--root", vault, "triage", "queue"],
+        ["lexicon", "triage", "pending"],
+        ["lexicon", "search", "hello"],
+    ):
+        _assert_codex_allowed(rules_path, cmd)
 
 
 def test_doctor_fix_absent_files_creates_both(doctor_env, capsys):
@@ -944,10 +1010,12 @@ def test_doctor_fix_absent_files_creates_both(doctor_env, capsys):
 
     data = json.loads(claude_path.read_text(encoding="utf-8"))
     assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    vault = os.path.abspath(str(env["vault"]))
     text = codex_path.read_text(encoding="utf-8")
-    _assert_codex_variants(text, str(fake_lexicon))
-    for line in _expected_codex_lines(str(fake_lexicon)):
+    _assert_codex_variants(text, str(fake_lexicon), vault)
+    for line in _expected_codex_lines(str(fake_lexicon), vault):
         assert line in text
+    _assert_codex_enforced(codex_path, str(fake_lexicon), vault)
     assert not Path(f"{claude_path}.lexicon-bak").exists()
     assert not Path(f"{codex_path}.lexicon-bak").exists()
 
@@ -977,7 +1045,7 @@ def test_doctor_fix_preserves_existing_and_backs_up(doctor_env, capsys):
         encoding="utf-8",
     )
     codex_path.parent.mkdir(parents=True, exist_ok=True)
-    codex_path.write_text("# mine\nallow prefix_rule \"ls\"\n", encoding="utf-8")
+    codex_path.write_text(f"# mine\n{_CODEX_ALLOW_LINE}\n", encoding="utf-8")
     before_claude = claude_path.read_bytes()
     before_codex = codex_path.read_bytes()
 
@@ -993,9 +1061,10 @@ def test_doctor_fix_preserves_existing_and_backs_up(doctor_env, capsys):
     assert data["permissions"]["deny"][0] == "Bash(rm*)"
     for rule in _DENY_EXPECTED_CLAUDE:
         assert rule in data["permissions"]["deny"]
+    vault = os.path.abspath(str(env["vault"]))
     text = codex_path.read_text(encoding="utf-8")
-    assert text.startswith("# mine\nallow prefix_rule \"ls\"\n")
-    _assert_codex_variants(text, str(fake_lexicon))
+    assert text.startswith(f"# mine\n{_CODEX_ALLOW_LINE}\n")
+    _assert_codex_variants(text, str(fake_lexicon), vault)
 
     before = (claude_path.read_bytes(), codex_path.read_bytes())
     second, _ = _run_doctor(env, "--fix", capsys=capsys)
@@ -1042,7 +1111,8 @@ def test_doctor_fix_partial_and_stale_codex(doctor_env, capsys):
     codex_path.write_text(
         "# before\n"
         "# BEGIN lexicon-managed\n"
-        'forbidden prefix_rule "lexicon triage approve"\n'
+        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
+        ' decision = "forbidden")\n'
         "# END lexicon-managed\n"
         "# after\n",
         encoding="utf-8",
@@ -1058,11 +1128,12 @@ def test_doctor_fix_partial_and_stale_codex(doctor_env, capsys):
 
     data = json.loads(claude_path.read_text(encoding="utf-8"))
     assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    vault = os.path.abspath(str(env["vault"]))
     text = codex_path.read_text(encoding="utf-8")
     assert text.startswith("# before\n")
     assert text.endswith("# after\n")
-    _assert_codex_variants(text, str(fake_lexicon))
-    for line in _expected_codex_lines(str(fake_lexicon)):
+    _assert_codex_variants(text, str(fake_lexicon), vault)
+    for line in _expected_codex_lines(str(fake_lexicon), vault):
         assert line in text
 
 
@@ -1103,7 +1174,80 @@ def test_doctor_fix_equivalent_to_setup_fix(doctor_env, capsys):
     step = next(s for s in payload["steps"] if s["name"] == "deny_rules")
     assert step["status"] == "ok"
     assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
-    _assert_codex_variants(codex_path.read_text(encoding="utf-8"), str(fake_lexicon))
+    vault = os.path.abspath(str(env["vault"]))
+    _assert_codex_variants(
+        codex_path.read_text(encoding="utf-8"), str(fake_lexicon), vault
+    )
     data = json.loads(claude_path.read_text(encoding="utf-8"))
     for rule in _DENY_EXPECTED_CLAUDE:
         assert rule in data["permissions"]["deny"]
+
+
+def test_doctor_fix_malformed_claude_preserved_and_exits_nonzero(
+    doctor_env, capsys
+):
+    env = doctor_env
+    _fake_lexicon_bin(env)
+    _make_healthy(env, capsys)
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for bad in (
+        b"\xff\xfenot-utf8",
+        b"{not json",
+        b"[]",
+        b'"just a string"',
+    ):
+        claude_path.write_bytes(bad)
+        bak = Path(f"{claude_path}.lexicon-bak")
+        if bak.exists():
+            bak.unlink()
+        if codex_path.exists():
+            codex_path.unlink()
+            cbak = Path(f"{codex_path}.lexicon-bak")
+            if cbak.exists():
+                cbak.unlink()
+
+        result, code = _run_doctor(env, "--fix", capsys=capsys)
+        assert code == 1
+        assert result["fix"]["ok"] is False
+        assert "original left unchanged" in result["fix"]["claude"]["detail"]
+        assert claude_path.read_bytes() == bad
+        assert not Path(f"{claude_path}.lexicon-bak").exists()
+
+
+def test_doctor_fix_paths_with_spaces_enforced(doctor_env, capsys, tmp_path):
+    import os as _os
+
+    env = doctor_env
+    spaced_bin = tmp_path / "spaced bin"
+    spaced_bin.mkdir(exist_ok=True)
+    spaced_lexicon = spaced_bin / "lexicon"
+    _write_exe(spaced_lexicon, "#!/bin/sh\nexit 0\n")
+    orig_path = _os.environ.get("PATH", "")
+    try:
+        _os.environ["PATH"] = f"{spaced_bin}{_os.pathsep}{orig_path}"
+        vault_src = env["vault"]
+        spaced_vault = tmp_path / "vault with space"
+        if spaced_vault.exists():
+            import shutil as _shutil
+
+            _shutil.rmtree(spaced_vault)
+        import shutil as _shutil2
+
+        _shutil2.copytree(vault_src, spaced_vault)
+        claude_path, codex_path = _deny_paths(env["home"])
+
+        code = main(
+            ["--root", str(spaced_vault), "--json", "doctor", "--fix"]
+        )
+        assert code in (0, 1)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["fix"]["ok"] is True
+        vault = _os.path.abspath(str(spaced_vault))
+        abs_exe = _os.path.abspath(str(spaced_lexicon))
+        text = codex_path.read_text(encoding="utf-8")
+        _assert_codex_variants(text, abs_exe, vault)
+        _assert_codex_enforced(codex_path, abs_exe, vault)
+    finally:
+        _os.environ["PATH"] = orig_path
