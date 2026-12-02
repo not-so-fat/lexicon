@@ -27,6 +27,13 @@ version = {attr = "lexicon.__version__"}
 
 CHANGELOG_HEAD = "# Changelog\n\n## [Unreleased]\n\n"
 
+INSTALL_SH_TEMPLATE = """\
+#!/bin/sh
+set -eu
+
+LEXICON_VERSION="{version}"
+"""
+
 
 def load_release():
     spec = importlib.util.spec_from_file_location("release_util", RELEASE_PY)
@@ -66,6 +73,9 @@ def make_repo(base: Path, *, version: str = "0.1.0", section: bool = True) -> Pa
     if section:
         changelog += f"## [{version}] - 2026-12-01\n\nEarlier release.\n"
     (root / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+    (root / "install.sh").write_text(
+        INSTALL_SH_TEMPLATE.format(version=version), encoding="utf-8"
+    )
     git_run(root, "init", "-b", "main", "-q", ".")
     # Persistent local identity: release.py runs plain `git commit` / `git tag`,
     # which fail on machines without a global git identity (e.g. CI runners).
@@ -401,3 +411,43 @@ def test_finish_refuses_without_merge_commit(
     with pytest.raises(release.ReleaseError, match="refusing to tag"):
         release.cmd_finish(root)
     assert git_run(root, "tag", "--list", "v0.1.0") == ""
+
+
+@needs_git
+def test_check_fails_on_install_sh_drift(tmp_path: Path) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    (root / "install.sh").write_text(
+        INSTALL_SH_TEMPLATE.format(version="0.9.9"), encoding="utf-8"
+    )
+    errors = release.check_tree(root)
+    assert any("install.sh" in error for error in errors)
+
+
+@needs_git
+def test_check_passes_with_matching_install_sh_pin(tmp_path: Path) -> None:
+    release = load_release()
+    root = make_repo(tmp_path)
+    assert release.check_tree(root) == []
+
+
+@needs_git
+def test_prepare_dry_rewrites_install_sh_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load_release()
+    forbid_gh(monkeypatch, release)
+    root = make_repo(tmp_path)
+    git_run(root, "tag", "v0.1.0")
+    (root / "notes.txt").write_text("more work\n", encoding="utf-8")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-qm", "more work")
+    git_run(root, "push", "-q", "origin", "main")
+
+    target = release.cmd_prepare(
+        root, "0.1.1", "pin rewrite", dry=True, run_validation_steps=False
+    )
+
+    assert target == "0.1.1"
+    install_sh = (root / "install.sh").read_text(encoding="utf-8")
+    assert 'LEXICON_VERSION="0.1.1"' in install_sh

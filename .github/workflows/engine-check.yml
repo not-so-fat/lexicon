@@ -20,6 +20,8 @@ jobs:
         run: python -m pip install pytest
       - name: Check release metadata
         run: python scripts/release.py check
+      - name: Lint install.sh with shellcheck
+        run: shellcheck -s sh install.sh
       - name: Run engine tests
         run: python -m pytest -q
 
