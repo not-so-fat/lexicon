@@ -261,6 +261,60 @@ def test_qmd_env_override_and_broken_binary(doctor_env, capsys, monkeypatch):
     assert "unknown" in check["detail"]
 
 
+def _write_marker_qmd_bin(vault: Path, qmd_bin: str) -> None:
+    marker = vault / ".lexicon.toml"
+    with marker.open("a", encoding="utf-8") as fh:
+        fh.write(f'\n[search]\nqmd_bin = "{qmd_bin}"\n')
+
+
+def test_qmd_marker_override_valid_wins_over_path(doctor_env, capsys):
+    pinned = doctor_env["tmp"] / "marker-qmd"
+    _write_exe(pinned, _fake_qmd(f"qmd {QMD_VERSION} (marker)"))
+    _write_marker_qmd_bin(doctor_env["vault"], str(pinned))
+    # PATH binary is stale, but the configured marker binary is healthy.
+    _write_exe(doctor_env["bin"] / "qmd", _fake_qmd("qmd 2.8.0 (old)"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "ok"
+    assert str(pinned) in check["detail"]
+    assert QMD_VERSION in check["detail"]
+
+
+def test_qmd_marker_override_missing_fails(doctor_env, capsys):
+    missing = str(doctor_env["tmp"] / "marker-missing-qmd")
+    _write_marker_qmd_bin(doctor_env["vault"], missing)
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "fail"
+    assert "qmd_bin" in check["detail"]
+    assert missing in check["detail"]
+    assert check["fix"] == "lexicon setup"
+
+
+def test_qmd_marker_override_wrong_version_warns(doctor_env, capsys):
+    old = doctor_env["tmp"] / "marker-old-qmd"
+    _write_exe(old, _fake_qmd("qmd 2.8.0 (old)"))
+    _write_marker_qmd_bin(doctor_env["vault"], str(old))
+    # PATH binary is pinned, but the configured marker binary wins.
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "warn"
+    assert "2.8.0" in check["detail"]
+    assert str(old) in check["detail"]
+    assert QMD_VERSION in check["detail"]
+
+
+def test_qmd_prefers_pinned_local_when_path_shadows(doctor_env, capsys):
+    _write_exe(doctor_env["bin"] / "qmd", _fake_qmd("qmd 2.8.0 (old)"))
+    local = doctor_env["home"] / ".local" / "bin" / "qmd"
+    _write_exe(local, _fake_qmd(f"qmd {QMD_VERSION} (local)"))
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "qmd")
+    assert check["status"] == "ok"
+    assert str(local) in check["detail"]
+    assert QMD_VERSION in check["detail"]
+
+
 # vault
 
 

@@ -136,10 +136,35 @@ def _probe_qmd(binary: str) -> str | None:
     return index_mod.parse_qmd_version((proc.stdout or "") + (proc.stderr or ""))
 
 
-def check_qmd() -> dict:
-    """QMD must exist at the pinned version (read-only, no install)."""
+def _same_binary(first: str, second: str) -> bool:
+    try:
+        if os.path.abspath(first) == os.path.abspath(second):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def check_qmd(vault=None) -> dict:
+    """QMD must exist at the pinned version (read-only, no install).
+
+    Probes the effective binary used by indexing/search: ``LEXICON_QMD_BIN``,
+    then the vault ``[search] qmd_bin`` marker override, then PATH with a
+    preference for the pinned user-local install when PATH shadows it with
+    an old version (mirrors ``index.resolve_qmd_bin`` but with doctor's
+    10 s probe timeout and no cache writes).
+    """
     fix = "lexicon setup"
     env_candidate = os.environ.get(index_mod.QMD_BIN_ENV_VAR)
+    marker_candidate: str | None = None
+    if vault is not None:
+        marker_candidate = getattr(
+            getattr(vault, "config", None), "search_qmd_bin", None
+        )
+    from_marker = False
     if env_candidate:
         resolved = shutil.which(env_candidate)
         if resolved is None:
@@ -150,24 +175,56 @@ def check_qmd() -> dict:
                 fix,
             )
         binary = resolved
+        version = _probe_qmd(binary)
+    elif marker_candidate:
+        resolved = shutil.which(marker_candidate)
+        if resolved is None:
+            return _check(
+                "qmd", "fail",
+                f"[search] qmd_bin {marker_candidate!r} not found"
+                f" (need QMD {QMD_VERSION})",
+                fix,
+            )
+        binary = resolved
+        from_marker = True
+        version = _probe_qmd(binary)
     else:
-        binary = shutil.which("qmd")
-        if binary is None:
-            local = pinned_qmd_local_bin()
-            if local.is_file():
+        found = shutil.which("qmd")
+        local = pinned_qmd_local_bin()
+        local_exists = local.is_file()
+        if found is not None and local_exists and not _same_binary(
+            found, str(local)
+        ):
+            local_version = _probe_qmd(str(local))
+            path_version = _probe_qmd(found)
+            if local_version == QMD_VERSION and path_version != QMD_VERSION:
                 binary = str(local)
-        if binary is None:
+                version = local_version
+            else:
+                binary = found
+                version = path_version
+        elif found is not None:
+            binary = found
+            version = _probe_qmd(binary)
+        elif local_exists:
+            binary = str(local)
+            version = _probe_qmd(binary)
+        else:
             return _check(
                 "qmd", "fail", f"qmd not found (need QMD {QMD_VERSION})", fix
             )
-    version = _probe_qmd(binary)
+    source = " ([search] qmd_bin)" if from_marker else ""
     if version == QMD_VERSION:
-        return _check("qmd", "ok", f"qmd {version} at {binary}")
+        return _check("qmd", "ok", f"qmd {version} at {binary}{source}")
     if version:
         return _check(
-            "qmd", "warn", f"qmd {version} at {binary} (need {QMD_VERSION})", fix
+            "qmd", "warn",
+            f"qmd {version} at {binary}{source} (need {QMD_VERSION})", fix
         )
-    return _check("qmd", "warn", f"qmd unknown at {binary} (need {QMD_VERSION})", fix)
+    return _check(
+        "qmd", "warn", f"qmd unknown at {binary}{source} (need {QMD_VERSION})",
+        fix,
+    )
 
 
 def _walk_up(start: Path) -> Path | None:
@@ -500,14 +557,16 @@ def run_doctor(
     platform: str | None = None,
 ) -> dict:
     """Run every health check in order. Read-only; never raises."""
+    # Resolve the vault first so the qmd check can probe the vault's
+    # effective binary ([search] qmd_bin); the report order is unchanged.
+    vault_check, vault = check_vault(explicit_root)
     checks = [
         check_lexicon_version(),
         check_python(python_version=python_version, platform=platform),
         check_node(platform=platform),
         check_git(platform=platform),
-        check_qmd(),
+        check_qmd(vault),
     ]
-    vault_check, vault = check_vault(explicit_root)
     checks.append(vault_check)
     checks.extend(
         [
