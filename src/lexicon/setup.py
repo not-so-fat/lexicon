@@ -192,6 +192,43 @@ def _same_path(first: str, second: str) -> bool:
         return first == second
 
 
+def validate_effective_qmd(vault: Vault, qmd_step: dict | None = None) -> dict | None:
+    """Validate the vault marker QMD override after vault resolution.
+
+    ``check_qmd`` runs before the vault is known, so it only sees
+    ``LEXICON_QMD_BIN``, PATH and ``~/.local/bin``. The effective binary
+    used by ``build_index``/``search`` is ``resolve_qmd_bin`` (env, then
+    ``[search] qmd_bin``, then PATH/local). When the marker override is
+    set and reports anything other than the pin, return a replacement
+    ``qmd`` fail step; else return ``None``. Never modifies the vault.
+    """
+    if os.environ.get(index_mod.QMD_BIN_ENV_VAR):
+        return None
+    marker = vault.config.search_qmd_bin
+    if not marker:
+        return None
+    marker_path = vault.root / MARKER_NAME
+    local_bin = qmd_local_bin()
+    fix = (
+        f"update [search] qmd_bin in {marker_path} to a QMD {QMD_VERSION}"
+        f" binary (e.g. {local_bin}) or remove the override"
+    )
+    resolved = shutil.which(marker)
+    if resolved is None:
+        detail = f"[search] qmd_bin {marker!r} not found (need QMD {QMD_VERSION})"
+    else:
+        version = qmd_version_of(resolved)
+        if version == QMD_VERSION:
+            return None
+        detail = (
+            f"[search] qmd_bin {resolved} reports {version or 'unknown'}"
+            f" (need {QMD_VERSION})"
+        )
+    if qmd_step is not None and qmd_step.get("status") == "changed":
+        detail = f"{qmd_step.get('detail')}, but {detail}"
+    return _step("qmd", "fail", detail, fix)
+
+
 def check_qmd(dry_run: bool = False) -> dict:
     """Ensure the pinned QMD, installing user-level when needed."""
     local_bin = qmd_local_bin()
@@ -731,17 +768,39 @@ def run_setup(
             "version": __version__,
         }
 
+    # The marker override outranks PATH/local; validate the effective
+    # binary now that the vault is resolved. Never modifies the vault.
+    qmd_step = steps[1] if len(steps) > 1 else None
+    effective_fail = validate_effective_qmd(vault, qmd_step) if vault else None
+    if (
+        effective_fail is not None
+        and qmd_step is not None
+        and qmd_step.get("status") != "fail"
+    ):
+        steps[1] = effective_fail
+    marker_mismatch = effective_fail is not None
+
+    def _index_step() -> dict:
+        if marker_mismatch and not no_index:
+            return _step(
+                "index", "skipped",
+                f"skipped: QMD mismatch ({effective_fail['detail']})",
+            )
+        if dry_run:
+            return check_index(vault, no_index=no_index, dry_run=True)
+        return check_index(vault, no_index=no_index)
+
     if dry_run:
         # Dry-run reports vault-dependent steps without writing.
         steps.append(check_default_vault(vault, dry_run=True))
-        steps.append(check_index(vault, no_index=no_index, dry_run=True))
+        steps.append(_index_step())
         steps.append(check_timer(vault, no_timer=no_timer, dry_run=True))
         steps.append(
             check_obsidian_git(vault, fix=fix_obsidian_git, dry_run=True)
         )
     else:
         steps.append(check_default_vault(vault))
-        steps.append(check_index(vault, no_index=no_index))
+        steps.append(_index_step())
         steps.append(check_timer(vault, no_timer=no_timer))
         steps.append(check_obsidian_git(vault, fix=fix_obsidian_git))
     steps.append(check_path(lexicon_exe=lexicon_exe))

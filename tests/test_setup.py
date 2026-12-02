@@ -881,3 +881,155 @@ def test_qmd_pin_constant_matches_hint():
     assert QMD_VERSION == "2.9.0"
     assert QMD_VERSION in QMD_INSTALL_HINT
     assert "@tobilu/qmd@2.9.0" in QMD_INSTALL_HINT
+
+
+# Marker qmd_bin override (effective binary after vault resolution)
+
+
+def _fake_qmd_full(version_str: str) -> str:
+    return (
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"VERSION = {version_str!r}\n"
+        "if '--version' in sys.argv:\n"
+        "    print(VERSION)\n"
+        "elif len(sys.argv) > 1 and sys.argv[1] == 'update':\n"
+        "    cache = os.environ.get('XDG_CACHE_HOME', '')\n"
+        "    t = Path(cache) / 'qmd' / 'index.sqlite'\n"
+        "    t.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    t.touch(exist_ok=True)\n"
+        "else:\n"
+        "    print('fake-qmd')\n"
+    )
+
+
+def _vault_with_marker_qmd_bin(vault_dir: Path, vault_id: str, qmd_bin: str) -> Path:
+    init_vault(vault_dir, vault_id)
+    marker = vault_dir / ".lexicon.toml"
+    with marker.open("a", encoding="utf-8") as fh:
+        fh.write(f'\n[search]\nqmd_bin = "{qmd_bin}"\n')
+    return marker
+
+
+def test_marker_qmd_bin_mismatch_fails_with_no_index(setup_env, capsys):
+    env = setup_env
+    _install_basics(env)
+    _write_exe(env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)"))
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    local = env["tmp"] / "marker-vault"
+    marker = _vault_with_marker_qmd_bin(local, "marker-vault", str(old_qmd))
+    before_marker = marker.read_bytes()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    assert result["ok"] is False
+    step = _step(result, "qmd")
+    assert step["status"] == "fail"
+    assert "qmd_bin" in step["detail"]
+    assert "2.8.0" in step["detail"]
+    assert QMD_VERSION in step["detail"]
+    assert ".lexicon.toml" in step["fix"]
+    assert marker.read_bytes() == before_marker
+
+
+def test_marker_qmd_bin_mismatch_skips_index_build(setup_env, capsys):
+    env = setup_env
+    _install_basics(env)
+    _write_exe(env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)"))
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    local = env["tmp"] / "marker-vault"
+    marker = _vault_with_marker_qmd_bin(local, "marker-vault", str(old_qmd))
+    before_marker = marker.read_bytes()
+    db = env["cache"] / "lexicon" / "marker-vault" / "qmd" / "index.sqlite"
+    assert not db.exists()
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    assert _step(result, "qmd")["status"] == "fail"
+    index_step = _step(result, "index")
+    assert index_step["status"] == "skipped"
+    assert "QMD mismatch" in index_step["detail"]
+    assert not db.exists()
+    assert marker.read_bytes() == before_marker
+
+
+def test_marker_qmd_bin_matching_pin_succeeds(setup_env, capsys):
+    env = setup_env
+    _install_basics(env)
+    pinned = _write_exe(
+        env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)")
+    )
+    local = env["tmp"] / "marker-ok"
+    _vault_with_marker_qmd_bin(local, "marker-ok", str(pinned))
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "qmd")["status"] in ("skipped", "ok")
+    assert _step(result, "index")["status"] == "changed"
+    assert (env["cache"] / "lexicon" / "marker-ok" / "qmd" / "index.sqlite").is_file()
+
+
+def test_marker_qmd_bin_missing_fails(setup_env, capsys):
+    env = setup_env
+    _install_basics(env)
+    _write_exe(env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)"))
+    local = env["tmp"] / "marker-missing"
+    missing = str(env["tmp"] / "no-such-qmd")
+    _vault_with_marker_qmd_bin(local, "marker-missing", missing)
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 1
+    step = _step(result, "qmd")
+    assert step["status"] == "fail"
+    assert "not found" in step["detail"]
+    assert ".lexicon.toml" in step["fix"]
+
+
+def test_marker_mismatch_dry_run_reports_fail_without_writes(
+    setup_env, capsys
+):
+    env = setup_env
+    _install_basics(env)
+    _write_exe(env["bin"] / "qmd", _fake_qmd_full(f"qmd {QMD_VERSION} (aa247d0)"))
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    local = env["tmp"] / "marker-dry"
+    _vault_with_marker_qmd_bin(local, "marker-dry", str(old_qmd))
+    before_home = _tree(env["home"])
+    before_config = _tree(env["config"])
+    before_cache = _tree(env["cache"])
+    before_vault = _tree(local)
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--dry-run", capsys=capsys,
+    )
+    assert code == 1
+    assert result["dry_run"] is True
+    assert _step(result, "qmd")["status"] == "fail"
+    assert _tree(env["home"]) == before_home
+    assert _tree(env["config"]) == before_config
+    assert _tree(env["cache"]) == before_cache
+    assert _tree(local) == before_vault
+
+
+def test_env_qmd_bin_overrides_wrong_marker(setup_env, capsys, monkeypatch):
+    env = setup_env
+    _install_basics(env)
+    _use_fake_qmd_env(env, monkeypatch, version=f"qmd {QMD_VERSION} (aa247d0)")
+    old_qmd = _write_exe(env["tmp"] / "qmd28", _fake_qmd_full("qmd 2.8.0 (old)"))
+    local = env["tmp"] / "env-wins"
+    _vault_with_marker_qmd_bin(local, "env-wins", str(old_qmd))
+
+    result, code = _run_setup_json(
+        "--path", str(local), "--no-index", "--no-timer", capsys=capsys,
+    )
+    assert code == 0
+    assert _step(result, "qmd")["status"] == "skipped"
