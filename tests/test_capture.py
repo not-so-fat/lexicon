@@ -739,3 +739,462 @@ def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
     )
     assert rev2["revision"] == 2
     assert rev2["revision_of"] == expected
+
+
+# ---------------------------------------------------------------------------
+# meeting / idea / clipping capture (NOT-730)
+# ---------------------------------------------------------------------------
+
+
+def _write_registry(vault: Path, areas: list[str]) -> Path:
+    reg = vault / "Metadata" / "area_registry.md"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(
+        "# Area registry\n\n" + "".join(f"- {area}\n" for area in areas),
+        encoding="utf-8",
+    )
+    return reg
+
+
+def _write_text_input(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _vault_files(vault: Path) -> set[str]:
+    return {
+        path.relative_to(vault).as_posix()
+        for path in vault.rglob("*")
+        if path.is_file()
+    }
+
+
+SIMPLE_CASES = [
+    {"kind": "meeting", "area_dir": "Sources/Meetings/acme", "extra": []},
+    {"kind": "idea", "area_dir": "Sources/Ideas/acme", "extra": []},
+    {
+        "kind": "clipping",
+        "area_dir": "Sources/Clippings",
+        "extra": ["--source", "Example", "--url", "https://example.com/x"],
+    },
+]
+
+
+def _simple_args(
+    tmp_path: Path, case: dict, title: str, body: str, name: str = "note.md"
+) -> list[str]:
+    input_path = _write_text_input(tmp_path, name, body)
+    return [
+        "--kind", case["kind"],
+        "--input", str(input_path),
+        "--title", title,
+        "--area", "acme",
+        *case["extra"],
+    ]
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_fills_template_and_places_note(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(
+        tmp_path, case, "Quarterly Review", "Discussed the pilot rollout.\n"
+    )
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["ok"] is True
+    assert result["created"] is True
+    assert result["revision"] == 1
+    assert result["revision_of"] is None
+    assert result["origin"] is None  # origin is optional for the new kinds
+    assert result["stable_id"]
+    assert result["path"].startswith(case["area_dir"] + "/")
+    assert result["path"].endswith(".md")
+    assert result["sync"]["status"] == "not_a_repo"
+    assert result["index"] == {"status": "skipped", "reason": "no_index"}
+
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    front = parse_frontmatter(text)
+    assert front["kind"] == case["kind"]
+    assert front["title"] == "Quarterly Review"
+    assert front["area"] == "acme"
+    assert front["content_sha256"] == result["content_sha256"]
+    assert front["captured"]
+    body = text.split("---", 2)[2]
+    assert "Discussed the pilot rollout." in body
+    assert "# Quarterly Review" in body
+    if case["kind"] == "meeting":
+        assert front["date"]
+        for section in (
+            "# Context",
+            "# Summary (factual)",
+            "# Decisions",
+            "# Action Items",
+            "# Unresolved Points",
+            "# Distilled",
+        ):
+            assert section in body
+    else:
+        assert front["created"]
+        assert f"  - {case['kind']}" in text  # the template's tag
+        assert "<!--" not in body  # the placeholder comment is filled
+    if case["kind"] == "clipping":
+        assert front["source"] == "Example"
+        assert front["url"] == "https://example.com/x"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_dedupes_and_never_clobbers(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "Same Title", "First version.\n")
+    code, first = _capture(vault, *args, capsys=capsys)
+    assert code == 0 and first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+
+    # Repeating unchanged content returns the existing path untouched.
+    code, second = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert second["path"] == first["path"]
+    assert second["created"] is False
+    assert second["content_sha256"] == first["content_sha256"]
+    assert (vault / first["path"]).read_bytes() == before
+
+    # Changed content under the same title lands in a new file.
+    changed = _simple_args(
+        tmp_path, case, "Same Title", "Second version.\n", name="note2.md"
+    )
+    code, third = _capture(vault, *changed, capsys=capsys)
+    assert code == 0
+    assert third["created"] is True
+    assert third["path"] != first["path"]
+    assert third["path"].startswith(case["area_dir"] + "/")
+    assert (vault / first["path"]).read_bytes() == before
+    assert "Second version." in (vault / third["path"]).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_unknown_area_leaves_vault_unchanged(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    args[args.index("--area") + 1] = "unregistered"
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_missing_registry_leaves_vault_unchanged(
+    vault, capsys, tmp_path, case
+):
+    (vault / "Metadata" / "area_registry.md").unlink()
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "unknown_area"
+    assert _vault_files(vault) == before
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["../x", "..", ".", "a/b", "a\\b", "", "has space", "README.md"]
+)
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_unsafe_area_rejected_without_mutation(
+    vault, capsys, tmp_path, case, unsafe
+):
+    _write_registry(vault, ["acme"])
+    before = _vault_files(vault)
+    args = _simple_args(tmp_path, case, "Some Note", "Body text.\n")
+    args[args.index("--area") + 1] = unsafe
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+    assert _vault_files(vault) == before
+    # Nothing escaped the vault next to it either.
+    assert not (vault.parent / "x.md").exists()
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_requires_title_and_area(vault, capsys, tmp_path, case):
+    _write_registry(vault, ["acme"])
+    no_title = _simple_args(tmp_path, case, "T", "Body.\n")
+    del no_title[no_title.index("--title") : no_title.index("--title") + 2]
+    code, payload = _capture(vault, *no_title, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+    no_area = _simple_args(tmp_path, case, "T", "Body.\n", name="b.md")
+    del no_area[no_area.index("--area") : no_area.index("--area") + 2]
+    code, payload = _capture(vault, *no_area, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_optional_origin_is_validated_and_stored(
+    vault, capsys, tmp_path, case
+):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "Origin Note", "Body.\n")
+    args += ["--origin", "claude-code"]
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    assert result["origin"] == "claude-code"
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["origin"] == "claude-code"
+
+    bad = _simple_args(tmp_path, case, "Bad Origin", "Body.\n", name="c.md")
+    bad += ["--origin", "Bad Origin!"]
+    code, payload = _capture(vault, *bad, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_origin"
+
+
+def test_simple_capture_reads_stdin(vault, capsys, monkeypatch):
+    _write_registry(vault, ["acme"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Stdin body.\n"))
+    code, result = _capture(
+        vault,
+        "--kind", "idea", "--input", "-",
+        "--title", "Stdin Idea", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"].startswith("Sources/Ideas/acme/")
+    assert "Stdin body." in (vault / result["path"]).read_text(encoding="utf-8")
+
+
+def test_simple_capture_custom_date_and_id(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(tmp_path, "m.md", "Dated body.\n")
+    code, result = _capture(
+        vault,
+        "--kind", "meeting", "--input", str(input_path),
+        "--title", "Dated Meeting", "--area", "acme", "--date", "2026-01-15",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == "Sources/Meetings/acme/2026-01-15-dated-meeting.md"
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["date"] == "2026-01-15"
+
+    bad = _write_text_input(tmp_path, "bad.md", "Body.\n")
+    code, payload = _capture(
+        vault,
+        "--kind", "idea", "--input", str(bad),
+        "--title", "Bad Date", "--area", "acme", "--date", "15.01.2026",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+    with_id = _write_text_input(tmp_path, "i.md", "ID body.\n")
+    code, result = _capture(
+        vault,
+        "--kind", "idea", "--input", str(with_id),
+        "--title", "ID Idea", "--area", "acme", "--id", "my-idea",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["path"] == "Sources/Ideas/acme/my-idea.md"
+
+
+def test_simple_capture_empty_input_rejected(vault, capsys, tmp_path):
+    _write_registry(vault, ["acme"])
+    empty = _write_text_input(tmp_path, "empty.md", "  \n\n")
+    code, payload = _capture(
+        vault,
+        "--kind", "idea", "--input", str(empty),
+        "--title", "Empty", "--area", "acme",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_record"
+
+
+@pytest.mark.parametrize("kind", ["meeting", "idea"])
+def test_simple_capture_source_url_only_for_clipping(
+    vault, capsys, tmp_path, kind
+):
+    _write_registry(vault, ["acme"])
+    input_path = _write_text_input(tmp_path, "n.md", "Body.\n")
+    code, payload = _capture(
+        vault,
+        "--kind", kind, "--input", str(input_path),
+        "--title", "T", "--area", "acme", "--source", "S",
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("case", SIMPLE_CASES, ids=[c["kind"] for c in SIMPLE_CASES])
+def test_simple_capture_rejects_account(vault, capsys, tmp_path, case):
+    _write_registry(vault, ["acme"])
+    args = _simple_args(tmp_path, case, "T", "Body.\n")
+    args += ["--account", "kite"]
+    code, payload = _capture(vault, *args, capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("kind", ["chat", "transcript"])
+def test_chat_and_transcript_still_require_origin(vault, capsys, kind):
+    fixture = "record_chat.json" if kind == "chat" else "record_transcript.json"
+    code, payload = _capture(
+        vault, "--kind", kind, "--input", str(FIXTURES / fixture),
+        capsys=capsys,
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_params"
+
+
+def test_chat_area_hint_ignores_registry(vault, capsys):
+    # Chat/transcript keep their contract: --area is an unvalidated hint.
+    code, result = _capture(
+        vault,
+        "--kind", "chat", "--origin", "claude-code",
+        "--input", str(FIXTURES / "claude.jsonl"),
+        "--area", "never-registered",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert result["created"] is True
+    front = parse_frontmatter(
+        (vault / result["path"]).read_text(encoding="utf-8")
+    )
+    assert front["area"] == "never-registered"
+
+
+def test_simple_capture_time_change_does_not_duplicate(open_vault, vault):
+    _write_registry(vault, ["acme"])
+    first = capture_api(
+        open_vault,
+        kind="idea",
+        raw="Timeless body.\n",
+        title="Timeless",
+        area="acme",
+        now="2026-11-22T08:00:00Z",
+    )
+    assert first["created"] is True
+    before = (vault / first["path"]).read_bytes()
+    second = capture_api(
+        open_vault,
+        kind="idea",
+        raw="Timeless body.\n",
+        title="Timeless",
+        area="acme",
+        now="2026-11-23T09:30:00Z",
+    )
+    assert second["created"] is False
+    assert second["path"] == first["path"]
+    assert (vault / first["path"]).read_bytes() == before
+
+
+def test_simple_capture_registry_accepts_plain_lines(vault, capsys, tmp_path):
+    (vault / "Metadata" / "area_registry.md").write_text(
+        "# Areas\n\nacme\n\n- beta\n", encoding="utf-8"
+    )
+    for area in ("acme", "beta"):
+        input_path = _write_text_input(tmp_path, f"{area}.md", "Body.\n")
+        code, result = _capture(
+            vault,
+            "--kind", "idea", "--input", str(input_path),
+            "--title", f"Idea {area}", "--area", area,
+            capsys=capsys,
+        )
+        assert code == 0, area
+        assert result["path"].startswith(f"Sources/Ideas/{area}/")
+
+
+def test_init_creates_area_registry(vault):
+    reg = vault / "Metadata" / "area_registry.md"
+    assert reg.is_file()
+    assert "area" in reg.read_text(encoding="utf-8").lower()
+
+
+def test_simple_capture_commits_and_syncs_all_kinds(
+    tmp_path, monkeypatch, capsys
+):
+    import subprocess
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.delenv("LEXICON_ROOT", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Lexicon Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "lexicon-test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Lexicon Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "lexicon-test@example.com")
+
+    def git(*args: str, cwd: Path) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
+        return proc.stdout.strip()
+
+    bare = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(bare), cwd=tmp_path)
+    clone = tmp_path / "v"
+    git("clone", str(bare), str(clone), cwd=tmp_path)
+    assert main(["init", str(clone), "--vault-id", "sync-test"]) == 0
+    capsys.readouterr()
+    _write_registry(clone, ["acme"])
+
+    # An unrelated change is present before the first capture.
+    unrelated = clone / "Evidence" / "acme" / "keep.md"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("# keep\n", encoding="utf-8")
+
+    kinds = [
+        ("meeting", []),
+        ("idea", []),
+        ("clipping", ["--source", "S", "--url", "https://example.com"]),
+    ]
+    for kind, extra in kinds:
+        input_path = _write_text_input(tmp_path, f"{kind}.md", f"{kind} body.\n")
+        code = main([
+            "--root", str(clone), "--json", "capture",
+            "--kind", kind, "--input", str(input_path),
+            "--title", f"{kind} title", "--area", "acme", *extra,
+        ])
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0, payload
+        assert payload["created"] is True
+        assert payload["sync"]["status"] == "no_upstream"
+        assert payload["sync"]["committed"] is True
+
+    git("push", "-u", "origin", "main", cwd=clone)
+    followup = _write_text_input(tmp_path, "followup.md", "Followup body.\n")
+    code = main([
+        "--root", str(clone), "--json", "capture",
+        "--kind", "idea", "--input", str(followup),
+        "--title", "Followup", "--area", "acme",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0, payload
+    assert payload["sync"]["status"] == "pushed"
+    assert payload["sync"]["pushed"] is True
+
+    # The unrelated change is preserved byte-for-byte.
+    assert unrelated.read_text(encoding="utf-8") == "# keep\n"
+    # The pushed note reached the remote.
+    proc = subprocess.run(
+        ["git", "--git-dir", str(bare), "show", f"HEAD:{payload['path']}"],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Followup body." in proc.stdout

@@ -75,6 +75,8 @@ The adapter normalizes ordered speaker and message text, applies caller-side red
 
 An ingestion plugin fetches or converts material and emits a capture record with kind, origin, stable external ID, timestamp when available, and Markdown body. The plugin owns credentials, vendor formats, and any device access. The engine owns destination paths, validation, deduplication, and indexing. Fireflies is an optional vendor transcript importer. HiDock can export on a device-connected host and pass the result to the VPS. Both feed `Sources/Transcripts/` through capture (`fireflies` → `Fireflies/<account>/` via the record `account`, default `personal`; `hidock` → `HiDock/`; `manual` → `Manual/`; any other origin keeps its name). Pass `lexicon capture --account <slug>` to file a transcript under `<Folder>/<account>/`. Manual capture works without plugins.
 
+Meetings, ideas, and clippings capture as plain text through `lexicon capture --kind meeting|idea|clipping --title <t> --area <a>` (or `lexicon_capture` with `kind`/`input`/`title`/`area`): `--area` must be registered in `Metadata/area_registry.md`, `--origin` is optional, and the matching packaged template is filled into `Sources/Meetings/<area>/`, `Sources/Ideas/<area>/`, or `Sources/Clippings/`, deduplicated by content hash under the vault write lock with the usual commit and sync.
+
 ## Agent-driven triage
 
 1. The leader agent asks for the queue and reads new or revised Sources, relevant Evidence, and current Synthesis. It uses the source area hint when present and asks for input when placement affects the meaning.

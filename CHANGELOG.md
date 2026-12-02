@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Capture meetings, ideas, and clippings through `lexicon capture
+  --kind meeting|idea|clipping` and `lexicon_capture`: plain-text input
+  by file or stdin/inline text with required `--title` and a `--area`
+  registered in `Metadata/area_registry.md` (created by `lexicon init`),
+  optional `--origin`, clipping `--source`/`--url`, and `--date`
+  override. Notes fill the matching packaged template into
+  `Sources/Meetings/<area>/`, `Sources/Ideas/<area>/`, and
+  `Sources/Clippings/`, deduplicate by content hash under the vault
+  write lock, and commit/sync like other captures. See
+  `docs/CAPTURE.md` for the exact CLI and MCP inputs.
+
 ## [0.1.0] - 2026-12-01
 
 First packaged release of the Lexicon engine: the `lexicon-kb` distribution on
