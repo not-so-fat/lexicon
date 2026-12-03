@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -607,9 +608,18 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
         capsys=capsys,
     )
     assert code == 0
-    assert result["path"] == (
-        f"Sources/Transcripts/{folder}/map-{origin}-001.md"
-    )
+    if origin == "fireflies":
+        # Fireflies uses YYYY-MM-DD_<Title>_<ID>.md (capture date when the
+        # record carries no timestamp).
+        head, name = result["path"].rsplit("/", 1)
+        assert head == f"Sources/Transcripts/{folder}"
+        assert re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}_Mapping fireflies_map-fireflies-001\.md", name
+        )
+    else:
+        assert result["path"] == (
+            f"Sources/Transcripts/{folder}/map-{origin}-001.md"
+        )
     assert (vault / result["path"]).is_file()
     for lower in ("fireflies", "hidock", "manual"):
         assert not (vault / "Sources/Transcripts" / lower).exists()
@@ -639,9 +649,8 @@ def test_transcript_account_from_record_cli_and_precedence(
         "--input", str(rec), capsys=capsys,
     )
     assert code == 0
-    assert result["path"] == (
-        "Sources/Transcripts/Fireflies/recacct/acct-rec-001.md"
-    )
+    assert result["path"].startswith("Sources/Transcripts/Fireflies/recacct/")
+    assert result["path"].endswith("_acct-rec-001_acct-rec-001.md")
 
     # CLI --account alone.
     cli = _write("cli.json", "fireflies", "acct-cli-001")
@@ -650,9 +659,8 @@ def test_transcript_account_from_record_cli_and_precedence(
         "--account", "kite", "--input", str(cli), capsys=capsys,
     )
     assert code == 0
-    assert result["path"] == (
-        "Sources/Transcripts/Fireflies/kite/acct-cli-001.md"
-    )
+    assert result["path"].startswith("Sources/Transcripts/Fireflies/kite/")
+    assert result["path"].endswith("_acct-cli-001_acct-cli-001.md")
 
     # CLI wins over the record field.
     both = _write("both.json", "fireflies", "acct-both-001", account="recacct")
@@ -661,9 +669,8 @@ def test_transcript_account_from_record_cli_and_precedence(
         "--account", "cliacct", "--input", str(both), capsys=capsys,
     )
     assert code == 0
-    assert result["path"] == (
-        "Sources/Transcripts/Fireflies/cliacct/acct-both-001.md"
-    )
+    assert result["path"].startswith("Sources/Transcripts/Fireflies/cliacct/")
+    assert result["path"].endswith("_acct-both-001_acct-both-001.md")
 
 
 def test_transcript_account_invalid_slug_rejected(vault, capsys, tmp_path):
@@ -705,11 +712,12 @@ def test_account_with_chat_rejected(vault, capsys):
     assert payload["error"]["code"] == "invalid_params"
 
 
-def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
+def test_fireflies_account_dedupe_by_id(vault, capsys, tmp_path):
     record = {
         "kind": "transcript",
         "origin": "fireflies",
         "stable_id": "ff-acct-001",
+        "timestamp": "2026-03-10T09:00:00Z",
         "title": "Accounted meeting",
         "body": "# Accounted meeting\n\nFirst version.\n",
     }
@@ -721,7 +729,10 @@ def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
     ]
     code, first = _capture(vault, *args, capsys=capsys)
     assert code == 0
-    expected = "Sources/Transcripts/Fireflies/kite/ff-acct-001.md"
+    expected = (
+        "Sources/Transcripts/Fireflies/kite/"
+        "2026-03-10_Accounted meeting_ff-acct-001.md"
+    )
     assert first["path"] == expected
     assert first["created"] is True
     before = (vault / expected).read_bytes()
@@ -732,19 +743,21 @@ def test_fireflies_account_dedupe_and_revision(vault, capsys, tmp_path):
     assert second["created"] is False
     assert (vault / expected).read_bytes() == before
 
+    # Changed bytes for the same Fireflies ID never add a second file.
     changed = dict(record, body="# Accounted meeting\n\nSecond version.\n")
     changed_path = tmp_path / "ff_changed.json"
     changed_path.write_text(json.dumps(changed), encoding="utf-8")
-    code, rev2 = _capture(
+    code, again = _capture(
         vault, "--kind", "transcript", "--origin", "fireflies",
         "--account", "kite", "--input", str(changed_path), capsys=capsys,
     )
     assert code == 0
-    assert rev2["path"] == (
-        "Sources/Transcripts/Fireflies/kite/ff-acct-001.r2.md"
+    assert again["path"] == expected
+    assert again["created"] is False
+    files = sorted(
+        p.name for p in (vault / "Sources/Transcripts/Fireflies/kite").glob("*.md")
     )
-    assert rev2["revision"] == 2
-    assert rev2["revision_of"] == expected
+    assert files == ["2026-03-10_Accounted meeting_ff-acct-001.md"]
 
 
 # ---------------------------------------------------------------------------

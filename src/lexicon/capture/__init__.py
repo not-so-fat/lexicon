@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from lexicon.capture import formats
 from lexicon.capture.areas import validate_area
+from lexicon.capture.fireflies_names import canonical_filename, scan_ids
 from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
 from lexicon.capture.sanitize import (
     compile_redactions,
@@ -68,6 +69,9 @@ AUTO_FORMATS = {
 SIMPLE_KINDS = ("meeting", "idea", "clipping")
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+#: Fireflies transcripts use one canonical name per account and vendor ID.
+FIREFLIES_ORIGIN = "fireflies"
 
 
 def safe_id(stable_id: str) -> str:
@@ -259,6 +263,65 @@ def _capture_simple(
     }
 
 
+def _capture_fireflies(
+    vault: Vault,
+    *,
+    dir_rel: str,
+    stable_id: str,
+    title: str,
+    created: str,
+    captured: str,
+    content_sha256: str,
+    body: str,
+    area: str | None,
+) -> dict:
+    """Store a Fireflies transcript at its one canonical path.
+
+    Identity is the Fireflies ID within the account folder: any note that
+    already holds the ID — canonical, bare-ID, legacy ``date_title_ID``,
+    a ``.r<n>`` revision, or a nested slash-created path — is returned
+    unchanged, so repeats and recaptures after migration never add a
+    second file. Otherwise the note is written as
+    ``YYYY-MM-DD_<Title>_<ID>.md``. The scan and the write happen inside
+    one serialized write session.
+    """
+    filename = canonical_filename(created, title, stable_id)
+    rel = f"{dir_rel}/{filename}"
+    with write_session(vault, f"capture transcript fireflies {stable_id}") as session:
+        existing = scan_ids(vault, dir_rel, stable_id)
+        hit = None
+        if existing:
+            canonical = [item for item in existing if item["rel"] == rel]
+            hit = canonical[0] if canonical else existing[-1]
+        else:
+            note = render_note(
+                kind="transcript",
+                origin=FIREFLIES_ORIGIN,
+                stable_id=stable_id,
+                title=title,
+                created=created,
+                captured=captured,
+                content_sha256=content_sha256,
+                revision=1,
+                body=body,
+                area=area,
+            )
+            session.write_text(rel, note)
+    assert session.result is not None
+    return {
+        "ok": True,
+        "path": hit["rel"] if hit is not None else rel,
+        "created": hit is None,
+        "revision": hit["revision"] if hit is not None else 1,
+        "revision_of": None,
+        "origin": FIREFLIES_ORIGIN,
+        "stable_id": stable_id,
+        "content_sha256": content_sha256,
+        "sync": session.result["sync"],
+        "index": session.result["index"],
+    }
+
+
 def capture(
     vault: Vault,
     *,
@@ -416,6 +479,19 @@ def capture(
     # Scan, dedupe decision, revision allocation, and write all happen inside
     # one serialized write session so concurrent captures cannot pick the
     # same destination or lose a revision.
+    if kind == "transcript" and origin == FIREFLIES_ORIGIN:
+        return _capture_fireflies(
+            vault,
+            dir_rel=dir_rel,
+            stable_id=stable_id,
+            title=final_title,
+            created=created,
+            captured=captured,
+            content_sha256=content_sha256,
+            body=body,
+            area=final_area,
+        )
+
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
         existing = scan_existing(vault, dir_rel, safe)
         hit = None
