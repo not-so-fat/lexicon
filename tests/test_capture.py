@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -595,6 +594,7 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
         "kind": "transcript",
         "origin": origin,
         "stable_id": f"map-{origin}-001",
+        "timestamp": "2026-03-10",
         "title": f"Mapping {origin}",
         "body": f"# Mapping {origin}\n\nSynthetic body.\n",
     }
@@ -609,14 +609,10 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
     )
     assert code == 0
     if origin == "fireflies":
-        # Fireflies uses YYYY-MM-DD_<Title>_<ID>.md (capture date when the
-        # record carries no timestamp), always under an account folder:
-        # account-less records land in the default ``personal`` account.
+        # Account-less Fireflies records use the personal account.
         head, name = result["path"].rsplit("/", 1)
         assert head == f"Sources/Transcripts/{folder}/personal"
-        assert re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}_Mapping_fireflies_map-fireflies-001\.md", name
-        )
+        assert name == "2026-03-10_Mapping_fireflies_map-fireflies-001.md"
     else:
         assert result["path"] == (
             f"Sources/Transcripts/{folder}/map-{origin}-001.md"
@@ -634,6 +630,7 @@ def test_transcript_account_from_record_cli_and_precedence(
             "kind": "transcript",
             "origin": origin,
             "stable_id": stable_id,
+            "timestamp": "2026-03-10",
             "title": stable_id,
             "body": f"# {stable_id}\n\nSynthetic.\n",
         }
@@ -672,6 +669,25 @@ def test_transcript_account_from_record_cli_and_precedence(
     assert code == 0
     assert result["path"].startswith("Sources/Transcripts/Fireflies/cliacct/")
     assert result["path"].endswith("_acct-both-001_acct-both-001.md")
+
+
+def test_fireflies_requires_meeting_date(vault, capsys, tmp_path):
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "ff-no-date",
+        "title": "Unknown date",
+        "body": "Transcript.",
+    }
+    path = tmp_path / "undated.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--input", str(path), capsys=capsys,
+    )
+    assert code == 2
+    assert result["error"]["code"] == "invalid_record"
+    assert not (vault / "Sources/Transcripts/Fireflies").exists()
 
 
 def test_fireflies_without_account_defaults_to_personal(vault, capsys, tmp_path):

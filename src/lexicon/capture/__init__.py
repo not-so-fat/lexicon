@@ -295,6 +295,9 @@ def _capture_fireflies(
             canonical = [item for item in existing if item["rel"] == rel]
             hit = canonical[0] if canonical else existing[-1]
         else:
+            destination = vault.root / rel
+            if destination.is_symlink() or destination.exists():
+                raise LexiconError("path_collision", f"Fireflies target already exists: {rel}")
             note = render_note(
                 kind="transcript",
                 origin=FIREFLIES_ORIGIN,
@@ -466,6 +469,8 @@ def capture(
         content_sha256 = hash_transcript(body_text)
         body = body_text + "\n"
 
+    if kind == "transcript" and origin == FIREFLIES_ORIGIN and not parsed.created:
+        raise LexiconError("invalid_record", "Fireflies transcripts require a meeting date")
     captured = now or _utc_now_iso()
     created = parsed.created or captured[:10]
 

@@ -171,8 +171,13 @@ def iter_notes(base: Path):
     """Every ``*.md`` file under ``base`` (recursively), sorted by path."""
     if not base.is_dir():
         return []
+    root = base.resolve()
     return sorted(
-        (p for p in base.rglob("*.md") if p.is_file() and p.name.lower() != "readme.md"),
+        (
+            p for p in base.rglob("*.md")
+            if not p.is_symlink() and p.is_file() and p.name.lower() != "readme.md"
+            and p.resolve().is_relative_to(root)
+        ),
         key=lambda p: p.as_posix(),
     )
 

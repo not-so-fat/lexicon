@@ -171,8 +171,8 @@ def _account_dirs(vault, accounts: list[str] | None) -> list[str]:
                     "invalid_account",
                     f"--account must match {ACCOUNT_RE.pattern}: {account!r}",
                 )
-    base = vault.resolve_path(FIREFLIES_ROOT)
-    if base.is_symlink() or not base.is_dir():
+    base = vault.root.resolve() / FIREFLIES_ROOT
+    if not base.is_dir() or base.resolve() != base:
         return []
     root = base.resolve()
 
@@ -200,7 +200,7 @@ def _vault_notes(vault) -> list[str]:
         rel = path.relative_to(root)
         if any(part.startswith(".") for part in rel.parts[:-1]):
             continue
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             out.append(rel.as_posix())
     return out
 
@@ -325,8 +325,10 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                      "reason": reason}
                 )
                 continue
-            occupied = vault.resolve_path(target)
-            if occupied.exists() and target not in {m["rel"] for m in members}:
+            occupied = vault.root / target
+            if occupied.is_symlink() or (
+                occupied.exists() and target not in {m["rel"] for m in members}
+            ):
                 conflicts.append(
                     {"path": target, "id": ident,
                      "reason": "target exists and holds a different note"}
@@ -472,7 +474,7 @@ def _blocked_by_ambiguity(
         key = _noext(item["link"].strip()).lower().lstrip("/")
         for index, (_, members, target) in enumerate(pending):
             if any(
-                m["rel"] in moves and Path(m["rel"]).stem.lower() == key
+                m["rel"] in moves and _matches_partial_path(m["rel"], key)
                 for m in members
             ):
                 blocked.setdefault(index, []).append(item)
@@ -501,6 +503,11 @@ def _drop_self_previous(front_block: str, rels: set[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _matches_partial_path(rel: str, key: str) -> bool:
+    path = _noext(rel).lower()
+    return path == key or path.endswith("/" + key)
+
+
 def repair_links(
     text: str, moves: dict[str, str], stem_owners: dict[str, set[str]]
 ) -> tuple[str, int, list[str]]:
@@ -526,9 +533,13 @@ def repair_links(
         if key in by_path:
             return by_path[key]
         if "/" in key:
-            hits = [old for old in moves if _noext(old).lower().endswith("/" + key)]
-            if len(hits) == 1:
-                return moves[hits[0]]
+            owners = stem_owners.get(key.rsplit("/", 1)[-1], set())
+            hits = [old for old in owners if _matches_partial_path(old, key)]
+            moved = [old for old in hits if old in moves]
+            if len(hits) == 1 and moved:
+                return moves[moved[0]]
+            if moved:
+                ambiguous.append(target)
             return None
         olds = by_stem.get(key)
         if not olds:
@@ -658,7 +669,7 @@ def _prune_empty_dirs(vault, accounts: list[str]) -> None:
         if not base.is_dir():
             continue
         for path in sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if path.is_dir() and not any(path.iterdir()):
+            if not path.is_symlink() and path.is_dir() and not any(path.iterdir()):
                 path.rmdir()
 
 

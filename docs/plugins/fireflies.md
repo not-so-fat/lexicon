@@ -94,7 +94,8 @@ Fireflies ID:
 Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
 ```
 
-- `YYYY-MM-DD` is the meeting date (UTC, from the record `timestamp`).
+- `YYYY-MM-DD` is the meeting date in UTC. A Fireflies record requires a
+  meeting `timestamp`.
 - `<Title>` follows the historical Mac convention: words are joined by
   `_` (any run of spaces, tabs, or newlines becomes one `_`), and `/`,
   `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, the Obsidian link delimiters

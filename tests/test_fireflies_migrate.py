@@ -269,6 +269,37 @@ def test_ambiguous_bare_link_blocks_its_group(vault, capsys):
     assert _files(vault, KITE) == ["2026-03-10_U_ff-ok-2.md", "ff-amb-1.md"]
 
 
+def test_ambiguous_partial_path_blocks_both_account_groups(vault):
+    suffix = "nested/ff-partial.md"
+    note = _note("ff-partial", "Nested", "2026-03-10", "Transcript.\n")
+    for account in (KITE, PERSONAL):
+        _put(vault, f"{account}/{suffix}", note)
+    _put(vault, "Notes/reference.md", "[[nested/ff-partial#Heading|alias]]\n")
+    engine_vault = Vault(vault)
+    before = _snapshot(vault)
+
+    preview = migrate.plan(engine_vault)
+    assert preview["groups"] == []
+    assert len(preview["conflicts"]) == 2
+    assert all("[[nested/ff-partial]]" in item["reason"] for item in preview["conflicts"])
+    assert migrate.apply(engine_vault, skip_conflicts=True)["applied"] is False
+    assert _snapshot(vault) == before
+
+
+def test_migration_does_not_follow_symlinked_account_files(vault):
+    other = "Sources/Transcripts/Manual/ff-linked.md"
+    text = _note("ff-linked", "Manual", "2026-03-10", "Keep this.\n")
+    _put(vault, other, text)
+    (vault / KITE).mkdir(parents=True, exist_ok=True)
+    link = vault / KITE / "ff-linked.md"
+    link.symlink_to(vault / other)
+
+    result = migrate.apply(Vault(vault))
+    assert result["applied"] is False
+    assert link.is_symlink()
+    assert (vault / other).read_text(encoding="utf-8") == text
+
+
 def test_legacy_mac_slash_date_drives_nested_flatten(vault, capsys):
     # Nested path from a "/" title whose leaf has no date prefix; only the
     # legacy ``date: YYYY/MM/DD`` frontmatter carries the meeting date.
