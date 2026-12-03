@@ -72,6 +72,7 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 #: Fireflies transcripts use one canonical name per account and vendor ID.
 FIREFLIES_ORIGIN = "fireflies"
+FIREFLIES_DEFAULT_ACCOUNT = "personal"
 
 
 def safe_id(stable_id: str) -> str:
@@ -472,6 +473,11 @@ def capture(
     if kind == "transcript":
         assert isinstance(parsed, formats.ParsedTranscript)
         final_account = account if account is not None else parsed.account
+        if origin == FIREFLIES_ORIGIN and not final_account:
+            # Fireflies notes always live under an account folder; records
+            # without one belong to the default ``personal`` account, the
+            # same default the fetch commands use.
+            final_account = FIREFLIES_DEFAULT_ACCOUNT
         dir_rel = transcript_dir(origin, final_account)
     else:
         dir_rel = f"{tier_dir(kind)}/{origin}"

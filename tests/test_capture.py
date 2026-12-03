@@ -610,9 +610,10 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
     assert code == 0
     if origin == "fireflies":
         # Fireflies uses YYYY-MM-DD_<Title>_<ID>.md (capture date when the
-        # record carries no timestamp).
+        # record carries no timestamp), always under an account folder:
+        # account-less records land in the default ``personal`` account.
         head, name = result["path"].rsplit("/", 1)
-        assert head == f"Sources/Transcripts/{folder}"
+        assert head == f"Sources/Transcripts/{folder}/personal"
         assert re.fullmatch(
             r"\d{4}-\d{2}-\d{2}_Mapping_fireflies_map-fireflies-001\.md", name
         )
@@ -671,6 +672,35 @@ def test_transcript_account_from_record_cli_and_precedence(
     assert code == 0
     assert result["path"].startswith("Sources/Transcripts/Fireflies/cliacct/")
     assert result["path"].endswith("_acct-both-001_acct-both-001.md")
+
+
+def test_fireflies_without_account_defaults_to_personal(vault, capsys, tmp_path):
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "ff-noacct-001",
+        "timestamp": "2026-03-10T09:00:00Z",
+        "title": "No account",
+        "body": "# No account\n\nSynthetic.\n",
+    }
+    path = tmp_path / "noacct.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    args = ["--kind", "transcript", "--origin", "fireflies", "--input", str(path)]
+    code, first = _capture(vault, *args, capsys=capsys)
+    assert code == 0
+    expected = "Sources/Transcripts/Fireflies/personal/2026-03-10_No_account_ff-noacct-001.md"
+    assert first["path"] == expected
+    assert first["created"] is True
+    # Nothing written directly under the Fireflies root.
+    assert not list((vault / "Sources/Transcripts/Fireflies").glob("*.md"))
+
+    # Account-less recapture and explicit --account personal dedupe to it.
+    code, again = _capture(vault, *args, capsys=capsys)
+    assert (code, again["path"], again["created"]) == (0, expected, False)
+    code, explicit = _capture(
+        vault, *args, "--account", "personal", capsys=capsys
+    )
+    assert (code, explicit["path"], explicit["created"]) == (0, expected, False)
 
 
 def test_transcript_account_invalid_slug_rejected(vault, capsys, tmp_path):

@@ -11,6 +11,7 @@ import pytest
 from lexicon.capture import capture
 from lexicon.capture import fireflies_migrate as migrate
 from lexicon.cli import main
+from lexicon.errors import LexiconError
 from lexicon.vault import Vault
 
 FF = "Sources/Transcripts/Fireflies"
@@ -359,6 +360,52 @@ def test_account_filter_limits_scope(legacy, capsys):
                  "personal", "--apply"]) == 0
     assert _files(legacy, PERSONAL) == ["2026-03-13_1-1_-notes_ff-p-6.md"]
     assert (legacy / KITE / "ff-bare-1.md").is_file()
+
+
+@pytest.mark.parametrize("account", ["../Manual", "..", "kite/../../Manual", "Kite", ""])
+def test_account_filter_rejects_non_slug_without_touching_vault(vault, capsys, account):
+    manual = "Sources/Transcripts/Manual"
+    _put(vault, f"{manual}/ff-man-1.md", _note("ff-man-1", "M", "2026-03-10", "m\n"))
+    _put(vault, f"{KITE}/ff-k-1.md", _note("ff-k-1", "K", "2026-03-10", "k\n"))
+    before = _snapshot(vault)
+    with pytest.raises(LexiconError) as err:
+        migrate.plan(Vault(vault), [account])
+    assert err.value.code == "invalid_account"
+    for argv in (["migrate"], ["migrate", "--apply"]):
+        code = main(["--root", str(vault), "fireflies", *argv, "--account", account])
+        assert code == 2
+        assert "invalid_account" in capsys.readouterr().err
+    assert _snapshot(vault) == before
+
+
+def test_account_dirs_skip_symlinks_out_of_fireflies_root(vault, capsys):
+    manual = "Sources/Transcripts/Manual"
+    _put(vault, f"{manual}/ff-man-1.md", _note("ff-man-1", "M", "2026-03-10", "m\n"))
+    (vault / FF).mkdir(parents=True, exist_ok=True)
+    (vault / FF / "linked").symlink_to(vault / manual, target_is_directory=True)
+    before = _snapshot(vault)
+    assert migrate.plan(Vault(vault), ["linked"])["groups"] == []
+    assert migrate.plan(Vault(vault))["groups"] == []
+    assert main(["--root", str(vault), "fireflies", "migrate", "--apply"]) == 0
+    capsys.readouterr()
+    assert _snapshot(vault) == before
+    assert (vault / manual / "ff-man-1.md").is_file()
+
+
+def test_whitespace_distinct_bodies_are_both_kept(vault):
+    # Two trailing spaces are a Markdown hard line break: not a duplicate.
+    _put(vault, f"{KITE}/ff-ws-1.md",
+         _note("ff-ws-1", "WS", "2026-03-10", "line one\nline two\n"))
+    _put(vault, f"{KITE}/ff-ws-1.r2.md",
+         _note("ff-ws-1", "WS", "2026-03-10", "line one  \nline two\n", revision=2))
+    # A copy differing only in CRLF line endings is the same text.
+    _put(vault, f"{KITE}/ff-ws-1.r3.md",
+         _note("ff-ws-1", "WS", "2026-03-10", "line one  \r\nline two\r\n", revision=3))
+    (group,) = migrate.plan(Vault(vault))["groups"]
+    assert group["distinct_content_from"] == [f"{KITE}/ff-ws-1.md"]
+    body = group["content"].split("\n---\n", 1)[1]
+    assert "line one  \nline two" in body
+    assert f"{migrate.MERGE_MARKER} {KITE}/ff-ws-1.md\n\nline one\nline two\n" in body
 
 
 def test_apply_commits_through_engine(legacy, capsys, monkeypatch):

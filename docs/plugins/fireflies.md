@@ -105,6 +105,9 @@ Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
   never create directories. The filename is capped at 200 UTF-8 bytes by
   shortening only the title, never the date or ID.
 - The original title stays in the `title:` frontmatter.
+- `<account>` is `--account`, else the record's `account` field, else
+  the default `personal`; nothing is written directly under
+  `Sources/Transcripts/Fireflies/`.
 
 Capture dedupes by Fireflies ID within the account folder, under the
 vault write lock: if any note already holds the ID — frontmatter
@@ -124,6 +127,12 @@ lexicon fireflies migrate
 lexicon fireflies migrate --account personal
 ```
 
+`--account` must be an account slug (`[a-z0-9][a-z0-9._-]*`, as used by
+capture); values such as `../Manual` are rejected with `invalid_account`
+before anything is read. Only direct, non-symlink subdirectories of
+`Sources/Transcripts/Fireflies/` are migrated, so HiDock, Manual and other
+transcript folders are never touched.
+
 Apply through the engine (one write session: commit, sync, index):
 
 ```bash
@@ -138,9 +147,12 @@ What it does, per account folder:
   from `stable_id` or the legacy `fireflies_id`);
 - flattens slash-created nested paths to the canonical name;
 - consolidates every copy of one Fireflies ID into one file: the newest
-  revision is kept, byte-identical bodies are dropped, and each distinct
+  revision is kept, duplicate bodies are dropped, and each distinct
   body is appended under `## Merged copy: <old path>` so no content is
-  lost; frontmatter fields only another copy carries (`participants`,
+  lost (bodies count as duplicates only when their text is identical
+  after CRLF/CR → LF and ignoring surrounding blank lines; any other
+  difference, including trailing spaces that form a Markdown hard line
+  break, keeps both); frontmatter fields only another copy carries (`participants`,
   `meeting_link`, `source`, `fireflies_id`, …) are added to the kept
   note, and a differing value for a field the kept note already has is
   preserved verbatim under `## Merged metadata: <old path>`; per-copy

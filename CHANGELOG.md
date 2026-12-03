@@ -34,7 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and recaptures never add a second file or `.r<n>` revision. Fireflies
   listings keep distinct IDs in the same 15-minute window instead of
   collapsing by title, and `EMAIL_<account>` is no longer required
-  (NOT-746).
+  (NOT-746). Fireflies records without an account go to the default
+  `personal` account folder instead of the Fireflies root; `fireflies
+  migrate --account` accepts only account slugs and direct, non-symlink
+  account folders; and consolidation keeps bodies that differ only in
+  whitespace (for example a Markdown hard line break).
 
 - Transcribe audio and video into `Sources/Transcripts/Manual/` with
   `lexicon audio transcribe FILE --title TITLE --area AREA

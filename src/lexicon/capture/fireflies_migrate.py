@@ -6,8 +6,8 @@ Scope (per account folder under ``Sources/Transcripts/Fireflies/``):
   ``YYYY-MM-DD_<Title>_<id>.md`` from their frontmatter date and title;
 * nested files created by ``/`` in titles are flattened to that name;
 * several files holding the same Fireflies ID are consolidated into one,
-  dropping byte-identical bodies and appending distinct bodies so no
-  content is lost;
+  dropping bodies whose text is identical (newline style aside) and
+  appending distinct bodies so no content is lost;
 * wikilinks and embeds pointing at a moved file are rewritten with their
   headings, block references, and aliases intact.
 
@@ -34,6 +34,7 @@ from lexicon.capture.fireflies_names import (
     revision_of,
     strip_revision,
 )
+from lexicon.capture.formats import ACCOUNT_RE
 from lexicon.capture.store import parse_frontmatter, safe_id, transcript_dir
 from lexicon.errors import LexiconError
 from lexicon.writes import vault_lock, write_session
@@ -142,7 +143,14 @@ def _merge_front(primary: dict, others: list[dict]) -> tuple[str, list[tuple[str
 
 
 def _norm_body(body: str) -> str:
-    return "\n".join(line.rstrip() for line in body.strip().splitlines())
+    """Duplicate key for a body: exact text, newline style normalized only.
+
+    CRLF/CR become LF and the blank lines that surround the body (fence
+    padding the merge itself adds) are ignored. Every other character,
+    including trailing spaces that form a Markdown hard line break, is
+    significant, so bodies that differ in any other byte are both kept.
+    """
+    return body.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
 
 def _noext(rel: str) -> str:
@@ -150,16 +158,38 @@ def _noext(rel: str) -> str:
 
 
 def _account_dirs(vault, accounts: list[str] | None) -> list[str]:
-    base = vault.resolve_path(FIREFLIES_ROOT)
+    """Account folders to migrate: direct, non-symlink children of the root.
+
+    ``--account`` values must be account slugs (``ACCOUNT_RE``); anything
+    else (``../Manual``, ``a/b``) is rejected so a migration can never
+    reach outside ``Sources/Transcripts/Fireflies/``.
+    """
     if accounts:
-        return [f"{FIREFLIES_ROOT}/{a}" for a in accounts if (base / a).is_dir()]
-    if not base.is_dir():
+        for account in accounts:
+            if not isinstance(account, str) or not ACCOUNT_RE.fullmatch(account):
+                raise LexiconError(
+                    "invalid_account",
+                    f"--account must match {ACCOUNT_RE.pattern}: {account!r}",
+                )
+    base = vault.resolve_path(FIREFLIES_ROOT)
+    if base.is_symlink() or not base.is_dir():
         return []
-    return [
-        f"{FIREFLIES_ROOT}/{p.name}"
-        for p in sorted(base.iterdir(), key=lambda p: p.name)
-        if p.is_dir() and not p.name.startswith(".")
-    ]
+    root = base.resolve()
+
+    def ok(path: Path) -> bool:
+        return (
+            not path.is_symlink()
+            and path.is_dir()
+            and path.resolve().parent == root
+        )
+
+    if accounts:
+        names = list(dict.fromkeys(accounts))
+    else:
+        names = sorted(
+            p.name for p in base.iterdir() if not p.name.startswith(".")
+        )
+    return [f"{FIREFLIES_ROOT}/{name}" for name in names if ok(base / name)]
 
 
 def _vault_notes(vault) -> list[str]:
@@ -368,7 +398,7 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
         body = primary["body"]
         for m in others:
             key = _norm_body(m["body"])
-            if key in seen or not key:
+            if key in seen or not key.strip():
                 continue
             seen.add(key)
             distinct.append(m["rel"])
