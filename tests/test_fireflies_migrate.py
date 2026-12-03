@@ -491,11 +491,15 @@ def test_redate_filename_and_metadata_preserving_links(vault):
     assert migrate.plan(engine)["groups"] == []
 
 
-def test_lookup_persists_start_when_local_date_already_correct(vault):
+@pytest.mark.parametrize("started_at", [None, 'null', '"2026-12-02"'])
+def test_lookup_persists_start_when_local_date_already_correct(vault, started_at):
     marker = vault / ".lexicon.toml"
     marker.write_text('timezone = "America/Los_Angeles"\n' + marker.read_text())
     rel = f"{KITE}/2026-12-02_Already Right_ff-ok.md"
-    _put(vault, rel, _note("ff-ok", "Already Right", "2026-12-02", "Body"))
+    note = _note("ff-ok", "Already Right", "2026-12-02", "Body")
+    if started_at is not None:
+        note = note.replace('created: ', f'started_at: {started_at}\ncreated: ', 1)
+    _put(vault, rel, note)
     start = datetime.fromisoformat("2026-12-03T02:00:00Z")  # 2026-12-02 Pacific
     calls: list[list[str]] = []
 
@@ -511,7 +515,22 @@ def test_lookup_persists_start_when_local_date_already_correct(vault):
     text = (vault / rel).read_text()
     assert 'created: "2026-12-02"' in text
     assert 'started_at: "2026-12-03T02:00:00+00:00"' in text
+    assert text.count("started_at:") == 1
     assert calls == [["ff-ok"], ["ff-ok"]]
     # The persisted start makes the next lookup unnecessary and a no-op.
     assert migrate.plan(engine, lookup_dates=dates)["groups"] == []
     assert calls == [["ff-ok"], ["ff-ok"]]
+
+def test_preview_counts_a_missing_date_field(vault):
+    rel = f"{KITE}/2026-12-03_Missing Date_ff-id.md"
+    note = _note("ff-id", "Missing Date", None, "Body")
+    note = note.replace('captured: ', 'started_at: "2026-12-03T02:00:00Z"\ncaptured: ', 1)
+    _put(vault, rel, note)
+
+    engine = Vault(vault)
+    preview = migrate.plan(engine)
+    assert preview["summary"]["redated"] == 1
+    assert preview["groups"][0]["redated"] == [rel]
+    migrate.apply(engine)
+    assert 'date: "2026-12-03"' in (vault / rel).read_text()
+    assert migrate.plan(engine)["groups"] == []

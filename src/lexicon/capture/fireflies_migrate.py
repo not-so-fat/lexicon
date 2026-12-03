@@ -156,11 +156,13 @@ def _redate_front(front_block: str, date: str, start: datetime) -> str:
     if not any(key == "started_at" for key, _ in entries):
         additions["started_at"] = start.isoformat()
     lines = []
+    usable_start = meeting_start(parse_frontmatter(front_block).get("started_at"))
     for key, raw in entries:
-        if key in date_keys:
+        if key in date_keys or (key == "started_at" and usable_start is None):
+            value = start.isoformat() if key == "started_at" else date
             first, _, continuation = raw.partition("\n")
             _, comment, tail = first.partition(" #")
-            raw = f"{key}: {quote(date)}{comment}{tail}\n{continuation}"
+            raw = f"{key}: {quote(value)}{comment}{tail}\n{continuation}"
         lines.append(raw)
     lines.extend(f"{key}: {quote(value)}\n" for key, value in additions.items())
     return "---\n" + "".join(lines) + "---\n"
@@ -290,10 +292,18 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
              if (start := meeting_start(front.get(key))) is not None),
             None,
         ),
-        "has_started_at": "started_at" in front,
+        "has_started_at": meeting_start(front.get("started_at")) is not None,
         "title": title,
         "captured": front.get("captured") or "",
     }
+
+
+def _needs_date(member: dict, date: str) -> bool:
+    return (
+        (member["name_date"] is not None and member["name_date"] != date)
+        or not member["date_fields"]
+        or any(value != date for value in member["date_fields"].values())
+    )
 
 
 def _choose_target(
@@ -374,9 +384,7 @@ def plan(
             if start is None:
                 undated.extend(m["rel"] for m in members)
             needs_date = local_date is not None and any(
-                m["name_date"] != local_date
-                or not m["date_fields"]
-                or any(date != local_date for date in m["date_fields"].values())
+                _needs_date(m, local_date)
                 for m in members
             )
             # A start fetched from the API must be persisted even when the
@@ -487,9 +495,7 @@ def plan(
         if date_entry is not None:
             local_date, start = date_entry
             redated = [
-                m["rel"] for m in members
-                if (m["name_date"] is not None and m["name_date"] != local_date)
-                or any(date != local_date for date in m["date_fields"].values())
+                m["rel"] for m in members if _needs_date(m, local_date)
             ]
             front_block = _redate_front(front_block, local_date, start)
         if front_block and moves:
