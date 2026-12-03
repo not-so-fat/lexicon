@@ -11,9 +11,9 @@ Scope (per account folder under ``Sources/Transcripts/Fireflies/``):
 * wikilinks and embeds pointing at a moved file are rewritten with their
   headings, block references, and aliases intact.
 
-A healthy top-level ``YYYY-MM-DD_<title>_<id>.md`` that is the only copy
-of its ID is left alone, even when its title spelling predates the current
-sanitizer, so stable references are not churned.
+A healthy top-level note keeps its title spelling. When a meeting start
+is available, the filename prefix and frontmatter dates are synchronized
+to the vault calendar.
 
 :func:`plan` is read-only. :func:`apply` re-plans under the vault write
 lock and writes through one engine write session (commit, sync, index).
@@ -22,6 +22,8 @@ lock and writes through one engine write session (commit, sync, index).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from lexicon.capture.fireflies_names import (
@@ -30,12 +32,14 @@ from lexicon.capture.fireflies_names import (
     front_id,
     iter_notes,
     meeting_date,
+    meeting_start,
     name_id,
+    normalize_date,
     revision_of,
     strip_revision,
 )
 from lexicon.capture.formats import ACCOUNT_RE
-from lexicon.capture.store import parse_frontmatter, safe_id, transcript_dir
+from lexicon.capture.store import parse_frontmatter, quote, safe_id, transcript_dir
 from lexicon.errors import LexiconError
 from lexicon.writes import vault_lock, write_session
 
@@ -140,6 +144,26 @@ def _merge_front(primary: dict, others: list[dict]) -> tuple[str, list[tuple[str
     if not merged:
         return "", leftovers
     return "---\n" + "".join(raw for _, raw in merged) + "---\n", leftovers
+
+
+def _redate_front(front_block: str, date: str, start: datetime) -> str:
+    """Update date fields while retaining the raw text of other entries."""
+    entries = _front_entries(front_block)
+    date_keys = {"date", "created", "meeting_date"}
+    additions = {}
+    if not any(key in date_keys for key, _ in entries):
+        additions["date"] = date
+    if not any(key == "started_at" for key, _ in entries):
+        additions["started_at"] = start.isoformat()
+    lines = []
+    for key, raw in entries:
+        if key in date_keys:
+            first, _, continuation = raw.partition("\n")
+            _, comment, tail = first.partition(" #")
+            raw = f"{key}: {quote(date)}{comment}{tail}\n{continuation}"
+        lines.append(raw)
+    lines.extend(f"{key}: {quote(value)}\n" for key, value in additions.items())
+    return "---\n" + "".join(lines) + "---\n"
 
 
 def _norm_body(body: str) -> str:
@@ -256,20 +280,36 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
         "revision": max(revision, revision_of(stem)),
         "name_revision": revision_of(stem),
         "date": date,
+        "name_date": parsed.group(1) if parsed else None,
+        "date_fields": {
+            key: normalize_date(front[key])
+            for key in ("date", "created", "meeting_date") if key in front
+        },
+        "start": next(
+            (start for key in ("started_at", "timestamp", "date", "created", "meeting_date")
+             if (start := meeting_start(front.get(key))) is not None),
+            None,
+        ),
         "title": title,
         "captured": front.get("captured") or "",
     }
 
 
-def _choose_target(members: list[dict], dir_rel: str) -> tuple[str | None, str | None]:
+def _choose_target(
+    members: list[dict], dir_rel: str, local_date: str | None
+) -> tuple[str | None, str | None]:
     """Return (target rel, conflict reason)."""
     healthy = [m for m in members if m["healthy"]]
     primary = _primary(members)
-    date = primary["date"] or next((m["date"] for m in members if m["date"]), None)
+    date = local_date or primary["date"] or next((m["date"] for m in members if m["date"]), None)
     title = primary["title"] or next((m["title"] for m in members if m["title"]), None)
     canonical = None
     if date and title:
         canonical = f"{dir_rel}/{canonical_filename(date, title, primary['id'])}"
+    if local_date and healthy:
+        # Keep existing title spelling and prefer a path already on the right day.
+        original = min(healthy, key=lambda m: (m["name_date"] != local_date, m["rel"]))
+        return f"{dir_rel}/{local_date}{Path(original['rel']).name[10:]}", None
     if canonical and any(m["rel"] == canonical for m in members):
         return canonical, None
     if healthy:
@@ -286,11 +326,18 @@ def _primary(members: list[dict]) -> dict:
     )[-1]
 
 
-def plan(vault, accounts: list[str] | None = None) -> dict:
+def plan(
+    vault,
+    accounts: list[str] | None = None,
+    *,
+    lookup_dates: Callable[[str, list[str]], dict[str, datetime]] | None = None,
+) -> dict:
     """Read-only migration plan for the Fireflies account folders."""
     groups_out: list[dict] = []
     conflicts: list[dict] = []
     pending: list[tuple[str, list[dict], str]] = []
+    dates: dict[str, tuple[str, datetime]] = {}
+    undated: list[str] = []
     dirs = _account_dirs(vault, accounts)
     for dir_rel in dirs:
         base = vault.resolve_path(dir_rel)
@@ -313,12 +360,29 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                     conflicts.append({"path": member["rel"], "reason": member["conflict"]})
                 continue
             by_id.setdefault(member["id"], []).append(member)
+        missing = [
+            ident for ident, members in by_id.items() if not any(m["start"] for m in members)
+        ]
+        starts = lookup_dates(dir_rel.rsplit("/", 1)[-1], missing) if lookup_dates and missing else {}
         for ident, members in sorted(by_id.items()):
+            primary = _primary(members)
+            start = starts.get(ident) or primary["start"] or next(
+                (m["start"] for m in members if m["start"]), None
+            )
+            local_date = start.astimezone(vault.config.timezone).date().isoformat() if start else None
+            if start is None:
+                undated.extend(m["rel"] for m in members)
+            needs_date = local_date is not None and any(
+                m["name_date"] != local_date
+                or not m["date_fields"]
+                or any(date != local_date for date in m["date_fields"].values())
+                for m in members
+            )
             if len(members) == 1:
                 only = members[0]
-                if not (only["bare"] or only["nested"] or only["name_revision"] > 1):
+                if not (needs_date or only["bare"] or only["nested"] or only["name_revision"] > 1):
                     continue  # healthy (or out-of-scope) single copy
-            target, reason = _choose_target(members, dir_rel)
+            target, reason = _choose_target(members, dir_rel, local_date)
             if target is None:
                 conflicts.append(
                     {"path": ", ".join(m["rel"] for m in members), "id": ident,
@@ -334,6 +398,8 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                      "reason": "target exists and holds a different note"}
                 )
                 continue
+            if start is not None and local_date is not None:
+                dates[target] = (local_date, start)
             pending.append((dir_rel, members, target))
 
     # Link repair runs over every note (members included) before merging,
@@ -411,6 +477,16 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                 body.rstrip("\n")
                 + f"\n\n{MERGE_METADATA_MARKER} {rel}\n\n```yaml\n{raw}```\n"
             )
+        date_entry = dates.get(target)
+        redated = []
+        if date_entry is not None:
+            local_date, start = date_entry
+            redated = [
+                m["rel"] for m in members
+                if (m["name_date"] is not None and m["name_date"] != local_date)
+                or any(date != local_date for date in m["date_fields"].values())
+            ]
+            front_block = _redate_front(front_block, local_date, start)
         if front_block and moves:
             front_block = _drop_self_previous(
                 front_block, {m["rel"] for m in members} | {target}
@@ -424,7 +500,10 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
         if not sources and not rewrite:
             continue
         if len(members) == 1:
-            action = "flatten" if members[0]["nested"] else "rename"
+            if not sources:
+                action = "update"
+            else:
+                action = "flatten" if members[0]["nested"] else "rename"
         else:
             action = "merge"
         groups_out.append(
@@ -434,6 +513,7 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                 "id": primary["id"],
                 "target": target,
                 "sources": sources,
+                "redated": redated,
                 "duplicates": len(members) - 1,
                 "distinct_content_from": distinct,
                 "content": content,
@@ -442,6 +522,8 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
         )
 
     summary = {
+        "redated": sum(len(g["redated"]) for g in groups_out),
+        "missing_start": len(undated),
         "renamed": sum(1 for g in groups_out if g["action"] == "rename"),
         "flattened": sum(1 for g in groups_out if g["action"] == "flatten"),
         "merged_groups": sum(1 for g in groups_out if g["action"] == "merge"),
@@ -459,6 +541,7 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
         "repaired": repaired,
         "conflicts": conflicts,
         "ambiguous_links": ambiguous,
+        "missing_start": undated,
         "summary": summary,
     }
 
@@ -587,10 +670,16 @@ def repair_links(
 # ---------------------------------------------------------------------------
 
 
-def apply(vault, accounts: list[str] | None = None, *, skip_conflicts: bool = False) -> dict:
+def apply(
+    vault,
+    accounts: list[str] | None = None,
+    *,
+    skip_conflicts: bool = False,
+    lookup_dates: Callable[[str, list[str]], dict[str, datetime]] | None = None,
+) -> dict:
     """Re-plan under the write lock and apply through one engine session."""
     with vault_lock(vault):
-        result = plan(vault, accounts)
+        result = plan(vault, accounts, lookup_dates=lookup_dates)
         if result["conflicts"] and not skip_conflicts:
             raise LexiconError(
                 "migration_conflicts",
@@ -687,6 +776,8 @@ def render(result: dict) -> str:
                 g["distinct_content_from"]) + ")" if g["distinct_content_from"] else ""
             srcs = ", ".join(g["sources"]) or "(target already canonical)"
             lines.append(f"  merge    {srcs} -> {g['target']}{note}")
+        elif g["action"] == "update":
+            lines.append(f"  update   {g['target']}")
         else:
             lines.append(f"  {g['action']:<8} {g['sources'][0]} -> {g['target']}")
     for u in result["link_updates"]:
@@ -698,6 +789,7 @@ def render(result: dict) -> str:
     s = result["summary"]
     lines.append(
         "summary: "
+        f"redated={s['redated']} missing_start={s['missing_start']} "
         f"renamed={s['renamed']} flattened={s['flattened']} "
         f"merged_groups={s['merged_groups']} duplicates_removed={s['duplicates_removed']} "
         f"distinct_merged={s['distinct_merged']} link_files={s['link_files']} "

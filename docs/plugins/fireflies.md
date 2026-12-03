@@ -49,10 +49,10 @@ lexicon fetch fireflies --account personal --day 2026-03-10
 lexicon fetch fireflies --account kite --since 2026-03-01
 ```
 
-Fetch window (UTC, `--since` and `--day` are mutually exclusive):
+Fetch window (`--since` and `--day` are mutually exclusive):
 
 - default — the previous UTC day from 00:00 through now;
-- `--day DATE` — that UTC day, 00:00 to 23:59:59.999;
+- `--day DATE` — midnight through the end of that day in the vault timezone, including daylight saving transitions;
 - `--since DATE` — DATE 00:00 through now.
 
 The scheduled per-date fetch and single-transcript fetch stay available:
@@ -94,7 +94,7 @@ Fireflies ID:
 Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
 ```
 
-- `YYYY-MM-DD` is the meeting date in UTC. A Fireflies record requires a
+- `YYYY-MM-DD` is the meeting start date in the vault timezone. A Fireflies record requires a
   meeting `timestamp`. Capture rejects account paths redirected by symlinks.
 - `<Title>` follows the historical Mac convention: words are joined by
   `_` (any run of spaces, tabs, or newlines becomes one `_`), and `/`,
@@ -117,6 +117,16 @@ vault write lock: if any note already holds the ID — frontmatter
 path and writes nothing, even when the title or body changed. Distinct IDs
 on the same day with the same title get separate files.
 
+Set the vault timezone with a top-level IANA timezone name in `.lexicon.toml`:
+
+```toml
+timezone = "America/Los_Angeles"
+```
+
+Vaults without the setting use UTC. Fireflies capture stores the local date in
+`created` and preserves the complete meeting start timestamp in `started_at`.
+Upgrade Lexicon on all clients before adding the setting to a synced vault.
+
 ## Migrating historical names
 
 Older vaults hold bare-ID files, `.r<n>` revision copies, Mac-era copies,
@@ -126,18 +136,27 @@ them. Preview is the default and writes nothing:
 ```bash
 lexicon fireflies migrate
 lexicon fireflies migrate --account personal
+lexicon fireflies migrate --lookup-dates
 ```
 
 `--account` must be an account slug (`[a-z0-9][a-z0-9._-]*`, as used by
 capture); values such as `../Manual` are rejected with `invalid_account`
-before anything is read. Only direct, non-symlink subdirectories of
+before anything is read.
+
+The migration corrects existing filenames and frontmatter from the stored meeting
+start. For older notes with date-only metadata, pass `--lookup-dates` with the
+Fireflies API key for each selected account. The preview reports how many source
+files would be re-dated and how many lack an available meeting start. Files with
+no start time retain their existing date during the name migration.
+
+Only direct, non-symlink subdirectories of
 `Sources/Transcripts/Fireflies/` are migrated, so HiDock, Manual and other
 transcript folders are never touched.
 
 Apply through the engine (one write session: commit, sync, index):
 
 ```bash
-lexicon fireflies migrate --apply
+lexicon fireflies migrate --lookup-dates --apply
 ```
 
 What it does, per account folder:

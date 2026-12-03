@@ -183,3 +183,14 @@ def test_concurrent_captures_store_one_file(vault):
     assert not errors
     assert sum(1 for r in results if r["created"]) == 1
     assert _files(vault) == ["2026-03-10_Race_ff-race.md"]
+
+@pytest.mark.parametrize("zone, expected", [(None, "2026-12-03"), ("America/Los_Angeles", "2026-12-02")])
+def test_capture_uses_vault_calendar(vault, zone, expected):
+    if zone:
+        marker = vault / ".lexicon.toml"
+        marker.write_text(f'timezone = "{zone}"\n' + marker.read_text())
+    result = _cap(vault, _record("late", "Evening meeting", "2026-12-03T02:15:00Z"))
+    assert result["path"] == f"{KITE}/{expected}_Evening_meeting_late.md"
+    front = parse_frontmatter((vault / result["path"]).read_text())
+    assert front["created"] == expected
+    assert front["started_at"] == "2026-12-03T02:15:00+00:00"

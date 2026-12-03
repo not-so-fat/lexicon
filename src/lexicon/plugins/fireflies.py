@@ -284,14 +284,35 @@ def fetch_detail(meeting_id: str, config: dict) -> dict | None:
     return data.get("transcript")
 
 
+def lookup_meeting_starts(account: str, ids: list[str]) -> dict[str, datetime]:
+    """Fetch only start times for historical notes, in bounded batches."""
+    config = get_config(account)
+    validate_config(config, account)
+    starts = {}
+    for offset in range(0, len(ids), 20):
+        batch = ids[offset:offset + 20]
+        variables = {f"id{i}": ident for i, ident in enumerate(batch)}
+        definitions = ", ".join(f"${key}: String!" for key in variables)
+        fields = "\n".join(f"{key}: transcript(id: ${key}) {{ date }}" for key in variables)
+        data = run_query(f"query MeetingStarts({definitions}) {{ {fields} }}", config, variables)
+        if not data:
+            raise LexiconError("fireflies_api_error", f"No meeting date response for {account}.")
+        for key, ident in variables.items():
+            item = data.get(key)
+            if item and isinstance(item.get("date"), (int, float)):
+                starts[ident] = datetime.fromtimestamp(item["date"] / 1000, tz=timezone.utc)
+    return starts
+
+
 def iso_ms(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
-def day_window(date_str: str) -> tuple[datetime, datetime]:
-    """UTC window covering one calendar day."""
-    dt = parse_date(date_str).replace(tzinfo=timezone.utc)
-    return dt, dt.replace(hour=23, minute=59, second=59, microsecond=999000)
+def day_window(date_str: str, zone=timezone.utc) -> tuple[datetime, datetime]:
+    """UTC API bounds for one calendar day in the requested timezone."""
+    start = parse_date(date_str).replace(tzinfo=zone)
+    end = (start + timedelta(days=1)).astimezone(timezone.utc)
+    return start.astimezone(timezone.utc), end - timedelta(milliseconds=1)
 
 
 def since_window(

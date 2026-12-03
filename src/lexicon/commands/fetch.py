@@ -8,9 +8,11 @@ the scheduled ``lexicon fireflies fetch-date`` job, on a Mac or the VPS.
 from __future__ import annotations
 
 import argparse
+from datetime import timezone
 
 from lexicon.capture.formats import ACCOUNT_RE
 from lexicon.plugins import fireflies as plugin
+from lexicon.errors import LexiconError
 from lexicon.vault import resolve_root
 
 FIREFLIES_EPILOG = """\
@@ -23,10 +25,10 @@ credentials:
                                No organizer email is required.
   AREA_<account>               optional default area hint.
 
-window (UTC):
+window:
   default       previous UTC day 00:00 through now
-  --day DATE    that UTC day, 00:00 to 23:59:59.999
-  --since DATE  DATE 00:00 through now
+  --day DATE    that calendar day in the vault timezone (UTC by default)
+  --since DATE  DATE 00:00 UTC through now
 """
 
 
@@ -66,7 +68,7 @@ def register(subparsers) -> None:
         "--since", metavar="DATE", help="Fetch from DATE (YYYY-MM-DD, UTC) through now."
     )
     window.add_argument(
-        "--day", metavar="DATE", help="Fetch one UTC day (YYYY-MM-DD)."
+        "--day", metavar="DATE", help="Fetch one day in the vault timezone (YYYY-MM-DD)."
     )
     ff.add_argument(
         "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
@@ -78,13 +80,20 @@ def run_fireflies(args) -> tuple[dict, int]:
     plugin.load_plugin_env()
     config = plugin.get_config(args.account)
     plugin.validate_config(config, args.account)
+    vault = None
+    if args.day or not args.emit_only:
+        try:
+            vault = resolve_root(explicit=args.root)
+        except LexiconError as exc:
+            if not (args.emit_only and args.root is None and exc.code == "root_not_found"):
+                raise
     if args.day:
-        start, end = plugin.day_window(args.day)
+        zone = vault.config.timezone if vault is not None else timezone.utc
+        start, end = plugin.day_window(args.day, zone)
     elif args.since:
         start, end = plugin.since_window(args.since)
     else:
         start, end = plugin.default_window()
-    vault = None if args.emit_only else resolve_root(explicit=args.root)
     code = plugin.fetch_window_command(
         start, end, config, emit_only=args.emit_only, vault=vault
     )

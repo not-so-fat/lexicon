@@ -38,6 +38,7 @@ class ParsedTranscript:
     created: str | None = None
     origin: str | None = None
     account: str | None = None
+    timestamp: str | None = None
 
 
 def _invalid(message: str) -> LexiconError:
@@ -165,6 +166,7 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         created=created,
         origin=record_origin,
         account=account,
+        timestamp=data.get("timestamp") if created else None,
     )
 
 

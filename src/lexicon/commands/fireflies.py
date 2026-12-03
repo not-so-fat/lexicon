@@ -49,6 +49,10 @@ def register(subparsers) -> None:
         "--skip-conflicts", action="store_true",
         help="With --apply, migrate the non-conflicting groups and leave conflicts.",
     )
+    mig_p.add_argument(
+        "--lookup-dates", action="store_true",
+        help="Look up meeting starts in Fireflies when notes lack a timestamp.",
+    )
     mig_p.set_defaults(func=run_migrate)
 
 
@@ -80,12 +84,16 @@ def run_fetch(args) -> tuple[dict, int]:
 
 def run_migrate(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
+    lookup_dates = None
+    if args.lookup_dates:
+        plugin.load_plugin_env()
+        lookup_dates = plugin.lookup_meeting_starts
     if args.apply:
         result = migrate.apply(
-            vault, args.account, skip_conflicts=args.skip_conflicts
+            vault, args.account, skip_conflicts=args.skip_conflicts, lookup_dates=lookup_dates
         )
     else:
-        result = migrate.plan(vault, args.account)
+        result = migrate.plan(vault, args.account, lookup_dates=lookup_dates)
         result["applied"] = False
     out = migrate.public(result)
     out["ok"] = True
