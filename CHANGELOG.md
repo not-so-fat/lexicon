@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`src/hinotes_organizer/pipeline.py`), and installed console-script
   organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
 
+## [0.3.2] - 2026-12-03
+
+Use the vault timezone for Fireflies transcript dates and day fetches, and re-date existing transcripts idempotently
+
+- b05b730 2026-12-03-transcript-naming: use the vault timezone for Fireflies transcripts (#41)
+
 ## [0.3.1] - 2026-12-03
 
 Canonical Fireflies transcript capture, on-demand fetch, and vault migration
