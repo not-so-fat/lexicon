@@ -12,9 +12,14 @@ on:
 permissions:
   contents: read
 
+# Deliberately no concurrency group: a group (even with cancel-in-progress:
+# false) lets a newer pending run replace an older pending one. Tag runs must
+# never be cancelled; duplicate same-tag runs are made safe by the idempotent
+# PyPI-exists and `gh release view` guards below. No automatic retries.
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +54,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
     permissions:
       id-token: write
@@ -79,6 +85,7 @@ jobs:
   github-release:
     needs: publish
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
