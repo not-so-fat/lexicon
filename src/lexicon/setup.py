@@ -716,10 +716,10 @@ def check_deny_rules(
 
 FIREFLIES_ENV_TEMPLATE = """\
 # Lexicon Fireflies plugin credentials (per account).
-# Fill in one triplet per account; add more suffixes (e.g. _acme) as needed.
+# One raw API key (sent as a bearer token) per account, plus an optional
+# default area; add more suffixes (e.g. _kite) as needed.
 # Environment variables win over this file. Keep this file out of any vault.
 FIREFLIES_API_KEY_personal=
-EMAIL_personal=
 AREA_personal=
 """
 

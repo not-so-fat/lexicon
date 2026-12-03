@@ -50,8 +50,8 @@ revision, never an overwrite.
   before writing anything.
 - Fireflies: `lexicon setup --with fireflies` once, then fill in
   `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/fireflies.env`
-  (`FIREFLIES_API_KEY_<account>`, `EMAIL_<account>`,
-  `AREA_<account>`). Environment wins when both are set.
+  (`FIREFLIES_API_KEY_<account>`, optional `AREA_<account>`).
+  Environment wins when both are set.
 - HiDock: `HIDOCK_ORGANIZER_ROOT` (and optionally `HIDOCK_CONFIG`) in
   the environment; `lexicon setup --with hidock` reports it.
 
@@ -68,10 +68,13 @@ lexicon fireflies fetch-date YYYY-MM-DD --account <account>
 lexicon fireflies fetch-date YYYY-MM-DD_PLUS_1 --account <account>
 ```
 
-Optionally also fetch `date-1` when catching up after a gap. Each
-transcript is captured through the engine like
-`lexicon capture --kind transcript --origin fireflies` and lands under
-`Sources/Transcripts/Fireflies/<account>/`; rerunning dedupes.
+`lexicon fetch fireflies --account <account> --since YYYY-MM-DD` runs
+the same fetch over a range. Optionally also fetch `date-1` when
+catching up after a gap. Each transcript is captured through the engine
+like `lexicon capture --kind transcript --origin fireflies` and lands
+under `Sources/Transcripts/Fireflies/<account>/` as
+`YYYY-MM-DD_<Title>_<FirefliesID>.md`; rerunning dedupes by Fireflies
+ID.
 
 HiDock — device plugged in, HiNotes/Chrome closed. On a machine with
 both the device and the vault:

@@ -21,7 +21,7 @@ Credentials (per account) come from the environment, or from
   FIREFLIES_API_KEY_<account>=...   # raw API key, sent as a bearer token
   AREA_<account>=...                # optional default area hint
 
-``EMAIL_<account>`` is no longer required or used.
+``EMAIL_<account>`` is no longer required or read.
 
 The plugin never reads credentials from the vault and never writes them
 anywhere.
@@ -100,13 +100,11 @@ def get_config(account: str) -> dict:
     """Env: FIREFLIES_API_KEY_<account>; optional AREA_<account> (PROJECT_<account> fallback).
 
     The API key is the raw Fireflies key; it is sent as ``Bearer <key>``.
-    ``EMAIL_<account>`` is read for backward compatibility only.
     """
     key = account.lower()
     area = (os.getenv(f"AREA_{key}") or os.getenv(f"PROJECT_{key}") or "").strip()
     return {
         "api_key": _raw_key(os.getenv(f"FIREFLIES_API_KEY_{key}") or ""),
-        "email": (os.getenv(f"EMAIL_{key}") or "").strip(),
         "area": area,
         "name": key,
     }

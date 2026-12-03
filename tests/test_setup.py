@@ -1536,7 +1536,7 @@ def test_setup_with_fireflies_creates_template_once(setup_env, capsys, monkeypat
     assert stat.S_IMODE(template.stat().st_mode) == 0o600
     text = template.read_text(encoding="utf-8")
     assert "FIREFLIES_API_KEY_personal=" in text
-    assert "EMAIL_personal=" in text
+    assert "EMAIL_personal=" not in text  # organizer email no longer needed
     assert "AREA_personal=" in text
     # Nothing credential-shaped lands in the vault.
     assert _tree(local) == before_vault

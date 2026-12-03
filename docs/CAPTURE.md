@@ -228,4 +228,8 @@ lexicon capture --kind transcript --origin fireflies --account kite --input rec.
 ```
 
 `--origin` stays required here, `--area` stays an unvalidated hint, and
-revisions still link via `.r<n>.md` with `previous:`.
+revisions still link via `.r<n>.md` with `previous:`. Fireflies
+transcripts are the exception: they are stored once per account and
+Fireflies ID as `YYYY-MM-DD_<Title>_<FirefliesID>.md` and a repeat with
+the same ID returns the existing note without a revision (see
+[Fireflies](plugins/fireflies.md#file-names)).

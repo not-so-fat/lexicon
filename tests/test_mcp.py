@@ -675,6 +675,7 @@ def _transcript_record(stable_id: str, account=None) -> str:
         "origin": "fireflies",
         "stable_id": stable_id,
         "title": stable_id,
+        "timestamp": "2026-03-10T09:00:00Z",
         "body": f"# {stable_id}\n\nSynthetic.\n",
     }
     if account is not None:
@@ -704,7 +705,8 @@ def test_capture_account_via_mcp(mcp_env: dict):
         })
         assert alone["isError"] is False
         assert alone["structuredContent"]["path"] == (
-            "Sources/Transcripts/Fireflies/kite/mcp-acct-001.md"
+            "Sources/Transcripts/Fireflies/kite/"
+            "2026-03-10_mcp-acct-001_mcp-acct-001.md"
         )
 
         # Record account alone.
@@ -714,7 +716,7 @@ def test_capture_account_via_mcp(mcp_env: dict):
         })
         assert rec["isError"] is False
         assert rec["structuredContent"]["path"] == (
-            "Sources/Transcripts/Fireflies/recacct/mcp-acct-002.md"
+            "Sources/Transcripts/Fireflies/recacct/2026-03-10_mcp-acct-002_mcp-acct-002.md"
         )
 
         # MCP account wins over the record field.
@@ -725,7 +727,7 @@ def test_capture_account_via_mcp(mcp_env: dict):
         })
         assert both["isError"] is False
         assert both["structuredContent"]["path"] == (
-            "Sources/Transcripts/Fireflies/mcpacct/mcp-acct-003.md"
+            "Sources/Transcripts/Fireflies/mcpacct/2026-03-10_mcp-acct-003_mcp-acct-003.md"
         )
 
         # Invalid slug rejected.
