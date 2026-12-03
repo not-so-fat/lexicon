@@ -34,7 +34,7 @@ SUMMARIES = [
         "transcript_url": "https://example.invalid/t/ff-own-001",
     },
     {
-        # Same title + same 15-minute bucket: deduped in favour of ff-own-001.
+        # Same title + same 15-minute bucket, distinct ID: kept.
         "id": "ff-guest-002",
         "title": "Weekly Sync",
         "date": _ms("2026-03-10T09:06:00Z"),
@@ -146,6 +146,11 @@ def creds(monkeypatch, tmp_path):
     return empty_config
 
 
+OWN = "2026-03-10_Weekly Sync_ff-own-001.md"
+GUEST = "2026-03-10_Weekly Sync_ff-guest-002.md"
+OTHER = "2026-03-10_Design Review_ff-other-004.md"
+
+
 def _note_paths(vault: Path, account: str = ACCOUNT) -> list[Path]:
     base = vault / "Sources" / "Transcripts" / "Fireflies" / account
     if not base.is_dir():
@@ -159,13 +164,13 @@ def test_fetch_date_captures_deduped_records(vault, capsys, graphql, creds):
          "--account", ACCOUNT]
     )
     assert code == 0
-    assert graphql == ["ff-own-001", "ff-other-004"]
+    assert graphql == ["ff-own-001", "ff-guest-002", "ff-other-004"]
 
     notes = _note_paths(vault)
-    assert [p.name for p in notes] == ["ff-other-004.md", "ff-own-001.md"]
+    assert sorted(p.name for p in notes) == sorted([OWN, GUEST, OTHER])
 
     text = (
-        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
+        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/{OWN}"
     ).read_text(encoding="utf-8")
     from lexicon.capture.store import parse_frontmatter
 
@@ -197,8 +202,9 @@ def test_second_run_dedupes_without_rewrite(vault, capsys, graphql, creds):
     )
     assert second == 0
     out = capsys.readouterr().out
-    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md" in out
-    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/ff-other-004.md" in out
+    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/{OWN}" in out
+    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/{GUEST}" in out
+    assert f"exists Sources/Transcripts/Fireflies/{ACCOUNT}/{OTHER}" in out
     assert "created " not in out
     assert {p.name: p.read_bytes() for p in _note_paths(vault)} == before
 
@@ -207,9 +213,7 @@ def test_lexicon_root_honored_without_flag(vault, capsys, graphql, creds, monkey
     monkeypatch.setenv("LEXICON_ROOT", str(vault))
     code = main(["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT])
     assert code == 0
-    assert (
-        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
-    ).is_file()
+    assert (vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/{OWN}").is_file()
 
 
 def test_emit_only_prints_json_lines_and_writes_nothing(
@@ -224,7 +228,9 @@ def test_emit_only_prints_json_lines_and_writes_nothing(
     assert code == 0
     out = capsys.readouterr()
     records = [json.loads(line) for line in out.out.splitlines() if line.strip()]
-    assert [r["stable_id"] for r in records] == ["ff-own-001", "ff-other-004"]
+    assert [r["stable_id"] for r in records] == [
+        "ff-own-001", "ff-guest-002", "ff-other-004"
+    ]
     for record in records:
         assert record["kind"] == "transcript"
         assert record["origin"] == "fireflies"
@@ -247,9 +253,7 @@ def test_fetch_single_transcript(vault, capsys, graphql, creds):
     )
     assert code == 0
     assert graphql == ["ff-own-001"]
-    assert (
-        vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/ff-own-001.md"
-    ).is_file()
+    assert (vault / f"Sources/Transcripts/Fireflies/{ACCOUNT}/{OWN}").is_file()
 
     capsys.readouterr()
     missing = main(
@@ -259,9 +263,10 @@ def test_fetch_single_transcript(vault, capsys, graphql, creds):
     assert missing == 1
 
 
-def test_dedup_prefers_organizer_and_skips_short():
-    chosen, ignored = ff.dedup_transcripts(SUMMARIES, EMAIL)
-    assert sorted(t["id"] for t in chosen) == ["ff-other-004", "ff-own-001"]
+def test_dedup_keeps_distinct_ids_in_same_bucket_and_skips_short():
+    repeated = SUMMARIES + [dict(SUMMARIES[0])]  # same ID listed twice
+    chosen, ignored = ff.dedup_transcripts(repeated)
+    assert [t["id"] for t in chosen] == ["ff-own-001", "ff-guest-002", "ff-other-004"]
     assert ignored == ["Quick Call (3 min)"]
 
 
@@ -348,7 +353,7 @@ def test_fetch_with_account_kite_lands_under_kite(
          "--account", "kite"]
     )
     assert code == 0
-    assert (vault / "Sources/Transcripts/Fireflies/kite/ff-own-001.md").is_file()
+    assert (vault / f"Sources/Transcripts/Fireflies/kite/{OWN}").is_file()
     assert not (vault / "Sources/Transcripts/fireflies").exists()
 
     capsys.readouterr()
