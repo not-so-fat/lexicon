@@ -295,6 +295,7 @@ Credentials live in `~/.config/lexicon/plugins/*.env`, never in the vault (the e
 
 ```bash
 lexicon fireflies fetch-date 2026-03-10 --account personal
+lexicon fetch fireflies --account kite --since 2026-03-01
 ```
 
 - [HiDock](plugins/hidock.md), which exports on a device-connected host and captures anywhere, including a headless VPS:

@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lexicon fetch fireflies --account <kite|personal> [--since DATE |
+  --day DATE]` fetches on demand on a Mac or the VPS through the same
+  window fetch, ID dedupe, and capture as `lexicon fireflies fetch-date`.
+  Each account needs only its raw `FIREFLIES_API_KEY_<account>`; the
+  default window is the previous UTC day through now (NOT-746).
+- `lexicon fireflies migrate` previews (read-only) and, with `--apply`,
+  migrates historical Fireflies paths through the engine: it renames
+  bare-ID files, flattens slash-created directories, consolidates copies
+  per account and ID without losing distinct content or unique
+  frontmatter (engine and legacy Mac `fireflies_id`/`date: YYYY/MM/DD`
+  schemas), and repairs wikilinks and embeds. Conflicts, including
+  ambiguous bare links that would block a move, are reported before
+  `--apply` runs; apply writes replacements and links before deleting
+  any source and rolls back on a write failure (NOT-746).
+
+### Changed
+
+- Fireflies transcripts are stored as
+  `Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md`
+  (Mac convention: words joined by `_`, unsafe characters as `-`,
+  byte-bounded, no directories from `/`) and dedupe by
+  Fireflies ID within the account, including legacy names, so repeats
+  and recaptures never add a second file or `.r<n>` revision. Fireflies
+  listings keep distinct IDs in the same 15-minute window instead of
+  collapsing by title, and `EMAIL_<account>` is no longer required
+  (NOT-746). Fireflies records without an account go to the default
+  `personal` account folder instead of the Fireflies root; `fireflies
+  migrate --account` accepts only account slugs and direct, non-symlink
+  account folders; and consolidation keeps bodies that differ only in
+  whitespace (for example a Markdown hard line break).
+
 - Transcribe audio and video into `Sources/Transcripts/Manual/` with
   `lexicon audio transcribe FILE --title TITLE --area AREA
   [--language CODE]`: the vault is resolved and inputs validated before

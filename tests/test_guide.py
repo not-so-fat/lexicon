@@ -399,7 +399,8 @@ def test_process_meeting_fireflies_bookkeeping_end_to_end(
     capsys.readouterr()
 
     transcript_rel = (
-        "Sources/Transcripts/Fireflies/personal/ff-2026-11-28-001.md"
+        "Sources/Transcripts/Fireflies/personal/"
+        "2026-11-28_Q3_sync_ff-2026-11-28-001.md"
     )
     transcript_path = vault.root / transcript_rel
     assert transcript_path.is_file()

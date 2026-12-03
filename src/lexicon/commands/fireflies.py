@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from lexicon.capture import fireflies_migrate as migrate
 from lexicon.plugins import fireflies as plugin
 from lexicon.vault import resolve_root
 
@@ -26,6 +27,29 @@ def register(subparsers) -> None:
         "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
     )
     fetch_p.set_defaults(func=run_fetch)
+    mig_p = nested.add_parser(
+        "migrate",
+        help="Preview (default) or apply the canonical transcript name migration.",
+        description=(
+            "Rename bare-ID Fireflies transcripts to YYYY-MM-DD_<Title>_<ID>.md, "
+            "flatten slash-created nested paths, consolidate copies of one "
+            "Fireflies ID per account, and repair wikilinks. Read-only unless "
+            "--apply is given; --apply writes through the engine (one commit, "
+            "sync, index)."
+        ),
+    )
+    mig_p.add_argument(
+        "--account", action="append", default=None,
+        help="Limit to one account folder (repeatable; default: all).",
+    )
+    mig_p.add_argument(
+        "--apply", action="store_true", help="Apply the plan through the engine."
+    )
+    mig_p.add_argument(
+        "--skip-conflicts", action="store_true",
+        help="With --apply, migrate the non-conflicting groups and leave conflicts.",
+    )
+    mig_p.set_defaults(func=run_migrate)
 
 
 def _prepare(args) -> tuple[dict, object]:
@@ -54,7 +78,27 @@ def run_fetch(args) -> tuple[dict, int]:
     return {"ok": code == 0, "command": "fetch"}, code
 
 
+def run_migrate(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    if args.apply:
+        result = migrate.apply(
+            vault, args.account, skip_conflicts=args.skip_conflicts
+        )
+    else:
+        result = migrate.plan(vault, args.account)
+        result["applied"] = False
+    out = migrate.public(result)
+    out["ok"] = True
+    out["command"] = "migrate"
+    out["text"] = migrate.render(result)
+    sync = result.get("sync") or {}
+    code = 1 if sync.get("status") in ("conflict", "error") else 0
+    return out, code
+
+
 def render(result: dict) -> str:
+    if result.get("command") == "migrate":
+        return result.get("text", "")
     # Records and per-note outcomes are printed incrementally while the
     # fetch runs; nothing remains to render.
     return ""

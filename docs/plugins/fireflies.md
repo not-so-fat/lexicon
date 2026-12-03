@@ -15,51 +15,192 @@ lexicon setup --with fireflies
 
 This creates `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/` (0700) and,
 if missing, a commented `fireflies.env` template (0600) with
-`FIREFLIES_API_KEY_personal=` / `EMAIL_personal=` / `AREA_personal=`
-placeholders. An existing file is never overwritten. Fill in the values,
-or export them in the environment instead (environment wins when both
-are set).
+`FIREFLIES_API_KEY_personal=` / `AREA_personal=` placeholders. An
+existing file is never overwritten. Fill in the values, or export them
+in the environment instead (environment wins when both are set).
 
 ## Credentials
 
-Per account, from the environment or from
+One raw Fireflies API key per account, from the environment or from
 `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/fireflies.env`:
 
 ```bash
+FIREFLIES_API_KEY_kite=...        # raw key; sent as "Authorization: Bearer <key>"
 FIREFLIES_API_KEY_personal=...
-EMAIL_personal=...
-AREA_personal=personal        # optional default area hint
+AREA_personal=personal            # optional default area hint
 ```
 
-Add more accounts with another suffix (e.g. `_acme` with `AREA_acme=...`).
-`PROJECT_<account>` still works as a fallback for `AREA_<account>`.
-Credentials are never read from the vault and never written anywhere.
+On the VPS, inject `FIREFLIES_API_KEY_kite` or `FIREFLIES_API_KEY_personal`
+into the job environment; the same key serves `--day`, `--since`, and
+the default window. Paste the key itself — a leading `Bearer ` is
+tolerated and dropped. No organizer email is needed: `EMAIL_<account>`
+is neither required nor read. Add more accounts with another suffix
+(e.g. `_acme` with `AREA_acme=...`). `PROJECT_<account>` still works as a
+fallback for `AREA_<account>`. Credentials are never read from the vault
+and never written anywhere.
 
 ## Usage
+
+On-demand fetch (Mac or VPS):
+
+```bash
+lexicon fetch fireflies --account kite
+lexicon fetch fireflies --account personal --day 2026-03-10
+lexicon fetch fireflies --account kite --since 2026-03-01
+```
+
+Fetch window (UTC, `--since` and `--day` are mutually exclusive):
+
+- default — the previous UTC day from 00:00 through now;
+- `--day DATE` — that UTC day, 00:00 to 23:59:59.999;
+- `--since DATE` — DATE 00:00 through now.
+
+The scheduled per-date fetch and single-transcript fetch stay available:
 
 ```bash
 lexicon fireflies fetch-date 2026-03-10 --account personal
 lexicon fireflies fetch 01J123456789ABCDEFGHJKMNP --account personal
 ```
 
+`lexicon fetch fireflies` and `lexicon fireflies fetch-date` run the same
+code path (list the window, dedupe, fetch details, capture), so the same
+meeting always lands at the same file whichever entry point ran first.
+
 Options:
 
 - `--emit-only` — print records as JSON Lines instead of capturing.
 - The vault for capture comes from the global `--root` (for example
-  `lexicon --root "$HOME/vault" fireflies fetch-date ...`), otherwise the
-  engine resolves `LEXICON_ROOT` or walks up from the working directory.
+  `lexicon --root "$HOME/vault" fetch fireflies --account kite`), otherwise
+  the engine resolves `LEXICON_ROOT` or walks up from the working
+  directory.
 
 Fetch rules:
 
-- One transcript per logical meeting: same title plus a 15-minute time
-  bucket, preferring the recording whose organizer matches
-  `EMAIL_<account>`.
+- Listings dedupe by Fireflies ID only. Distinct IDs always survive, even
+  with the same title inside the same 15-minute window.
 - Meetings under 5 minutes are skipped.
 
 Each transcript becomes one record
 `{kind: "transcript", origin: "fireflies", stable_id, timestamp, title,
 area?, account, body}`, captured through the engine like
 `lexicon capture --kind transcript --origin fireflies --format record`.
-Notes land under `Sources/Transcripts/Fireflies/<account>/`
-(`--account` defaults to `personal`); rerunning dedupes through the
-engine.
+
+## File names
+
+Every Fireflies capture is stored at exactly one path per account and
+Fireflies ID:
+
+```text
+Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
+```
+
+- `YYYY-MM-DD` is the meeting date in UTC. A Fireflies record requires a
+  meeting `timestamp`. Capture rejects account paths redirected by symlinks.
+- `<Title>` follows the historical Mac convention: words are joined by
+  `_` (any run of spaces, tabs, or newlines becomes one `_`), and `/`,
+  `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, the Obsidian link delimiters
+  `#`, `[`, `]`, `^`, and control characters become `-`. Runs of `_` or
+  `-` collapse to one; leading/trailing `_`, `.`, `-` are trimmed. So
+  `Passport Security` gives `2026-11-26_Passport_Security_<ID>.md` and
+  `Kite / Acme sync` gives `2026-11-26_Kite_-_Acme_sync_<ID>.md`. Slashes
+  never create directories. The filename is capped at 200 UTF-8 bytes by
+  shortening only the title, never the date or ID.
+- The original title stays in the `title:` frontmatter.
+- `<account>` is `--account`, else the record's `account` field, else
+  the default `personal`; nothing is written directly under
+  `Sources/Transcripts/Fireflies/`.
+
+Capture dedupes by Fireflies ID within the account folder, under the
+vault write lock: if any note already holds the ID — frontmatter
+`stable_id`, or a bare `<id>.md`, `<id>.r<n>.md`, legacy
+`YYYY-MM-DD_<title>_<id>.md`, or slash-nested name — capture returns that
+path and writes nothing, even when the title or body changed. Distinct IDs
+on the same day with the same title get separate files.
+
+## Migrating historical names
+
+Older vaults hold bare-ID files, `.r<n>` revision copies, Mac-era copies,
+and directories created by `/` in titles. The engine migration repairs
+them. Preview is the default and writes nothing:
+
+```bash
+lexicon fireflies migrate
+lexicon fireflies migrate --account personal
+```
+
+`--account` must be an account slug (`[a-z0-9][a-z0-9._-]*`, as used by
+capture); values such as `../Manual` are rejected with `invalid_account`
+before anything is read. Only direct, non-symlink subdirectories of
+`Sources/Transcripts/Fireflies/` are migrated, so HiDock, Manual and other
+transcript folders are never touched.
+
+Apply through the engine (one write session: commit, sync, index):
+
+```bash
+lexicon fireflies migrate --apply
+```
+
+What it does, per account folder:
+
+- renames bare-ID files (`<id>.md`, `<id>.r<n>.md`) to the canonical name
+  from their frontmatter `date`/`created` and `title` (engine
+  `YYYY-MM-DD` and legacy Mac `date: YYYY/MM/DD` both work; the ID comes
+  from `stable_id` or the legacy `fireflies_id`);
+- flattens slash-created nested paths to the canonical name;
+- consolidates every copy of one Fireflies ID into one file: the newest
+  revision is kept, duplicate bodies are dropped, and each distinct
+  body is appended under `## Merged copy: <old path>` so no content is
+  lost (bodies count as duplicates only when their text is identical
+  after CRLF/CR → LF and ignoring surrounding blank lines; any other
+  difference, including trailing spaces that form a Markdown hard line
+  break, keeps both); frontmatter fields only another copy carries (`participants`,
+  `meeting_link`, `source`, `fireflies_id`, …) are added to the kept
+  note, and a differing value for a field the kept note already has is
+  preserved verbatim under `## Merged metadata: <old path>`; per-copy
+  bookkeeping (`revision`, `captured`, `content_sha256`, `previous`) is
+  not carried over, and a `previous:` link to a merged copy is removed;
+- rewrites wikilinks and embeds to moved files (by bare name, partial or
+  full vault path, with or without `.md`), keeping `#heading`,
+  `#^block`, `|alias`, table-escaped `\|`, and the `!` embed marker.
+
+A healthy top-level `YYYY-MM-DD_<title>_<id>.md` that is the only copy of
+its ID is left as it is, so stable references are not churned. Top-level
+notes with no Fireflies ID are ignored.
+
+Conflicts are reported before anything is written: no derivable date or
+title, a nested note without an ID, a frontmatter ID that disagrees with
+the filename, or a target path held by another note. `--apply` refuses
+while conflicts exist (`migration_conflicts`); fix them, or pass
+`--apply --skip-conflicts` to migrate everything else and leave them in
+place. A bare `[[name]]` link that more than one vault note could answer
+cannot be repaired safely, so the group whose file it may mean is
+reported as a conflict (`ambiguous link(s) [[name]] in <note> may mean
+this note`) and is not moved; make the link a full path, then rerun.
+
+`--apply` writes every consolidated note and every repaired link first
+and deletes old sources only after all of those writes succeed. If any
+write fails, the files touched so far are restored and nothing is
+committed. Repeating the preview after an apply prints
+`Nothing to migrate.`
+
+Sample preview on a synthetic vault:
+
+```text
+Fireflies name migration (preview; no changes written)
+accounts: kite
+  rename   Sources/Transcripts/Fireflies/kite/01JBARE.md -> Sources/Transcripts/Fireflies/kite/2026-03-10_Weekly_Sync_01JBARE.md
+  merge    Sources/Transcripts/Fireflies/kite/01JDUP.r2.md -> Sources/Transcripts/Fireflies/kite/2026-03-11_Design_Review_01JDUP.md (distinct content kept from: Sources/Transcripts/Fireflies/kite/2026-03-11_Design_Review_01JDUP.md)
+  flatten  Sources/Transcripts/Fireflies/kite/Partner/Kite_Acme_sync_01JNEST.md -> Sources/Transcripts/Fireflies/kite/2026-03-12_Kite-Acme_sync_01JNEST.md
+  links    Synthesis/ref.md (2 link(s))
+summary: renamed=1 flattened=1 merged_groups=1 duplicates_removed=1 distinct_merged=1 link_files=1 links=2 conflicts=0 ambiguous_links=0
+Rerun with --apply to write these changes through the engine.
+```
+
+Here `Partner/Kite_Acme_sync_01JNEST.md` is a legacy Mac note (title
+`Kite/Acme sync`, `date: 2026/03/12`, `fireflies_id: 01JNEST`) whose
+nested leaf has no date prefix; the date and title come from its
+frontmatter.
+
+`--apply` prints the same plan headed `(applied through the engine)` and a
+final `sync: <status> commit=<sha>` line; `--json` returns the same plan
+(without file contents) plus the `sync` result.

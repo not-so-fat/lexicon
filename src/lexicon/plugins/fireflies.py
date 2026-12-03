@@ -6,8 +6,10 @@ and the fetch/dedupe rules; the engine owns paths, validation, dedupe of
 stored notes, and indexing.
 
 Usage:
+  lexicon fetch fireflies --account ACCOUNT [--since DATE | --day DATE] [--emit-only]
   lexicon fireflies fetch-date YYYY-MM-DD --account ACCOUNT [--emit-only]
   lexicon fireflies fetch ID --account ACCOUNT [--emit-only]
+  lexicon fireflies migrate [--account ACCOUNT] [--apply]
 
   --emit-only  Print records as JSON Lines instead of capturing them.
   The global --root selects the vault for capture (otherwise the engine
@@ -16,18 +18,20 @@ Usage:
 Credentials (per account) come from the environment, or from
 `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/fireflies.env`:
 
-  FIREFLIES_API_KEY_<account>=...
-  EMAIL_<account>=...
-  AREA_<account>=...        # optional default area hint
+  FIREFLIES_API_KEY_<account>=...   # raw API key, sent as a bearer token
+  AREA_<account>=...                # optional default area hint
+
+``EMAIL_<account>`` is no longer required or read.
 
 The plugin never reads credentials from the vault and never writes them
 anywhere.
 
-Fetch rules (kept from the original collector):
-  * One transcript per logical meeting: same title plus a 15-minute time
-    bucket. When several recordings exist, prefer the one whose
-    organizer_email matches EMAIL_<account>; otherwise keep the first.
+Fetch rules:
+  * Listings dedupe by Fireflies ID only: distinct IDs always survive,
+    even with the same title inside the same 15-minute window.
   * Meetings under 5 minutes are skipped.
+  * ``fetch-date`` and ``lexicon fetch fireflies`` share one window fetch,
+    so both store the same meeting at the same canonical path.
 
 Each transcript becomes one record::
 
@@ -38,7 +42,7 @@ Each transcript becomes one record::
 Without --emit-only, each record is captured in-process through the
 engine capture path (the equivalent of ``lexicon capture --kind
 transcript --origin fireflies --format record``). Notes land under
-`Sources/Transcripts/Fireflies/<account>/`.
+`Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<ID>.md`.
 
 Stdlib only (``urllib.request`` for one GraphQL POST).
 """
@@ -51,7 +55,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from lexicon.capture import capture as engine_capture
 from lexicon.commands import capture as capture_cmd
@@ -62,7 +66,6 @@ from lexicon.vault import Vault
 URL = "https://api.fireflies.ai/graphql"
 ORIGIN = "fireflies"
 MIN_DURATION_MIN = 5
-TIME_BUCKET_MS = 15 * 60 * 1000
 GRAPHQL_TIMEOUT = 30
 
 
@@ -85,13 +88,23 @@ def load_plugin_env(path: str | None = None) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+def _raw_key(value: str) -> str:
+    """The raw API key; a pasted ``Bearer `` prefix is dropped."""
+    value = value.strip()
+    if value[:7].lower() == "bearer ":
+        value = value[7:].strip()
+    return value
+
+
 def get_config(account: str) -> dict:
-    """Env: FIREFLIES_API_KEY_<account>, EMAIL_<account>; optional AREA_<account> (PROJECT_<account> fallback)."""
+    """Env: FIREFLIES_API_KEY_<account>; optional AREA_<account> (PROJECT_<account> fallback).
+
+    The API key is the raw Fireflies key; it is sent as ``Bearer <key>``.
+    """
     key = account.lower()
     area = (os.getenv(f"AREA_{key}") or os.getenv(f"PROJECT_{key}") or "").strip()
     return {
-        "api_key": (os.getenv(f"FIREFLIES_API_KEY_{key}") or "").strip(),
-        "email": (os.getenv(f"EMAIL_{key}") or "").strip(),
+        "api_key": _raw_key(os.getenv(f"FIREFLIES_API_KEY_{key}") or ""),
         "area": area,
         "name": key,
     }
@@ -103,8 +116,6 @@ def validate_config(config: dict, account: str) -> None:
     missing = []
     if not config["api_key"]:
         missing.append(f"FIREFLIES_API_KEY_{key}")
-    if not config["email"]:
-        missing.append(f"EMAIL_{key}")
     if not missing:
         return
     raise LexiconError(
@@ -207,31 +218,27 @@ def parse_date(date_str: str) -> datetime:
 
 def dedup_transcripts(
     transcripts: list[dict],
-    priority_email: str,
     min_duration_min: int = MIN_DURATION_MIN,
-    time_bucket_ms: int = TIME_BUCKET_MS,
 ) -> tuple[list[dict], list[str]]:
-    """
-    One transcript per logical meeting (same title + same 15-min time bucket).
-    Prefer the recording where organizer_email == priority_email; else first in group.
-    Returns (chosen_transcripts, ignored_short_descriptions).
+    """Drop short meetings and repeated rows of the same Fireflies ID.
+
+    Identity is the Fireflies ID only: recordings with distinct IDs are all
+    kept, even with the same title inside the same 15-minute window.
+    Returns (chosen_transcripts, ignored_short_descriptions) in listing
+    order.
     """
     ignored = []
-    grouped: dict[tuple, list[dict]] = {}
+    chosen: list[dict] = []
+    seen: set[str] = set()
     for item in transcripts:
-        if item.get("duration") is not None and item["duration"] < min_duration_min:
-            ignored.append(f"{item['title']} ({item['duration']} min)")
+        ident = item.get("id")
+        if not ident or ident in seen:
             continue
-        bucket = (item["date"] // time_bucket_ms) * time_bucket_ms
-        key = (item["title"], bucket)
-        grouped.setdefault(key, []).append(item)
-    chosen = [
-        next(
-            (m for m in meetings if m.get("organizer_email") == priority_email),
-            meetings[0],
-        )
-        for meetings in grouped.values()
-    ]
+        seen.add(ident)
+        if item.get("duration") is not None and item["duration"] < min_duration_min:
+            ignored.append(f"{item.get('title')} ({item['duration']} min)")
+            continue
+        chosen.append(item)
     return chosen, ignored
 
 
@@ -277,15 +284,40 @@ def fetch_detail(meeting_id: str, config: dict) -> dict | None:
     return data.get("transcript")
 
 
-def list_for_date(date_str: str, config: dict) -> list[dict]:
-    """List transcript summaries for a date (paginated past the 50-row cap)."""
-    dt = parse_date(date_str)
-    from_date = dt.replace(hour=0, minute=0, second=0, microsecond=0).strftime(
-        "%Y-%m-%dT%H:%M:%S.000Z"
+def iso_ms(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def day_window(date_str: str) -> tuple[datetime, datetime]:
+    """UTC window covering one calendar day."""
+    dt = parse_date(date_str).replace(tzinfo=timezone.utc)
+    return dt, dt.replace(hour=23, minute=59, second=59, microsecond=999000)
+
+
+def since_window(
+    date_str: str, now: datetime | None = None
+) -> tuple[datetime, datetime]:
+    """UTC window from the start of ``date_str`` through now."""
+    start = parse_date(date_str).replace(tzinfo=timezone.utc)
+    end = now or datetime.now(timezone.utc)
+    if start > end:
+        raise LexiconError(
+            "invalid_params", f"--since {date_str} is in the future."
+        )
+    return start, end
+
+
+def default_window(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Default fetch window: the previous UTC day 00:00 through now."""
+    end = now or datetime.now(timezone.utc)
+    start = (end - timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
     )
-    to_date = dt.replace(hour=23, minute=59, second=59, microsecond=999000).strftime(
-        "%Y-%m-%dT%H:%M:%S.000Z"
-    )
+    return start, end
+
+
+def list_between(start: datetime, end: datetime, config: dict) -> list[dict]:
+    """List transcript summaries in a UTC window (paginated past the 50-row cap)."""
     query = """
     query GetTranscripts($fromDate: DateTime, $toDate: DateTime, $limit: Int!, $skip: Int!) {
       transcripts(fromDate: $fromDate, toDate: $toDate, limit: $limit, skip: $skip) {
@@ -301,8 +333,8 @@ def list_for_date(date_str: str, config: dict) -> list[dict]:
             query,
             config,
             {
-                "fromDate": from_date,
-                "toDate": to_date,
+                "fromDate": iso_ms(start),
+                "toDate": iso_ms(end),
                 "limit": page_size,
                 "skip": skip,
             },
@@ -313,6 +345,11 @@ def list_for_date(date_str: str, config: dict) -> list[dict]:
             break
         skip += page_size
     return transcripts
+
+
+def list_for_date(date_str: str, config: dict) -> list[dict]:
+    """List transcript summaries for one UTC date."""
+    return list_between(*day_window(date_str), config)
 
 
 def capture_record(record: dict, vault: Vault) -> tuple[bool, str]:
@@ -349,12 +386,22 @@ def emit_or_capture(
     return 1 if failures else 0
 
 
-def fetch_date_command(
-    date_str: str, config: dict, *, emit_only: bool, vault: Vault | None
+def fetch_window_command(
+    start: datetime,
+    end: datetime,
+    config: dict,
+    *,
+    emit_only: bool,
+    vault: Vault | None,
 ) -> int:
-    """Fetch every transcript for a date, dedupe, and emit or capture records."""
-    transcripts = list_for_date(date_str, config)
-    chosen, ignored_short = dedup_transcripts(transcripts, config["email"])
+    """Fetch every transcript in a UTC window and emit or capture records.
+
+    The single fetch path behind ``lexicon fireflies fetch-date`` and
+    ``lexicon fetch fireflies``: list, dedupe by Fireflies ID, fetch each
+    detail, and capture through the engine (canonical name, ID dedupe).
+    """
+    transcripts = list_between(start, end, config)
+    chosen, ignored_short = dedup_transcripts(transcripts)
     records: list[dict] = []
     skipped_empty = 0
     for target in chosen:
@@ -382,6 +429,16 @@ def fetch_date_command(
             file=sys.stderr,
         )
     return emit_or_capture(records, emit_only=emit_only, vault=vault)
+
+
+def fetch_date_command(
+    date_str: str, config: dict, *, emit_only: bool, vault: Vault | None
+) -> int:
+    """Fetch every transcript for one UTC date (same path as ``lexicon fetch``)."""
+    start, end = day_window(date_str)
+    return fetch_window_command(
+        start, end, config, emit_only=emit_only, vault=vault
+    )
 
 
 def fetch_command(
