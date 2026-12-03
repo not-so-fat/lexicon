@@ -95,11 +95,15 @@ Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
 ```
 
 - `YYYY-MM-DD` is the meeting date (UTC, from the record `timestamp`).
-- `<Title>` is the meeting title with `/`, `\`, `:`, `*`, `?`, `"`, `<`,
-  `>`, `|`, the Obsidian link delimiters `#`, `[`, `]`, `^`, and control
-  characters replaced by `-`; whitespace collapses to one space and runs of
-  `-` to one. Slashes never create directories. The filename is capped at
-  200 UTF-8 bytes by shortening only the title, never the date or ID.
+- `<Title>` follows the historical Mac convention: words are joined by
+  `_` (any run of spaces, tabs, or newlines becomes one `_`), and `/`,
+  `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, the Obsidian link delimiters
+  `#`, `[`, `]`, `^`, and control characters become `-`. Runs of `_` or
+  `-` collapse to one; leading/trailing `_`, `.`, `-` are trimmed. So
+  `Passport Security` gives `2026-11-26_Passport_Security_<ID>.md` and
+  `Kite / Acme sync` gives `2026-11-26_Kite_-_Acme_sync_<ID>.md`. Slashes
+  never create directories. The filename is capped at 200 UTF-8 bytes by
+  shortening only the title, never the date or ID.
 - The original title stays in the `title:` frontmatter.
 
 Capture dedupes by Fireflies ID within the account folder, under the
@@ -129,12 +133,19 @@ lexicon fireflies migrate --apply
 What it does, per account folder:
 
 - renames bare-ID files (`<id>.md`, `<id>.r<n>.md`) to the canonical name
-  from their frontmatter `created`/`date` and `title`;
+  from their frontmatter `date`/`created` and `title` (engine
+  `YYYY-MM-DD` and legacy Mac `date: YYYY/MM/DD` both work; the ID comes
+  from `stable_id` or the legacy `fireflies_id`);
 - flattens slash-created nested paths to the canonical name;
 - consolidates every copy of one Fireflies ID into one file: the newest
   revision is kept, byte-identical bodies are dropped, and each distinct
   body is appended under `## Merged copy: <old path>` so no content is
-  lost; a `previous:` link to a merged copy is removed;
+  lost; frontmatter fields only another copy carries (`participants`,
+  `meeting_link`, `source`, `fireflies_id`, …) are added to the kept
+  note, and a differing value for a field the kept note already has is
+  preserved verbatim under `## Merged metadata: <old path>`; per-copy
+  bookkeeping (`revision`, `captured`, `content_sha256`, `previous`) is
+  not carried over, and a `previous:` link to a merged copy is removed;
 - rewrites wikilinks and embeds to moved files (by bare name, partial or
   full vault path, with or without `.md`), keeping `#heading`,
   `#^block`, `|alias`, table-escaped `\|`, and the `!` embed marker.
@@ -149,21 +160,33 @@ the filename, or a target path held by another note. `--apply` refuses
 while conflicts exist (`migration_conflicts`); fix them, or pass
 `--apply --skip-conflicts` to migrate everything else and leave them in
 place. A bare `[[name]]` link that more than one vault note could answer
-is reported as ambiguous and left unchanged. Repeating the preview after
-an apply prints `Nothing to migrate.`
+cannot be repaired safely, so the group whose file it may mean is
+reported as a conflict (`ambiguous link(s) [[name]] in <note> may mean
+this note`) and is not moved; make the link a full path, then rerun.
+
+`--apply` writes every consolidated note and every repaired link first
+and deletes old sources only after all of those writes succeed. If any
+write fails, the files touched so far are restored and nothing is
+committed. Repeating the preview after an apply prints
+`Nothing to migrate.`
 
 Sample preview on a synthetic vault:
 
 ```text
 Fireflies name migration (preview; no changes written)
 accounts: kite
-  rename   Sources/Transcripts/Fireflies/kite/01JBARE.md -> Sources/Transcripts/Fireflies/kite/2026-03-10_Weekly Sync_01JBARE.md
-  merge    Sources/Transcripts/Fireflies/kite/01JDUP.md, Sources/Transcripts/Fireflies/kite/01JDUP.r2.md -> Sources/Transcripts/Fireflies/kite/2026-03-11_Design Review_01JDUP.md (distinct content kept from: Sources/Transcripts/Fireflies/kite/01JDUP.md)
-  flatten  Sources/Transcripts/Fireflies/kite/2026-03-12_Kite/Acme sync_01JNEST.md -> Sources/Transcripts/Fireflies/kite/2026-03-12_Kite-Acme sync_01JNEST.md
+  rename   Sources/Transcripts/Fireflies/kite/01JBARE.md -> Sources/Transcripts/Fireflies/kite/2026-03-10_Weekly_Sync_01JBARE.md
+  merge    Sources/Transcripts/Fireflies/kite/01JDUP.r2.md -> Sources/Transcripts/Fireflies/kite/2026-03-11_Design_Review_01JDUP.md (distinct content kept from: Sources/Transcripts/Fireflies/kite/2026-03-11_Design_Review_01JDUP.md)
+  flatten  Sources/Transcripts/Fireflies/kite/Partner/Kite_Acme_sync_01JNEST.md -> Sources/Transcripts/Fireflies/kite/2026-03-12_Kite-Acme_sync_01JNEST.md
   links    Synthesis/ref.md (2 link(s))
 summary: renamed=1 flattened=1 merged_groups=1 duplicates_removed=1 distinct_merged=1 link_files=1 links=2 conflicts=0 ambiguous_links=0
 Rerun with --apply to write these changes through the engine.
 ```
+
+Here `Partner/Kite_Acme_sync_01JNEST.md` is a legacy Mac note (title
+`Kite/Acme sync`, `date: 2026/03/12`, `fireflies_id: 01JNEST`) whose
+nested leaf has no date prefix; the date and title come from its
+frontmatter.
 
 `--apply` prints the same plan headed `(applied through the engine)` and a
 final `sync: <status> commit=<sha>` line; `--json` returns the same plan

@@ -17,15 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lexicon fireflies migrate` previews (read-only) and, with `--apply`,
   migrates historical Fireflies paths through the engine: it renames
   bare-ID files, flattens slash-created directories, consolidates copies
-  per account and ID without losing distinct content, and repairs
-  wikilinks and embeds. Conflicts are reported before `--apply` runs
-  (NOT-746).
+  per account and ID without losing distinct content or unique
+  frontmatter (engine and legacy Mac `fireflies_id`/`date: YYYY/MM/DD`
+  schemas), and repairs wikilinks and embeds. Conflicts, including
+  ambiguous bare links that would block a move, are reported before
+  `--apply` runs; apply writes replacements and links before deleting
+  any source and rolls back on a write failure (NOT-746).
 
 ### Changed
 
 - Fireflies transcripts are stored as
   `Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md`
-  (sanitized title, byte-bounded, no directories from `/`) and dedupe by
+  (Mac convention: words joined by `_`, unsafe characters as `-`,
+  byte-bounded, no directories from `/`) and dedupe by
   Fireflies ID within the account, including legacy names, so repeats
   and recaptures never add a second file or `.r<n>` revision. Fireflies
   listings keep distinct IDs in the same 15-minute window instead of
