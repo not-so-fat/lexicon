@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`src/hinotes_organizer/pipeline.py`), and installed console-script
   organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
 
+## [0.3.1] - 2026-12-03
+
+Canonical Fireflies transcript capture, on-demand fetch, and vault migration
+
+- 940c4a4 NOT-746: Lexicon: canonicalize Fireflies transcript names, fetch and migrate (#39)
+- 185327f 2026-12-03-gha-budget: CI baseline for lexicon (#38)
+
 ## [0.3.0] - 2026-12-02
 
 Add audio transcription, optional audio setup, and ffmpeg, processor, and key checks
