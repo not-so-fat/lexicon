@@ -34,7 +34,11 @@ _UNSAFE_RE = re.compile(
     "[" + re.escape(UNSAFE_TITLE_CHARS) + "\\x00-\\x1f\\x7f-\\x9f]"
 )
 _DASH_RUN_RE = re.compile(r"-{2,}")
+_UNDERSCORE_RUN_RE = re.compile(r"_{2,}")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+#: Meeting dates in frontmatter: engine ``YYYY-MM-DD`` (optionally an ISO
+#: timestamp) and the legacy Mac ``YYYY/MM/DD`` / ``YYYY.MM.DD`` forms.
+_FRONT_DATE_RE = re.compile(r"^(\d{4})([-/.])(\d{2})\2(\d{2})(?:$|[T\s])")
 #: ``YYYY-MM-DD_<anything>_<id>`` (optionally a ``.r<n>`` revision suffix).
 LEGACY_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.*)_([^_/]+?)(?:\.r(\d+))?$")
 _REVISION_RE = re.compile(r"^(.+?)\.r(\d+)$")
@@ -44,16 +48,21 @@ UNTITLED = "Untitled"
 def sanitize_title(title: str) -> str:
     """Map a meeting title to a single filename segment.
 
-    Path separators, portable-unsafe characters, Obsidian link delimiters,
-    and control characters become ``-``; whitespace collapses to one
-    space; leading/trailing spaces, dots, and dashes are trimmed. Never
-    returns an empty string and never contains ``/``.
+    Follows the historical Mac convention: words are joined by ``_``
+    (every whitespace run, including tabs and newlines, becomes one
+    ``_``), and path separators, portable-unsafe characters, Obsidian link
+    delimiters, and control characters become ``-``. So
+    ``"Kite / Acme sync"`` becomes ``Kite_-_Acme_sync``. Runs of ``-`` or
+    ``_`` collapse to one and leading/trailing ``_``, ``.``, ``-`` are
+    trimmed. Never returns an empty string and never contains ``/`` or a
+    space.
     """
     text = unicodedata.normalize("NFC", title or "")
-    text = " ".join(text.split())  # tabs/newlines count as spaces
+    text = "_".join(text.split())  # tabs/newlines count as whitespace
     text = _UNSAFE_RE.sub("-", text)
     text = _DASH_RUN_RE.sub("-", text)
-    text = text.strip(" .-")
+    text = _UNDERSCORE_RUN_RE.sub("_", text)
+    text = text.strip("_.-")
     return text or UNTITLED
 
 
@@ -62,7 +71,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     cut = encoded[:max(max_bytes, 0)].decode("utf-8", errors="ignore")
-    return cut.rstrip(" .-")
+    return cut.rstrip("_ .-")
 
 
 def canonical_stem(date: str, title: str, stable_id: str) -> str:
@@ -85,12 +94,27 @@ def canonical_filename(date: str, title: str, stable_id: str) -> str:
     return canonical_stem(date, title, stable_id) + ".md"
 
 
+def normalize_date(value) -> str | None:
+    """``YYYY-MM-DD`` from ``YYYY-MM-DD``/``YYYY/MM/DD``/``YYYY.MM.DD``
+    (optionally followed by a time), else ``None``."""
+    if not isinstance(value, str):
+        return None
+    match = _FRONT_DATE_RE.match(value.strip())
+    if not match:
+        return None
+    return f"{match.group(1)}-{match.group(3)}-{match.group(4)}"
+
+
 def meeting_date(front: dict) -> str | None:
-    """Meeting date (``YYYY-MM-DD``) from note frontmatter, if any."""
+    """Meeting date (``YYYY-MM-DD``) from note frontmatter, if any.
+
+    Accepts the engine ``created``/``date`` form and the legacy Mac
+    ``date: YYYY/MM/DD`` form.
+    """
     for key in ("date", "created", "meeting_date"):
-        value = front.get(key)
-        if isinstance(value, str) and _DATE_RE.match(value.strip()[:10]):
-            return value.strip()[:10]
+        date = normalize_date(front.get(key))
+        if date:
+            return date
     return None
 
 

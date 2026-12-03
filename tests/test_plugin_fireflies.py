@@ -146,9 +146,9 @@ def creds(monkeypatch, tmp_path):
     return empty_config
 
 
-OWN = "2026-03-10_Weekly Sync_ff-own-001.md"
-GUEST = "2026-03-10_Weekly Sync_ff-guest-002.md"
-OTHER = "2026-03-10_Design Review_ff-other-004.md"
+OWN = "2026-03-10_Weekly_Sync_ff-own-001.md"
+GUEST = "2026-03-10_Weekly_Sync_ff-guest-002.md"
+OTHER = "2026-03-10_Design_Review_ff-other-004.md"
 
 
 def _note_paths(vault: Path, account: str = ACCOUNT) -> list[Path]:

@@ -40,6 +40,7 @@ from lexicon.writes import vault_lock, write_session
 
 FIREFLIES_ROOT = transcript_dir("fireflies")
 MERGE_MARKER = "## Merged copy:"
+MERGE_METADATA_MARKER = "## Merged metadata:"
 
 _WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
 
@@ -58,6 +59,86 @@ def _split_front(text: str) -> tuple[str, str]:
         if lines[index].rstrip("\r\n") == "---":
             return "".join(lines[: index + 1]), "".join(lines[index + 1 :])
     return "", text
+
+
+#: Per-copy bookkeeping keys that describe one capture, not the meeting;
+#: they are never carried over from a non-primary copy.
+_BOOKKEEPING_KEYS = {"revision", "captured", "content_sha256", "previous"}
+
+
+def _front_entries(front_block: str) -> list[tuple[str, str]]:
+    """Ordered ``(key, raw lines)`` entries of a frontmatter block.
+
+    A key's raw text includes its continuation lines (indented lines and
+    ``- item`` list entries), so block lists such as ``participants:``
+    survive verbatim. Comment/blank lines attach to the preceding entry.
+    """
+    if not front_block:
+        return []
+    lines = front_block.splitlines(keepends=True)[1:-1]
+    entries: list[list[str]] = []
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        is_key = (
+            stripped
+            and not stripped[0].isspace()
+            and not stripped.startswith(("-", "#"))
+            and ":" in stripped
+        )
+        if is_key:
+            entries.append([stripped.partition(":")[0].strip(), line])
+        elif entries:
+            entries[-1][1] += line
+        else:
+            entries.append(["", line])
+    out = []
+    for key, raw in entries:
+        if not raw.endswith("\n"):
+            raw += "\n"
+        out.append((key, raw))
+    return out
+
+
+def _entry_value(raw: str) -> str:
+    """Comparable value of a raw entry (key stripped, whitespace normalized)."""
+    first, _, rest = raw.partition("\n")
+    value = first.partition(":")[2].strip().strip('"').strip("'")
+    tail = [line.strip() for line in rest.splitlines() if line.strip()]
+    return "\n".join([value, *tail]).strip()
+
+
+def _merge_front(primary: dict, others: list[dict]) -> tuple[str, list[tuple[str, str]]]:
+    """Combine frontmatter of every copy into the primary's block.
+
+    Keys only another copy carries (``participants``, ``meeting_link``,
+    ``source``, a legacy ``fireflies_id``/``date`` …) are appended in the
+    order first seen. When a copy holds a different value for a key the
+    primary already has, that value cannot share the key, so it is
+    returned as ``(rel, raw lines)`` for the body's merged-metadata
+    section. Per-capture bookkeeping keys are not carried over.
+    """
+    merged = _front_entries(primary["front_block"])
+    have: dict[str, set[str]] = {}
+    for key, raw in merged:
+        have.setdefault(key, set()).add(_entry_value(raw))
+    leftovers: list[tuple[str, str]] = []
+    for member in others:
+        extra = ""
+        for key, raw in _front_entries(member["front_block"]):
+            if not key or key in _BOOKKEEPING_KEYS:
+                continue
+            value = _entry_value(raw)
+            if key not in have:
+                merged.append((key, raw))
+                have[key] = {value}
+            elif value not in have[key]:
+                have[key].add(value)
+                extra += raw
+        if extra:
+            leftovers.append((member["rel"], extra))
+    if not merged:
+        return "", leftovers
+    return "---\n" + "".join(raw for _, raw in merged) + "---\n", leftovers
 
 
 def _norm_body(body: str) -> str:
@@ -179,9 +260,7 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
     """Read-only migration plan for the Fireflies account folders."""
     groups_out: list[dict] = []
     conflicts: list[dict] = []
-    moves: dict[str, str] = {}
     pending: list[tuple[str, list[dict], str]] = []
-    member_rels: set[str] = set()
     dirs = _account_dirs(vault, accounts)
     for dir_rel in dirs:
         base = vault.resolve_path(dir_rel)
@@ -224,34 +303,55 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                 )
                 continue
             pending.append((dir_rel, members, target))
-            for m in members:
-                member_rels.add(m["rel"])
-                if m["rel"] != target:
-                    moves[m["rel"]] = target
 
     # Link repair runs over every note (members included) before merging,
-    # so merged bodies carry repaired links too.
+    # so merged bodies carry repaired links too. A bare link that several
+    # notes could answer cannot be repaired safely; moving any old file it
+    # might mean would leave it broken or pointing at an unrelated note,
+    # so those groups are blocked as conflicts and the scan repeats.
     all_notes = _vault_notes(vault)
-    remaining = [r for r in all_notes if r not in moves]
-    stem_owners: dict[str, set[str]] = {}
-    for rel in remaining + list(moves):
-        stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
-    repaired: dict[str, str] = {}
-    link_updates: list[dict] = []
-    ambiguous: list[dict] = []
-    if moves:
-        for rel in all_notes:
-            try:
-                text = vault.resolve_path(rel).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            new_text, count, amb = repair_links(text, moves, stem_owners)
-            for item in amb:
-                ambiguous.append({"path": rel, "link": item})
-            if count:
-                repaired[rel] = new_text
-                if rel not in member_rels:
-                    link_updates.append({"path": rel, "links": count})
+    texts: dict[str, str] = {}
+    for rel in all_notes:
+        try:
+            texts[rel] = vault.resolve_path(rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    while True:
+        moves = {
+            m["rel"]: target
+            for _, members, target in pending
+            for m in members
+            if m["rel"] != target
+        }
+        member_rels = {m["rel"] for _, members, _ in pending for m in members}
+        stem_owners: dict[str, set[str]] = {}
+        for rel in [r for r in all_notes if r not in moves] + list(moves):
+            stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
+        repaired: dict[str, str] = {}
+        link_updates: list[dict] = []
+        ambiguous: list[dict] = []
+        if moves:
+            for rel, text in texts.items():
+                new_text, count, amb = repair_links(text, moves, stem_owners)
+                for item in amb:
+                    ambiguous.append({"path": rel, "link": item})
+                if count:
+                    repaired[rel] = new_text
+                    if rel not in member_rels:
+                        link_updates.append({"path": rel, "links": count})
+        blocked = _blocked_by_ambiguity(pending, moves, ambiguous)
+        if not blocked:
+            break
+        for index in sorted(blocked, reverse=True):
+            dir_rel, members, target = pending.pop(index)
+            links = blocked[index]
+            conflicts.append(
+                {"path": ", ".join(m["rel"] for m in members),
+                 "id": members[0]["id"],
+                 "reason": "ambiguous link(s) "
+                 + ", ".join(f"[[{a['link']}]] in {a['path']}" for a in links)
+                 + " may mean this note; make the link a full path first"}
+            )
 
     for dir_rel, members, target in pending:
         for m in members:
@@ -259,25 +359,32 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
                 m["text"] = repaired[m["rel"]]
                 m["front_block"], m["body"] = _split_front(m["text"])
         primary = _primary(members)
-        merged_from: list[str] = []
+        others = sorted(
+            (m for m in members if m is not primary),
+            key=lambda m: (m["revision"], m["rel"]),
+        )
         distinct: list[str] = []
         seen = {_norm_body(primary["body"])}
         body = primary["body"]
-        for m in sorted(members, key=lambda m: (m["revision"], m["rel"])):
-            if m is primary:
-                continue
-            merged_from.append(m["rel"])
+        for m in others:
             key = _norm_body(m["body"])
             if key in seen or not key:
                 continue
             seen.add(key)
             distinct.append(m["rel"])
             body = body.rstrip("\n") + f"\n\n{MERGE_MARKER} {m['rel']}\n\n" + m["body"].strip("\n") + "\n"
-        front_block = primary["front_block"]
+        front_block, leftovers = _merge_front(primary, others)
+        for rel, raw in leftovers:
+            body = (
+                body.rstrip("\n")
+                + f"\n\n{MERGE_METADATA_MARKER} {rel}\n\n```yaml\n{raw}```\n"
+            )
         if front_block and moves:
             front_block = _drop_self_previous(
                 front_block, {m["rel"] for m in members} | {target}
             )
+        if front_block and not primary["front_block"] and not body.startswith("\n"):
+            body = "\n" + body
         content = front_block + body if front_block else body
         target_member = next((m for m in members if m["rel"] == target), None)
         sources = [m["rel"] for m in members if m["rel"] != target]
@@ -322,6 +429,24 @@ def plan(vault, accounts: list[str] | None = None) -> dict:
         "ambiguous_links": ambiguous,
         "summary": summary,
     }
+
+
+def _blocked_by_ambiguity(
+    pending: list[tuple[str, list[dict], str]],
+    moves: dict[str, str],
+    ambiguous: list[dict],
+) -> dict[int, list[dict]]:
+    """Pending group index -> ambiguous links that may mean one of its moved files."""
+    blocked: dict[int, list[dict]] = {}
+    for item in ambiguous:
+        key = _noext(item["link"].strip()).lower().lstrip("/")
+        for index, (_, members, target) in enumerate(pending):
+            if any(
+                m["rel"] in moves and Path(m["rel"]).stem.lower() == key
+                for m in members
+            ):
+                blocked.setdefault(index, []).append(item)
+    return blocked
 
 
 def _drop_self_previous(front_block: str, rels: set[str]) -> str:
@@ -435,25 +560,66 @@ def apply(vault, accounts: list[str] | None = None, *, skip_conflicts: bool = Fa
             result["applied"] = False
             result["sync"] = None
             return result
+        member_rels = {
+            rel for g in result["groups"] for rel in [g["target"], *g["sources"]]
+        }
+        writes = [
+            (g["target"], g["content"])
+            for g in result["groups"]
+            if g["rewrite_target"] or g["sources"]
+        ] + [
+            (rel, text)
+            for rel, text in result["repaired"].items()
+            if rel not in member_rels
+        ]
+        deletes = [source for g in result["groups"] for source in g["sources"]]
         with write_session(vault, "migrate fireflies transcript names") as session:
-            for group in result["groups"]:
-                for source in group["sources"]:
-                    session.delete(source)
-            for group in result["groups"]:
-                if group["rewrite_target"] or group["sources"]:
-                    session.write_text(group["target"], group["content"])
-            member_rels = {
-                rel for g in result["groups"] for rel in [g["target"], *g["sources"]]
-            }
-            for rel, text in result["repaired"].items():
-                if rel not in member_rels:
+            # Every replacement and link repair is persisted before any old
+            # source is removed; on any failure the files touched so far are
+            # restored, so no transcript is ever lost.
+            backups: dict[str, bytes | None] = {}
+            try:
+                for rel, text in writes:
+                    path = vault.resolve_path(rel)
+                    backups.setdefault(rel, path.read_bytes() if path.is_file() else None)
                     session.write_text(rel, text)
+                for rel in deletes:
+                    path = vault.resolve_path(rel)
+                    if any(_same_file(path, vault.resolve_path(t)) for t, _ in writes):
+                        continue  # case-only rename on a case-insensitive FS
+                    backups.setdefault(rel, path.read_bytes())
+                    session.delete(rel)
+            except BaseException:
+                _restore(vault, backups)
+                raise
             _prune_empty_dirs(vault, result["accounts"])
         assert session.result is not None
         result["applied"] = True
         result["sync"] = session.result["sync"]
         result["index"] = session.result["index"]
         return result
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return a.exists() and b.exists() and a.samefile(b)
+    except OSError:
+        return False
+
+
+def _restore(vault, backups: dict[str, bytes | None]) -> None:
+    """Best-effort rollback of a failed apply to the pre-apply bytes."""
+    for rel, data in reversed(list(backups.items())):
+        path = vault.resolve_path(rel)
+        try:
+            if data is None:
+                if path.is_file():
+                    path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        except OSError:
+            continue
 
 
 def _prune_empty_dirs(vault, accounts: list[str]) -> None:

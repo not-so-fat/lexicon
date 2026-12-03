@@ -614,7 +614,7 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
         head, name = result["path"].rsplit("/", 1)
         assert head == f"Sources/Transcripts/{folder}"
         assert re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}_Mapping fireflies_map-fireflies-001\.md", name
+            r"\d{4}-\d{2}-\d{2}_Mapping_fireflies_map-fireflies-001\.md", name
         )
     else:
         assert result["path"] == (
@@ -731,7 +731,7 @@ def test_fireflies_account_dedupe_by_id(vault, capsys, tmp_path):
     assert code == 0
     expected = (
         "Sources/Transcripts/Fireflies/kite/"
-        "2026-03-10_Accounted meeting_ff-acct-001.md"
+        "2026-03-10_Accounted_meeting_ff-acct-001.md"
     )
     assert first["path"] == expected
     assert first["created"] is True
@@ -757,7 +757,7 @@ def test_fireflies_account_dedupe_by_id(vault, capsys, tmp_path):
     files = sorted(
         p.name for p in (vault / "Sources/Transcripts/Fireflies/kite").glob("*.md")
     )
-    assert files == ["2026-03-10_Accounted meeting_ff-acct-001.md"]
+    assert files == ["2026-03-10_Accounted_meeting_ff-acct-001.md"]
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from lexicon.capture import capture
 from lexicon.capture.fireflies_names import (
     MAX_FILENAME_BYTES,
     canonical_filename,
+    meeting_date,
     sanitize_title,
 )
 from lexicon.capture.store import parse_frontmatter
@@ -47,21 +48,24 @@ def _files(vault: Path, rel: str = KITE) -> list[str]:
 @pytest.mark.parametrize(
     "title,expected",
     [
-        ("Weekly Sync", "Weekly Sync"),
-        ("Kite / Acme sync", "Kite - Acme sync"),
+        ("Weekly Sync", "Weekly_Sync"),
+        ("Passport Security", "Passport_Security"),
+        ("Kite / Acme sync", "Kite_-_Acme_sync"),
+        ("Kite/Acme sync", "Kite-Acme_sync"),
         ("a\\b", "a-b"),
-        ('Q1: plan? "go" <now> *|*', "Q1- plan- -go- -now"),
-        ("Roadmap #3 [draft] ^x", "Roadmap -3 -draft- -x"),
-        ("tab\there\nnewline\x00nul", "tab here newline-nul"),
+        ('Q1: plan? "go" <now> *|*', "Q1-_plan-_-go-_-now"),
+        ("Roadmap #3 [draft] ^x", "Roadmap_-3_-draft-_-x"),
+        ("tab\there\nnewline\x00nul", "tab_here_newline-nul"),
+        ("  many    spaces  ", "many_spaces"),
         ("  ...  ", "Untitled"),
         ("", "Untitled"),
-        ("会議 / レビュー", "会議 - レビュー"),
+        ("会議 / レビュー", "会議_-_レビュー"),
     ],
 )
 def test_sanitize_title(title, expected):
     out = sanitize_title(title)
     assert out == expected
-    for bad in '/\\:*?"<>|#[]^':
+    for bad in '/\\:*?"<>|#[]^ \t\n':
         assert bad not in out
 
 
@@ -77,11 +81,19 @@ def test_canonical_filename_bounds_bytes_and_keeps_suffix():
 def test_slash_title_creates_flat_file_and_keeps_original_title(vault):
     result = _cap(vault, _record("ff-slash-1", "Kite / Acme: Q1 #2"))
     assert result["created"] is True
-    assert result["path"] == f"{KITE}/2026-03-10_Kite - Acme- Q1 -2_ff-slash-1.md"
-    assert _files(vault) == ["2026-03-10_Kite - Acme- Q1 -2_ff-slash-1.md"]
+    assert result["path"] == f"{KITE}/2026-03-10_Kite_-_Acme-_Q1_-2_ff-slash-1.md"
+    assert _files(vault) == ["2026-03-10_Kite_-_Acme-_Q1_-2_ff-slash-1.md"]
     front = parse_frontmatter((vault / result["path"]).read_text(encoding="utf-8"))
     assert front["title"] == "Kite / Acme: Q1 #2"
     assert front["stable_id"] == "ff-slash-1"
+
+
+def test_meeting_date_accepts_engine_and_legacy_mac_forms():
+    assert meeting_date({"created": "2026-11-26"}) == "2026-11-26"
+    assert meeting_date({"date": "2026/11/26"}) == "2026-11-26"
+    assert meeting_date({"date": "2026-11-26T09:00:00Z"}) == "2026-11-26"
+    assert meeting_date({"date": "2026/11-26"}) is None
+    assert meeting_date({"date": "soon"}) is None
 
 
 def test_same_title_same_day_distinct_ids_get_separate_files(vault):
