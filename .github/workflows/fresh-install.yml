@@ -15,10 +15,11 @@ permissions:
   contents: read
   pull-requests: read
 
-# One live run per PR (or branch); superseded PR runs are cancelled, main
-# pushes always finish.
+# PRs share one group per PR number, so a new push cancels the superseded
+# run. Every other run (main pushes, manual dispatch) gets a unique group keyed
+# by run_id, so it is never cancelled and never replaced while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

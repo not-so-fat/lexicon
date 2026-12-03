@@ -8,15 +8,21 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
-# One live run per PR (or branch); superseded PR runs are cancelled, main
-# pushes always finish.
+# PRs share one group per PR number, so a new push cancels the superseded
+# run. Every other run (main pushes) gets a unique group keyed by run_id, so
+# main runs are never cancelled and never replaced while pending.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Docs changes still run every job: tests/test_docs_commands.py probes
-# docs/**/*.md, so engine-check is the docs gate. Draft PRs skip all jobs.
+# Draft PRs skip all jobs. Docs-only PRs (docs/**, root *.md, LICENSE):
+# `tests` still runs in full because tests/test_docs_commands.py validates
+# docs/**/*.md and release metadata reads CHANGELOG.md; `build` and `qmd`
+# report success through a cheap scope step and skip their expensive steps.
+# `build` treats README.md (the packaged readme) and any other root *.md
+# not listed in its filter as code, so those still build.
 jobs:
   tests:
     if: github.event.pull_request.draft != true
@@ -45,15 +51,38 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Cheap scope step: on docs-only PRs every later step is skipped and the
+      # check still reports success. Fails open (run=true) on any API error.
+      - name: Detect docs-only change
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DOCS_ONLY_RE: '^(docs/.*|CHANGELOG\.md|CLAUDE\.md|LICENSE)$'
+        run: |
+          set -eu
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && \
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename')" && \
+            [ -n "$files" ] && \
+            ! printf '%s\n' "$files" | grep -Evq "$DOCS_ONLY_RE"; then
+            run=false
+            echo "Docs-only change; skipping this job's expensive steps."
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.scope.outputs.run == 'true'
       - uses: actions/setup-python@v5
+        if: steps.scope.outputs.run == 'true'
         with:
           python-version: "3.12"
       - name: Build sdist and wheel
+        if: steps.scope.outputs.run == 'true'
         run: |
           python -m pip install build
           python -m build
       - name: Smoke-test the wheel in a fresh venv
+        if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
           python -m venv /tmp/lexicon-smoke
@@ -69,16 +98,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # Cheap scope step: on docs-only PRs every later step is skipped and the
+      # check still reports success. Fails open (run=true) on any API error.
+      - name: Detect docs-only change
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DOCS_ONLY_RE: '^(docs/.*|[^/]+\.md|LICENSE)$'
+        run: |
+          set -eu
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && \
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename')" && \
+            [ -n "$files" ] && \
+            ! printf '%s\n' "$files" | grep -Evq "$DOCS_ONLY_RE"; then
+            run=false
+            echo "Docs-only change; skipping this job's expensive steps."
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.scope.outputs.run == 'true'
       - uses: actions/setup-python@v5
+        if: steps.scope.outputs.run == 'true'
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run == 'true'
         with:
           node-version: 22
       - name: Install test dependencies
+        if: steps.scope.outputs.run == 'true'
         run: python -m pip install pytest
       - name: Install QMD
+        if: steps.scope.outputs.run == 'true'
         run: npm install -g @tobilu/qmd@2.9.0
       - name: Run QMD-backed tests
+        if: steps.scope.outputs.run == 'true'
         run: python -m pytest -q -m qmd
