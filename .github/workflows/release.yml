@@ -12,11 +12,10 @@ on:
 permissions:
   contents: read
 
-# Serialize per tag and never cancel: a release run in flight always finishes.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
+# Deliberately no concurrency group: a group (even with cancel-in-progress:
+# false) lets a newer pending run replace an older pending one. Tag runs must
+# never be cancelled; duplicate same-tag runs are made safe by the idempotent
+# PyPI-exists and `gh release view` guards below. No automatic retries.
 jobs:
   build:
     runs-on: ubuntu-latest
