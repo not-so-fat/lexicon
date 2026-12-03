@@ -8,7 +8,7 @@
 # one-liner is the upgrade path (a no-op when the pinned spec is satisfied).
 set -eu
 
-LEXICON_VERSION="0.3.1"
+LEXICON_VERSION="0.3.2"
 
 REPO="https://github.com/not-so-fat/lexicon"
 UV_INSTALL_URL="https://astral.sh/uv/install.sh"
