@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon.capture.store import parse_frontmatter, safe_id
@@ -103,6 +104,17 @@ def normalize_date(value) -> str | None:
     if not match:
         return None
     return f"{match.group(1)}-{match.group(3)}-{match.group(4)}"
+
+
+def meeting_start(value: object) -> datetime | None:
+    """Parse a meeting timestamp, leaving date-only metadata as a date."""
+    if not isinstance(value, str) or len(value.strip()) <= 10:
+        return None
+    try:
+        start = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    return start if start.tzinfo is not None else start.replace(tzinfo=timezone.utc)
 
 
 def meeting_date(front: dict) -> str | None:

@@ -204,3 +204,34 @@ def test_invalid_account_slug_rejected(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["fetch", "fireflies", "--account", "../x"])
     assert exc.value.code == 2
+
+@pytest.mark.parametrize(
+    "day, start, end",
+    [
+        ("2026-03-08", "2026-03-08T08:00:00.000Z", "2026-03-09T06:59:59.999Z"),
+        ("2026-11-01", "2026-11-01T07:00:00.000Z", "2026-11-02T07:59:59.999Z"),
+    ],
+)
+def test_day_uses_vault_timezone_across_dst(vault, api, day, start, end):
+    marker = vault / ".lexicon.toml"
+    marker.write_text('timezone = "America/Los_Angeles"\n' + marker.read_text())
+    assert main(["--root", str(vault), "fetch", "fireflies",
+                 "--account", "kite", "--day", day, "--emit-only"]) == 0
+    assert api[0]["list"]["fromDate"] == start
+    assert api[0]["list"]["toDate"] == end
+
+
+def test_lookup_meeting_starts_requests_dates_only(monkeypatch):
+    monkeypatch.setenv("FIREFLIES_API_KEY_kite", KEYS["kite"])
+
+    def run_query(query, config, variables):
+        assert "sentences" not in query
+        assert "id0: transcript(id: $id0) { date }" in query
+        assert config["api_key"] == KEYS["kite"]
+        assert variables == {"id0": "known", "id1": "missing"}
+        return {"id0": {"date": _ms("2026-12-03T02:00:00Z")}, "id1": None}
+
+    monkeypatch.setattr(ff, "run_query", run_query)
+    assert ff.lookup_meeting_starts("kite", ["known", "missing"]) == {
+        "known": datetime(2026, 12, 3, 2, tzinfo=timezone.utc)
+    }

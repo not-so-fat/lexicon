@@ -120,6 +120,7 @@ def render_note(
     body: str,
     area: str | None = None,
     previous: str | None = None,
+    started_at: str | None = None,
 ) -> str:
     """Render a capture note. All frontmatter strings are double-quoted."""
     lines = ["---"]
@@ -130,6 +131,8 @@ def render_note(
         lines.append(f"area: {quote(area)}")
     lines.append(f"title: {quote(title)}")
     lines.append(f"created: {quote(created)}")
+    if started_at is not None:
+        lines.append(f"started_at: {quote(started_at)}")
     lines.append(f"captured: {quote(captured)}")
     lines.append(f"content_sha256: {quote(content_sha256)}")
     lines.append(f"revision: {revision}")

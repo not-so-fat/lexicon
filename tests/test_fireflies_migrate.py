@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -136,7 +137,7 @@ def test_preview_is_read_only_and_repeatable(legacy, capsys):
     assert "links    Synthesis/links.md (7 link(s))" in first
     assert "ff-keep-4" not in first.replace("[[2026-03-09_Old Title_ff-keep-4]]", "")
     assert (
-        "summary: renamed=2 flattened=1 merged_groups=1 duplicates_removed=2 "
+        "summary: redated=0 missing_start=7 renamed=2 flattened=1 merged_groups=1 duplicates_removed=2 "
         "distinct_merged=1 link_files=1 links=7 conflicts=0 ambiguous_links=0"
     ) in first
     assert "Rerun with --apply" in first
@@ -460,3 +461,76 @@ def test_apply_commits_through_engine(legacy, capsys, monkeypatch):
     assert git("log", "-1", "--format=%s") == "lexicon: migrate fireflies transcript names"
     assert git("status", "--porcelain") == ""
     assert "content" not in payload["groups"][0]
+
+def test_redate_filename_and_metadata_preserving_links(vault):
+    marker = vault / ".lexicon.toml"
+    marker.write_text('timezone = "America/Los_Angeles"\n' + marker.read_text())
+    stale = f"{KITE}/2026-12-03_Original Title_ff-id.md"
+    target = f"{KITE}/2026-12-02_Original Title_ff-id.md"
+    fixed_name = f"{KITE}/2026-12-02_Existing_ff-other.md"
+    _put(vault, stale, _note("ff-id", "Current title", "2026-12-03", "Body"))
+    _put(vault, fixed_name, _note("ff-other", "Existing", "2026-12-03", "Body"))
+    _put(vault, "Synthesis/links.md", f"![[{stale[:-3]}#Agenda|Call]]")
+    start = datetime.fromisoformat("2026-12-03T02:00:00Z")
+
+    def dates(account, ids):
+        assert account == "kite"
+        return dict.fromkeys(ids, start)
+
+    engine = Vault(vault)
+    preview = migrate.plan(engine, lookup_dates=dates)
+    assert preview["summary"]["redated"] == 2
+    assert (vault / stale).exists()
+    assert not (vault / target).exists()
+    migrate.apply(engine, lookup_dates=dates)
+    assert not (vault / stale).exists()
+    assert 'created: "2026-12-02"' in (vault / target).read_text()
+    assert 'started_at: "2026-12-03T02:00:00+00:00"' in (vault / target).read_text()
+    assert 'created: "2026-12-02"' in (vault / fixed_name).read_text()
+    assert (vault / "Synthesis/links.md").read_text() == f"![[{target[:-3]}#Agenda|Call]]"
+    assert migrate.plan(engine)["groups"] == []
+
+
+@pytest.mark.parametrize("started_at", [None, 'null', '"2026-12-02"'])
+def test_lookup_persists_start_when_local_date_already_correct(vault, started_at):
+    marker = vault / ".lexicon.toml"
+    marker.write_text('timezone = "America/Los_Angeles"\n' + marker.read_text())
+    rel = f"{KITE}/2026-12-02_Already Right_ff-ok.md"
+    note = _note("ff-ok", "Already Right", "2026-12-02", "Body")
+    if started_at is not None:
+        note = note.replace('created: ', f'started_at: {started_at}\ncreated: ', 1)
+    _put(vault, rel, note)
+    start = datetime.fromisoformat("2026-12-03T02:00:00Z")  # 2026-12-02 Pacific
+    calls: list[list[str]] = []
+
+    def dates(account, ids):
+        calls.append(list(ids))
+        return dict.fromkeys(ids, start)
+
+    engine = Vault(vault)
+    preview = migrate.plan(engine, lookup_dates=dates)
+    assert [(g["action"], g["target"]) for g in preview["groups"]] == [("update", rel)]
+    assert preview["summary"]["redated"] == 0
+    migrate.apply(engine, lookup_dates=dates)
+    text = (vault / rel).read_text()
+    assert 'created: "2026-12-02"' in text
+    assert 'started_at: "2026-12-03T02:00:00+00:00"' in text
+    assert text.count("started_at:") == 1
+    assert calls == [["ff-ok"], ["ff-ok"]]
+    # The persisted start makes the next lookup unnecessary and a no-op.
+    assert migrate.plan(engine, lookup_dates=dates)["groups"] == []
+    assert calls == [["ff-ok"], ["ff-ok"]]
+
+def test_preview_counts_a_missing_date_field(vault):
+    rel = f"{KITE}/2026-12-03_Missing Date_ff-id.md"
+    note = _note("ff-id", "Missing Date", None, "Body")
+    note = note.replace('captured: ', 'started_at: "2026-12-03T02:00:00Z"\ncaptured: ', 1)
+    _put(vault, rel, note)
+
+    engine = Vault(vault)
+    preview = migrate.plan(engine)
+    assert preview["summary"]["redated"] == 1
+    assert preview["groups"][0]["redated"] == [rel]
+    migrate.apply(engine)
+    assert 'date: "2026-12-03"' in (vault / rel).read_text()
+    assert migrate.plan(engine)["groups"] == []

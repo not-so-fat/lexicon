@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from lexicon.capture import formats
 from lexicon.capture.areas import validate_area
-from lexicon.capture.fireflies_names import canonical_filename, scan_ids
+from lexicon.capture.fireflies_names import canonical_filename, meeting_start, scan_ids
 from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
 from lexicon.capture.sanitize import (
     compile_redactions,
@@ -275,6 +275,7 @@ def _capture_fireflies(
     content_sha256: str,
     body: str,
     area: str | None,
+    started_at: str | None,
 ) -> dict:
     """Store a Fireflies transcript at its one canonical path.
 
@@ -311,6 +312,7 @@ def _capture_fireflies(
                 revision=1,
                 body=body,
                 area=area,
+                started_at=started_at,
             )
             session.write_text(rel, note)
     assert session.result is not None
@@ -493,8 +495,12 @@ def capture(
     # one serialized write session so concurrent captures cannot pick the
     # same destination or lose a revision.
     if kind == "transcript" and origin == FIREFLIES_ORIGIN:
+        start = meeting_start(parsed.timestamp)
+        if start is not None:
+            created = start.astimezone(vault.config.timezone).date().isoformat()
         return _capture_fireflies(
             vault,
+            started_at=start.isoformat() if start is not None else None,
             dir_rel=dir_rel,
             stable_id=stable_id,
             title=final_title,

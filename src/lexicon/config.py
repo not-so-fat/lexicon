@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import timezone, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from lexicon.errors import LexiconError
 
@@ -47,6 +49,7 @@ class Config:
     search_mode: str = DEFAULT_SEARCH_MODE
     search_qmd_bin: str | None = None
     lint: dict = field(default_factory=lambda: dict(DEFAULT_LINT_CAPS))
+    timezone: tzinfo = timezone.utc
 
 
 def _is_int(value: object) -> bool:
@@ -77,7 +80,7 @@ def load_config(root: str | Path) -> Config:
         raise _invalid(f"{MARKER_NAME} must be a TOML table")
 
     _check_no_unknown(
-        data, {"vault_id", "schema_version", "triage", "sync", "search", "lint"}, MARKER_NAME
+        data, {"vault_id", "schema_version", "triage", "sync", "search", "lint", "timezone"}, MARKER_NAME
     )
 
     vault_id = data.get("vault_id")
@@ -137,7 +140,16 @@ def load_config(root: str | Path) -> Config:
             raise _invalid(f"[lint] {cap} must be a positive integer")
         lint[cap] = value
 
+    timezone_name = data.get("timezone", "UTC")
+    if not isinstance(timezone_name, str):
+        raise _invalid("timezone must be an IANA timezone name")
+    try:
+        vault_timezone = timezone.utc if timezone_name == "UTC" else ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise _invalid(f"unknown timezone {timezone_name!r}") from exc
+
     return Config(
+        timezone=vault_timezone,
         vault_id=vault_id,
         schema_version=schema_version,
         approval=approval,
