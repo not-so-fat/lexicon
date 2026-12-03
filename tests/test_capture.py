@@ -690,6 +690,32 @@ def test_fireflies_requires_meeting_date(vault, capsys, tmp_path):
     assert not (vault / "Sources/Transcripts/Fireflies").exists()
 
 
+def test_fireflies_rejects_redirected_account(vault, capsys, tmp_path):
+    transcripts = vault / "Sources/Transcripts"
+    manual = transcripts / "Manual"
+    manual.mkdir(parents=True)
+    fireflies = transcripts / "Fireflies"
+    fireflies.mkdir()
+    (fireflies / "personal").symlink_to(manual, target_is_directory=True)
+    record = {
+        "kind": "transcript",
+        "origin": "fireflies",
+        "stable_id": "ff-redirect",
+        "timestamp": "2026-03-10",
+        "title": "Redirected",
+        "body": "Transcript.",
+    }
+    path = tmp_path / "redirect.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    code, result = _capture(
+        vault, "--kind", "transcript", "--origin", "fireflies",
+        "--input", str(path), capsys=capsys,
+    )
+    assert code == 2
+    assert result["error"]["code"] == "invalid_account"
+    assert not list(manual.iterdir())
+
+
 def test_fireflies_without_account_defaults_to_personal(vault, capsys, tmp_path):
     record = {
         "kind": "transcript",

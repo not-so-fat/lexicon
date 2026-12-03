@@ -289,6 +289,8 @@ def _capture_fireflies(
     filename = canonical_filename(created, title, stable_id)
     rel = f"{dir_rel}/{filename}"
     with write_session(vault, f"capture transcript fireflies {stable_id}") as session:
+        if vault.resolve_path(dir_rel) != vault.root.resolve() / dir_rel:
+            raise LexiconError("invalid_account", f"Fireflies account is redirected: {dir_rel}")
         existing = scan_ids(vault, dir_rel, stable_id)
         hit = None
         if existing:
