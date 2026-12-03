@@ -290,6 +290,7 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
              if (start := meeting_start(front.get(key))) is not None),
             None,
         ),
+        "has_started_at": "started_at" in front,
         "title": title,
         "captured": front.get("captured") or "",
     }
@@ -378,6 +379,10 @@ def plan(
                 or any(date != local_date for date in m["date_fields"].values())
                 for m in members
             )
+            # A start fetched from the API must be persisted even when the
+            # local date is already right, or every later lookup repeats it.
+            if starts.get(ident) is not None and not any(m["has_started_at"] for m in members):
+                needs_date = True
             if len(members) == 1:
                 only = members[0]
                 if not (needs_date or only["bare"] or only["nested"] or only["name_revision"] > 1):
