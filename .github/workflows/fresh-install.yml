@@ -6,37 +6,75 @@ name: fresh-install
 # vault, no PyPI install (LEXICON_SOURCE points at the PR checkout).
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
+# One live run per PR (or branch); superseded PR runs are cancelled, main
+# pushes always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   install:
     name: fresh install (${{ matrix.os }})
+    # Draft PRs skip; ready_for_review starts the run.
+    if: github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # PRs prove the install on Ubuntu only; main and manual runs keep macOS.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-latest", "ubuntu-latest"]') }}
     steps:
+      # Docs-only PRs keep the "fresh install (ubuntu-latest)" check green
+      # without running the install: every later step is gated on run=true.
+      # Fails open (run=true) if the file list cannot be read.
+      - name: Detect docs-only change
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && \
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename')" && \
+            [ -n "$files" ] && \
+            ! printf '%s\n' "$files" | grep -Evq '^(docs/.*|[^/]+\.md|LICENSE)$'; then
+            run=false
+            echo "Docs-only change; skipping the fresh install."
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.scope.outputs.run == 'true'
 
       # Node 22 is the only provided prerequisite (setup does not install
       # system packages). Deliberately no Python toolchain action and no
       # uv provisioning: install.sh must fetch uv itself, as on a fresh
       # machine.
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.run == 'true'
         with:
           node-version: 22
 
       # GitHub ubuntu runners have no user systemd session by default.
       - name: Enable user systemd session (Linux)
-        if: runner.os == 'Linux'
+        if: steps.scope.outputs.run == 'true' && runner.os == 'Linux'
         run: |
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
 
       - name: Build fixture bare repo
+        if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
           git config --global user.name "lexicon-ci"
@@ -55,6 +93,7 @@ jobs:
           git --git-dir="$RUNNER_TEMP/vault.git" symbolic-ref HEAD refs/heads/main
 
       - name: Run install.sh from the PR checkout
+        if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -64,6 +103,7 @@ jobs:
             --fix-obsidian-git 2>&1 | tee "$RUNNER_TEMP/setup.log"
 
       - name: Sync once, then assert lexicon doctor
+        if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
@@ -88,6 +128,7 @@ jobs:
           EOF
 
       - name: Assert second install is idempotent
+        if: steps.scope.outputs.run == 'true'
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
@@ -107,7 +148,7 @@ jobs:
           test "$HITS" -ge 1
 
       - name: Upload doctor report and setup logs
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: fresh-install-${{ runner.os }}
@@ -118,7 +159,7 @@ jobs:
             ${{ runner.temp }}/setup-second.log
 
       - name: Uninstall sync timer
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           if command -v lexicon >/dev/null 2>&1 && [ -d "$HOME/lexicon-vault" ]; then

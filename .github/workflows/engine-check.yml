@@ -4,13 +4,28 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
+permissions:
+  contents: read
+
+# One live run per PR (or branch); superseded PR runs are cancelled, main
+# pushes always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Docs changes still run every job: tests/test_docs_commands.py probes
+# docs/**/*.md, so engine-check is the docs gate. Draft PRs skip all jobs.
 jobs:
   tests:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        # PRs run the floor runtime only; main keeps the full matrix.
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11"]') || fromJSON('["3.11", "3.12"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,7 +41,9 @@ jobs:
         run: python -m pytest -q
 
   build:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,7 +65,9 @@ jobs:
           printf '%s\n' "$GUIDE_OUT" | grep -q '^# Process meetings$'
 
   qmd:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
