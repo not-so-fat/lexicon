@@ -1,6 +1,7 @@
 """Engine-owned migration of historical Fireflies transcript paths.
 
-Scope (per account folder under ``Sources/Transcripts/Fireflies/``):
+Scope includes meeting notes and transcripts. Fireflies transcripts
+under ``Sources/Transcripts/Fireflies/`` receive canonical name migration:
 
 * bare-ID files (``<id>.md``, ``<id>.r<n>.md``) are renamed to
   ``YYYY-MM-DD_<Title>_<id>.md`` from their frontmatter date and title;
@@ -8,7 +9,7 @@ Scope (per account folder under ``Sources/Transcripts/Fireflies/``):
 * several files holding the same Fireflies ID are consolidated into one,
   dropping bodies whose text is identical (newline style aside) and
   appending distinct bodies so no content is lost;
-* wikilinks and embeds pointing at a moved file are rewritten with their
+* vault-local links and embeds pointing at a moved file are rewritten with their
   headings, block references, and aliases intact.
 
 Top-level notes with legacy spellings are renamed from their stored title.
@@ -21,11 +22,15 @@ lock and writes through one engine write session (commit, sync, index).
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import quote as url_quote
+from urllib.parse import unquote, urlsplit
 
+from lexicon.capture import meeting_archive
 from lexicon.capture.fireflies_names import (
     LEGACY_NAME_RE,
     PACIFIC,
@@ -47,6 +52,9 @@ FIREFLIES_ROOT = transcript_dir("fireflies")
 MERGE_MARKER = "## Merged copy:"
 MERGE_METADATA_MARKER = "## Merged metadata:"
 
+_MARKDOWN_LINK_RE = re.compile(
+    r"(\]\(\s*)(<[^>\n]+>|(?:[^()\s]|\([^()\n]*\))+)(?=\s|\))"
+)
 _WIKILINK_RE = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
 
 
@@ -183,7 +191,7 @@ def _noext(rel: str) -> str:
     return rel[:-3] if rel.lower().endswith(".md") else rel
 
 
-def _account_dirs(vault, accounts: list[str] | None) -> list[str]:
+def _account_dirs(vault, accounts: list[str] | None, parent: str = FIREFLIES_ROOT) -> list[str]:
     """Account folders to migrate: direct, non-symlink children of the root.
 
     ``--account`` values must be account slugs (``ACCOUNT_RE``); anything
@@ -197,7 +205,7 @@ def _account_dirs(vault, accounts: list[str] | None) -> list[str]:
                     "invalid_account",
                     f"--account must match {ACCOUNT_RE.pattern}: {account!r}",
                 )
-    base = vault.root.resolve() / FIREFLIES_ROOT
+    base = vault.root.resolve() / parent
     if not base.is_dir() or base.resolve() != base:
         return []
     root = base.resolve()
@@ -213,9 +221,9 @@ def _account_dirs(vault, accounts: list[str] | None) -> list[str]:
         names = list(dict.fromkeys(accounts))
     else:
         names = sorted(
-            p.name for p in base.iterdir() if not p.name.startswith(".")
+            p.name for p in base.iterdir() if not p.name.startswith(".") and p.name != "archive"
         )
-    return [f"{FIREFLIES_ROOT}/{name}" for name in names if ok(base / name)]
+    return [f"{parent}/{name}" for name in names if name != "archive" and ok(base / name)]
 
 
 def _vault_notes(vault) -> list[str]:
@@ -237,8 +245,10 @@ def _vault_notes(vault) -> list[str]:
 
 
 def _member(dir_rel: str, path: Path, base: Path) -> dict:
-    inner = path.relative_to(base).as_posix()
-    rel = f"{dir_rel}/{inner}"
+    relative = path.relative_to(base)
+    rel = f"{dir_rel}/{relative.as_posix()}"
+    parts = relative.parts[2:] if meeting_archive.archive_path(relative.parts) else relative.parts
+    inner = "/".join(parts)
     text = path.read_text(encoding="utf-8")
     front = parse_frontmatter(text)
     stem = path.name[:-3]
@@ -277,11 +287,7 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
             key: normalize_date(front[key])
             for key in ("date", "created", "meeting_date") if key in front
         },
-        "start": next(
-            (start for key in ("started_at", "timestamp", "date", "created", "meeting_date")
-             if (start := meeting_start(front.get(key))) is not None),
-            None,
-        ),
+        "start": _start(front),
         "has_started_at": meeting_start(front.get("started_at")) is not None,
         "title": title,
         "captured": front.get("captured") or "",
@@ -297,7 +303,7 @@ def _needs_date(member: dict, date: str) -> bool:
 
 
 def _choose_target(
-    members: list[dict], dir_rel: str, local_date: str | None
+    members: list[dict], dir_rel: str, local_date: str | None, cutoff: date
 ) -> tuple[str | None, str | None]:
     """Return (target rel, conflict reason)."""
     primary = _primary(members)
@@ -308,7 +314,10 @@ def _choose_target(
     if date is None or title is None:
         return None, "missing meeting date or title in frontmatter"
     try:
-        return f"{dir_rel}/{canonical_filename(date, title, primary['id'])}", None
+        destination = meeting_archive.destination(dir_rel, date, cutoff)
+        return f"{destination}/{canonical_filename(date, title, primary['id'])}", None
+    except ValueError:
+        return None, f"invalid meeting date: {date!r}"
     except LexiconError as exc:
         return None, exc.message
 
@@ -320,23 +329,111 @@ def _primary(members: list[dict]) -> dict:
     )[-1]
 
 
+def _retention_candidates(vault, dirs, cutoff, conflicts, *, repair_names):
+    """Move independent meeting notes and transcripts without merging their bodies."""
+    for directory in dirs:
+        base = vault.resolve_path(directory)
+        if repair_names and directory.startswith("Sources/Meetings/"):
+            paths = iter_notes(base)
+        else:
+            paths = (
+                path for folder in meeting_archive.retention_dirs(base)
+                for path in sorted(folder.glob("*.md"))
+                if path.is_file() and not path.is_symlink() and path.name.lower() != "readme.md"
+            )
+        for path in paths:
+            relative = path.relative_to(base)
+            if any(part.startswith(".") for part in relative.parts):
+                continue
+            parts = relative.parts
+            if meeting_archive.archive_path(parts):
+                parts = parts[2:]
+            nested = len(parts) > 1
+            repair = repair_names and nested and directory.startswith("Sources/Meetings/")
+            if nested and not repair:
+                continue
+            rel = f"{directory}/{relative.as_posix()}"
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                conflicts.append({"path": rel, "reason": f"unreadable: {exc}"})
+                continue
+            front = parse_frontmatter(text)
+            start = _start(front)
+            date = start.astimezone(PACIFIC).date().isoformat() if start else meeting_date(front)
+            date = date or normalize_date(parts[0][:10])
+            ident = front_id(front)
+            if not date or (repair and not ident):
+                if repair:
+                    conflicts.append({"path": rel, "reason": "nested meeting lacks a date or Fireflies ID"})
+                continue
+            try:
+                dest = meeting_archive.destination(directory, date, cutoff)
+                title = front.get("title")
+                if not isinstance(title, str):
+                    title = "/".join(parts)[11:-3]
+                name = canonical_filename(date, title, ident) if repair else path.name
+            except (ValueError, LexiconError) as exc:
+                conflicts.append({"path": rel, "reason": str(exc)})
+                continue
+            target = f"{dest}/{name}"
+            if rel != target:
+                yield directory, [{
+                    "rel": rel, "id": ident, "nested": repair, "move_only": True,
+                }], target
+
+
+def _start(front: dict) -> datetime | None:
+    return next(
+        (start for key in ("started_at", "timestamp", "date", "created", "meeting_date")
+         if (start := meeting_start(front.get(key))) is not None),
+        None,
+    )
+
+
+def _safe_targets(vault, pending, conflicts):
+    counts: dict[str, int] = {}
+    for _, _, target in pending:
+        key = target.casefold()
+        counts[key] = counts.get(key, 0) + 1
+    for directory, members, target in pending:
+        path = vault.root / target
+        if (counts[target.casefold()] > 1 or path.is_symlink()
+                or path.resolve().parent != path.parent
+                or (path.exists() and target not in {m["rel"] for m in members})):
+            conflicts.append({"path": target, "reason": "target exists or collides"})
+        else:
+            yield directory, members, target
+
+
 def plan(
     vault,
     accounts: list[str] | None = None,
     *,
     lookup_dates: Callable[[str, list[str]], dict[str, datetime]] | None = None,
+    archive_only: bool = False,
 ) -> dict:
-    """Read-only migration plan for the Fireflies account folders."""
+    """Plan meeting and transcript retention, with optional canonical name repair."""
     groups_out: list[dict] = []
     conflicts: list[dict] = []
     pending: list[tuple[str, list[dict], str]] = []
     dates: dict[str, tuple[str, datetime]] = {}
     undated: list[str] = []
     dirs = _account_dirs(vault, accounts)
-    for dir_rel in dirs:
+    other_dirs = _account_dirs(vault, accounts, "Sources/Meetings")
+    for origin in _account_dirs(vault, None, "Sources/Transcripts"):
+        if origin == FIREFLIES_ROOT:
+            continue
+        other_dirs.extend(_account_dirs(vault, accounts, origin))
+        if accounts is None:
+            other_dirs.append(origin)  # Includes shared, unscoped HiDock notes.
+    cutoff = meeting_archive.retention_cutoff()
+    for dir_rel in ([] if archive_only else dirs):
         base = vault.resolve_path(dir_rel)
         by_id: dict[str, list[dict]] = {}
         for path in iter_notes(base):
+            if any(part.startswith(".") for part in path.relative_to(base).parts):
+                continue
             try:
                 member = _member(dir_rel, path, base)
             except (OSError, UnicodeDecodeError) as exc:
@@ -374,7 +471,7 @@ def plan(
             # local date is already right, or every later lookup repeats it.
             if starts.get(ident) is not None and not any(m["has_started_at"] for m in members):
                 needs_date = True
-            target, reason = _choose_target(members, dir_rel, local_date)
+            target, reason = _choose_target(members, dir_rel, local_date, cutoff)
             if target is None:
                 conflicts.append(
                     {"path": ", ".join(m["rel"] for m in members), "id": ident,
@@ -383,31 +480,23 @@ def plan(
                 continue
             if len(members) == 1 and members[0]["rel"] == target and not needs_date:
                 continue
-            occupied = vault.root / target
-            if occupied.is_symlink() or (
-                occupied.exists() and target not in {m["rel"] for m in members}
-            ):
-                conflicts.append(
-                    {"path": target, "id": ident,
-                     "reason": "target exists and holds a different note"}
-                )
-                continue
             if start is not None and local_date is not None:
                 dates[target] = (local_date, start)
             pending.append((dir_rel, members, target))
+
+    pending.extend(_retention_candidates(
+        vault, other_dirs + (dirs if archive_only else []), cutoff, conflicts,
+        repair_names=not archive_only,
+    ))
+    pending = list(_safe_targets(vault, pending, conflicts))
 
     # Link repair runs over every note (members included) before merging,
     # so merged bodies carry repaired links too. A bare link that several
     # notes could answer cannot be repaired safely; moving any old file it
     # might mean would leave it broken or pointing at an unrelated note,
     # so those groups are blocked as conflicts and the scan repeats.
-    all_notes = _vault_notes(vault)
-    texts: dict[str, str] = {}
-    for rel in all_notes:
-        try:
-            texts[rel] = vault.resolve_path(rel).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+    all_notes = _vault_notes(vault) if pending else []
+    note_paths = set(all_notes)
     while True:
         moves = {
             m["rel"]: target
@@ -415,7 +504,6 @@ def plan(
             for m in members
             if m["rel"] != target
         }
-        member_rels = {m["rel"] for _, members, _ in pending for m in members}
         stem_owners: dict[str, set[str]] = {}
         for rel in [r for r in all_notes if r not in moves] + list(moves):
             stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
@@ -423,14 +511,20 @@ def plan(
         link_updates: list[dict] = []
         ambiguous: list[dict] = []
         if moves:
-            for rel, text in texts.items():
-                new_text, count, amb = repair_links(text, moves, stem_owners)
+            wikilinks = _link_resolver(moves, stem_owners)
+            for rel in all_notes:
+                try:
+                    text = vault.resolve_path(rel).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                new_text, count, amb = wikilinks(text, rel, note_paths)
+                new_text, markdown_count = _repair_markdown(new_text, rel, moves, note_paths)
+                count += markdown_count
                 for item in amb:
                     ambiguous.append({"path": rel, "link": item})
                 if count:
                     repaired[rel] = new_text
-                    if rel not in member_rels:
-                        link_updates.append({"path": rel, "links": count})
+                    link_updates.append({"path": rel, "links": count})
         blocked = _blocked_by_ambiguity(pending, moves, ambiguous)
         if not blocked:
             break
@@ -446,6 +540,28 @@ def plan(
             )
 
     for dir_rel, members, target in pending:
+        archived = [
+            m["rel"] for m in members
+            if meeting_archive.archive_path(Path(target).relative_to(dir_rel).parts)
+            and not meeting_archive.archive_path(Path(m["rel"]).relative_to(dir_rel).parts)
+        ]
+        flattened = [m["rel"] for m in members if m["nested"]]
+        if members[0].get("move_only"):
+            member = members[0]
+            source = member["rel"]
+            content = repaired.get(source)
+            if content is None:
+                content = vault.resolve_path(source).read_text(encoding="utf-8")
+            groups_out.append({
+                "action": "flatten" if flattened else "archive",
+                "account": dir_rel.rsplit("/", 1)[-1],
+                "directory": dir_rel,
+                "id": member["id"], "target": target, "sources": [source],
+                "archived": archived, "flattened": flattened, "redated": [],
+                "duplicates": 0, "distinct_content_from": [],
+                "content": content, "rewrite_target": True,
+            })
+            continue
         for m in members:
             if m["rel"] in repaired:
                 m["text"] = repaired[m["rel"]]
@@ -495,13 +611,18 @@ def plan(
             if not sources:
                 action = "update"
             else:
-                action = "flatten" if members[0]["nested"] else "rename"
+                action = "flatten" if flattened else "rename"
+                if not flattened and Path(sources[0]).name == Path(target).name:
+                    action = "archive"
         else:
             action = "merge"
         groups_out.append(
             {
                 "action": action,
                 "account": dir_rel.rsplit("/", 1)[-1],
+                "directory": dir_rel,
+                "archived": archived,
+                "flattened": flattened,
                 "id": primary["id"],
                 "target": target,
                 "sources": sources,
@@ -517,7 +638,8 @@ def plan(
         "redated": sum(len(g["redated"]) for g in groups_out),
         "missing_start": len(undated),
         "renamed": sum(1 for g in groups_out if g["action"] == "rename"),
-        "flattened": sum(1 for g in groups_out if g["action"] == "flatten"),
+        "flattened": sum(len(g["flattened"]) for g in groups_out),
+        "archived": sum(len(g["archived"]) for g in groups_out),
         "merged_groups": sum(1 for g in groups_out if g["action"] == "merge"),
         "duplicates_removed": sum(g["duplicates"] for g in groups_out),
         "distinct_merged": sum(len(g["distinct_content_from"]) for g in groups_out),
@@ -594,10 +716,22 @@ def repair_links(
     table-escaped pipes (``\\|``), and the ``!`` embed marker are kept.
     Returns (new_text, rewritten_count, ambiguous_links).
     """
+    return _link_resolver(moves, stem_owners)(text)
+
+
+def _link_resolver(moves, stem_owners):
     by_path = {_noext(old).lower(): new for old, new in moves.items()}
     by_stem: dict[str, list[str]] = {}
-    for old, new in moves.items():
+    for old in moves:
         by_stem.setdefault(Path(old).stem.lower(), []).append(old)
+
+    def repair(text, source=None, note_paths=None):
+        return _repair_wikilinks(text, moves, stem_owners, by_path, by_stem, source, note_paths)
+
+    return repair
+
+
+def _repair_wikilinks(text, moves, stem_owners, by_path, by_stem, source, note_paths):
     count = 0
     ambiguous: list[str] = []
 
@@ -622,7 +756,8 @@ def repair_links(
         owners = stem_owners.get(key, set())
         if len(olds) == 1 and len(owners) <= 1:
             return moves[olds[0]]
-        ambiguous.append(target)
+        if any(Path(moves[old]).stem.lower() != key for old in olds):
+            ambiguous.append(target)
         return None
 
     def replace(match: re.Match) -> str:
@@ -637,15 +772,20 @@ def repair_links(
             head, _, tail = target_part.partition("#")
             candidates.append((head, "#" + tail))
         for target, suffix in candidates:
-            new = resolve(target)
-            if new is None:
-                continue
             raw = target.strip()
-            if "/" in raw.lstrip("/"):
-                replacement = new if raw.lower().endswith(".md") else _noext(new)
+            if source and raw.startswith(("./", "../")):
+                replacement = _relative_target(raw, source, moves, note_paths)
+                if replacement is None:
+                    continue
             else:
-                name = Path(new).name
-                replacement = name if raw.lower().endswith(".md") else name[:-3]
+                new = resolve(target)
+                if new is None:
+                    continue
+                if "/" in raw:
+                    replacement = new if raw.lower().endswith(".md") else _noext(new)
+                else:
+                    name = Path(new).name
+                    replacement = name if raw.lower().endswith(".md") else name[:-3]
             if replacement == raw:
                 return match.group(0)
             count += 1
@@ -655,6 +795,58 @@ def repair_links(
 
     new_text = _WIKILINK_RE.sub(replace, text)
     return new_text, count, ambiguous
+
+
+def _relative_target(path, source, moves, note_paths):
+    old_parent = posixpath.dirname(source)
+    new_parent = posixpath.dirname(moves.get(source, source))
+    absolute = path.startswith("/")
+    old_target = (
+        path[1:] if absolute else posixpath.normpath(posixpath.join(old_parent, path))
+    )
+    extensionless = old_target not in note_paths and old_target + ".md" in note_paths
+    if extensionless:
+        old_target += ".md"
+    if old_target not in note_paths:
+        return None
+    if old_target not in moves and old_parent == new_parent:
+        return None
+    target = moves.get(old_target, old_target)
+    if extensionless:
+        target = _noext(target)
+    if absolute:
+        return "/" + target
+    relative = posixpath.relpath(target, new_parent or ".")
+    if path.startswith(("./", "../")) and not relative.startswith("../"):
+        return "./" + relative
+    return relative
+
+
+def _repair_markdown(text, source, moves, note_paths):
+    """Keep vault-local Markdown URLs relative to the note's new location."""
+    count = 0
+
+    def replace(match):
+        nonlocal count
+        original = match[2]
+        angled = original.startswith("<")
+        raw = original[1:-1] if angled else original
+        try:
+            url = urlsplit(raw)
+        except ValueError:
+            return match[0]
+        if url.scheme or url.netloc or not url.path:
+            return match[0]
+        path = unquote(url.path)
+        replacement = _relative_target(path, source, moves, note_paths)
+        if replacement is None or replacement == path:
+            return match[0]
+        encoded = url_quote(replacement, safe="/:-._~")
+        suffix = raw[len(url.path):]
+        count += 1
+        return match[1] + (f"<{encoded}{suffix}>" if angled else encoded + suffix)
+
+    return _MARKDOWN_LINK_RE.sub(replace, text), count
 
 
 # ---------------------------------------------------------------------------
@@ -668,10 +860,11 @@ def apply(
     *,
     skip_conflicts: bool = False,
     lookup_dates: Callable[[str, list[str]], dict[str, datetime]] | None = None,
+    archive_only: bool = False,
 ) -> dict:
     """Re-plan under the write lock and apply through one engine session."""
     with vault_lock(vault):
-        result = plan(vault, accounts, lookup_dates=lookup_dates)
+        result = plan(vault, accounts, lookup_dates=lookup_dates, archive_only=archive_only)
         if result["conflicts"] and not skip_conflicts:
             raise LexiconError(
                 "migration_conflicts",
@@ -694,8 +887,11 @@ def apply(
             for rel, text in result["repaired"].items()
             if rel not in member_rels
         ]
-        deletes = [source for g in result["groups"] for source in g["sources"]]
-        with write_session(vault, "migrate fireflies transcript names") as session:
+        targets = {
+            source: g["target"] for g in result["groups"] for source in g["sources"]
+        }
+        deletes = list(targets)
+        with write_session(vault, "archive and migrate meeting notes") as session:
             # Every replacement and link repair is persisted before any old
             # source is removed; on any failure the files touched so far are
             # restored, so no transcript is ever lost.
@@ -707,14 +903,14 @@ def apply(
                     session.write_text(rel, text)
                 for rel in deletes:
                     path = vault.resolve_path(rel)
-                    if any(_same_file(path, vault.resolve_path(t)) for t, _ in writes):
+                    if _same_file(path, vault.resolve_path(targets[rel])):
                         continue  # case-only rename on a case-insensitive FS
                     backups.setdefault(rel, path.read_bytes())
                     session.delete(rel)
+                _prune_empty_dirs(vault, deletes, {g["directory"] for g in result["groups"]})
             except BaseException:
                 _restore(vault, backups)
                 raise
-            _prune_empty_dirs(vault, result["accounts"])
         assert session.result is not None
         result["applied"] = True
         result["sync"] = session.result["sync"]
@@ -744,14 +940,13 @@ def _restore(vault, backups: dict[str, bytes | None]) -> None:
             continue
 
 
-def _prune_empty_dirs(vault, accounts: list[str]) -> None:
-    for account in accounts:
-        base = vault.resolve_path(f"{FIREFLIES_ROOT}/{account}")
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if not path.is_symlink() and path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
+def _prune_empty_dirs(vault, deleted: list[str], roots: set[str]) -> None:
+    boundaries = {vault.resolve_path(root) for root in roots}
+    for rel in deleted:
+        path = vault.resolve_path(rel).parent
+        while path not in boundaries and path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+            path = path.parent
 
 
 def render(result: dict) -> str:
@@ -786,7 +981,7 @@ def render(result: dict) -> str:
         f"merged_groups={s['merged_groups']} duplicates_removed={s['duplicates_removed']} "
         f"distinct_merged={s['distinct_merged']} link_files={s['link_files']} "
         f"links={s['links']} conflicts={s['conflicts']} "
-        f"ambiguous_links={s['ambiguous_links']}"
+        f"ambiguous_links={s['ambiguous_links']} archived={s['archived']}"
     )
     if applied:
         sync = result.get("sync") or {}

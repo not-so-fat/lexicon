@@ -59,6 +59,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from lexicon.capture import capture as engine_capture
+from lexicon.capture import fireflies_migrate
 from lexicon.commands import capture as capture_cmd
 from lexicon.errors import LexiconError
 from lexicon.plugins import plugins_dir
@@ -480,7 +481,14 @@ def fetch_window_command(
             f"Skipped {skipped_empty} transcript(s) with no sentences.",
             file=sys.stderr,
         )
-    return emit_or_capture(records, emit_only=emit_only, vault=vault)
+    code = emit_or_capture(records, emit_only=emit_only, vault=vault)
+    if code or emit_only:
+        return code
+    result = fireflies_migrate.apply(vault, archive_only=True, skip_conflicts=True)
+    if result["groups"] or result["conflicts"]:
+        print(fireflies_migrate.render(result), file=sys.stderr)
+    return int(bool(result["conflicts"]) or
+               (result.get("sync") or {}).get("status") in ("conflict", "error"))
 
 
 def fetch_date_command(

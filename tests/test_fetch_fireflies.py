@@ -235,3 +235,60 @@ def test_lookup_meeting_starts_requests_dates_only(monkeypatch):
     assert ff.lookup_meeting_starts("kite", ["known", "missing"]) == {
         "known": datetime(2026, 12, 3, 2, tzinfo=timezone.utc)
     }
+
+
+def test_backfill_dedupes_archive_and_empty_fetch_ages_existing_notes(vault, api, monkeypatch):
+    from datetime import date
+
+    from lexicon.capture import meeting_archive
+
+    monkeypatch.setattr(meeting_archive, "retention_cutoff", lambda: date(2026, 3, 10))
+    args = ["--root", str(vault), "fetch", "fireflies", "--account", "kite", "--day", DAY]
+    assert main(args) == 0
+    assert _notes(vault, "kite") == EXPECTED
+    monkeypatch.setattr(meeting_archive, "retention_cutoff", lambda: date(2026, 3, 11))
+    meeting = vault / "Sources/Meetings/personal/2026-03-10 Meeting.md"
+    meeting.parent.mkdir(parents=True)
+    meeting.write_text("---\ndate: 2026-03-10\n---\nMeeting body.")
+    with monkeypatch.context() as mock:
+        mock.setattr(ff, "list_between", lambda *_: [])
+        assert main(args) == 0
+    archived = [f"archive/2026/{name}" for name in EXPECTED]
+    assert _notes(vault, "kite") == archived
+    assert not meeting.exists()
+    assert (meeting.parent / "archive/2026" / meeting.name).exists()
+    assert main(args) == 0
+    assert _notes(vault, "kite") == archived
+
+    assert main(["--root", str(vault), "fetch", "fireflies", "--account", "personal", "--day", DAY]) == 0
+    assert _notes(vault, "personal") == archived
+
+
+def test_manual_backfill_routes_by_pacific_date_and_dedupes_archive(open_vault, monkeypatch):
+    from datetime import date
+
+    from lexicon.capture import capture, meeting_archive
+
+    monkeypatch.setattr(meeting_archive, "retention_cutoff", lambda: date(2026, 10, 5))
+    record = {
+        "kind": "transcript",
+        "origin": "manual",
+        "title": "Late meeting",
+        "timestamp": "2026-10-05T01:00:00+00:00",
+        "stable_id": "manual-late",
+        "body": "First export.",
+    }
+    result = capture(
+        open_vault, kind="transcript", origin="manual", account="personal",
+        raw=json.dumps(record), dedupe="stable_id",
+    )
+    assert result["path"] == "Sources/Transcripts/Manual/personal/archive/2026/manual-late.md"
+    assert result["created"]
+
+    record.update(body="Second export.", timestamp="2026-10-05T16:00:00+00:00")
+    repeat = capture(
+        open_vault, kind="transcript", origin="manual", account="personal",
+        raw=json.dumps(record), dedupe="stable_id",
+    )
+    assert repeat["path"] == result["path"]
+    assert not repeat["created"]

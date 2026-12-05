@@ -669,13 +669,13 @@ def test_template_get_unknown_kind_is_error(mcp_env: dict):
         client.close()
 
 
-def _transcript_record(stable_id: str, account=None) -> str:
+def _transcript_record(stable_id: str, timestamp: str, account=None) -> str:
     record = {
         "kind": "transcript",
         "origin": "fireflies",
         "stable_id": stable_id,
         "title": stable_id,
-        "timestamp": "2026-03-10T09:00:00Z",
+        "timestamp": timestamp,
         "body": f"# {stable_id}\n\nSynthetic.\n",
     }
     if account is not None:
@@ -684,6 +684,13 @@ def _transcript_record(stable_id: str, account=None) -> str:
 
 
 def test_capture_account_via_mcp(mcp_env: dict):
+    from datetime import datetime
+
+    from lexicon.capture.meeting_archive import PACIFIC
+
+    now = datetime.now(PACIFIC)
+    date = now.date().isoformat()
+    timestamp = now.isoformat()
     root = mcp_env["tmp"] / "v"
     _init_vault(root)
     client = McpClient(root)
@@ -700,40 +707,40 @@ def test_capture_account_via_mcp(mcp_env: dict):
         # MCP account alone.
         alone = client.call("lexicon_capture", {
             "kind": "transcript", "origin": "fireflies",
-            "input": _transcript_record("mcp-acct-001"),
+            "input": _transcript_record("mcp-acct-001", timestamp),
             "account": "kite",
         })
         assert alone["isError"] is False
         assert alone["structuredContent"]["path"] == (
             "Sources/Transcripts/Fireflies/kite/"
-            "2026-03-10_mcp-acct-001_mcp-acct-001.md"
+            f"{date}_mcp-acct-001_mcp-acct-001.md"
         )
 
         # Record account alone.
         rec = client.call("lexicon_capture", {
             "kind": "transcript", "origin": "fireflies",
-            "input": _transcript_record("mcp-acct-002", account="recacct"),
+            "input": _transcript_record("mcp-acct-002", timestamp, account="recacct"),
         })
         assert rec["isError"] is False
         assert rec["structuredContent"]["path"] == (
-            "Sources/Transcripts/Fireflies/recacct/2026-03-10_mcp-acct-002_mcp-acct-002.md"
+            f"Sources/Transcripts/Fireflies/recacct/{date}_mcp-acct-002_mcp-acct-002.md"
         )
 
         # MCP account wins over the record field.
         both = client.call("lexicon_capture", {
             "kind": "transcript", "origin": "fireflies",
-            "input": _transcript_record("mcp-acct-003", account="recacct"),
+            "input": _transcript_record("mcp-acct-003", timestamp, account="recacct"),
             "account": "mcpacct",
         })
         assert both["isError"] is False
         assert both["structuredContent"]["path"] == (
-            "Sources/Transcripts/Fireflies/mcpacct/2026-03-10_mcp-acct-003_mcp-acct-003.md"
+            f"Sources/Transcripts/Fireflies/mcpacct/{date}_mcp-acct-003_mcp-acct-003.md"
         )
 
         # Invalid slug rejected.
         bad = client.call("lexicon_capture", {
             "kind": "transcript", "origin": "fireflies",
-            "input": _transcript_record("mcp-acct-004"),
+            "input": _transcript_record("mcp-acct-004", timestamp),
             "account": "../x",
         })
         assert bad["isError"] is True
