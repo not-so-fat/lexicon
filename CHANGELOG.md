@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`src/hinotes_organizer/pipeline.py`), and installed console-script
   organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
 
+## [0.3.3] - 2026-12-05
+
+Preserve Fireflies titles, retry throttling, and archive older meetings
+
+- 9c1e744 NOT-774: Archive meetings and repair slash-split paths (#44)
+- 55840d6 NOT-760: Preserve Fireflies titles and retry GraphQL throttling (#43)
+
 ## [0.3.2] - 2026-12-03
 
 Use the vault timezone for Fireflies transcript dates and day fetches, and re-date existing transcripts idempotently
