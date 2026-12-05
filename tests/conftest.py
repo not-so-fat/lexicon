@@ -26,3 +26,17 @@ def vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def open_vault(vault: Path) -> Vault:
     """The ``vault`` fixture root resolved as a ``Vault``."""
     return Vault(vault)
+
+
+@pytest.fixture(autouse=True)
+def archive_clock(monkeypatch):
+    """Keep historical fixtures in the active window unless testing retention."""
+    from datetime import date
+
+    from lexicon.capture import meeting_archive
+
+    real_cutoff = meeting_archive.retention_cutoff
+    monkeypatch.setattr(
+        meeting_archive, "retention_cutoff",
+        lambda now=None: real_cutoff(now) if now is not None else date(2000, 1, 1),
+    )

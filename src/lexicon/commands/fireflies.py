@@ -29,11 +29,11 @@ def register(subparsers) -> None:
     fetch_p.set_defaults(func=run_fetch)
     mig_p = nested.add_parser(
         "migrate",
-        help="Preview (default) or apply the canonical transcript name migration.",
+        help="Preview or apply meeting archiving and Fireflies name repair.",
         description=(
             "Rename bare-ID Fireflies transcripts to YYYY-MM-DD_<Title>_<ID>.md, "
-            "flatten slash-created nested paths, consolidate copies of one "
-            "Fireflies ID per account, and repair wikilinks. Read-only unless "
+            "flatten slash-created nested paths, archive meetings and transcripts older than "
+            "two Pacific calendar months, consolidate Fireflies copies, and repair links. Read-only unless "
             "--apply is given; --apply writes through the engine (one commit, "
             "sync, index)."
         ),

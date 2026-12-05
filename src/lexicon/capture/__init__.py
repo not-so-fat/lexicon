@@ -6,7 +6,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
-from lexicon.capture import formats
+from lexicon.capture import formats, meeting_archive
 from lexicon.capture.areas import validate_area
 from lexicon.capture.fireflies_names import PACIFIC, canonical_filename, meeting_start, scan_ids
 from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
@@ -224,7 +224,7 @@ def _capture_simple(
     with write_session(
         vault, f"capture {kind} {final_area} {final_title[:60]}"
     ) as session:
-        existing = scan_simple_existing(vault, dir_rel)
+        existing = scan_simple_existing(vault, dir_rel, include_archive=kind == "meeting")
         hit = None
         for item in existing:
             if item["content_sha256"] == content_sha256:
@@ -232,8 +232,11 @@ def _capture_simple(
                 break
         rel = None
         if hit is None:
-            filename = unique_filename(vault, dir_rel, base)
-            rel = f"{dir_rel}/{filename}"
+            destination = dir_rel
+            if kind == "meeting":
+                destination = _retained_directory(vault, dir_rel, final_date)
+            filename = unique_filename(vault, destination, base)
+            rel = f"{destination}/{filename}"
             session.write_text(rel, note)
     assert session.result is not None
     if hit is not None:
@@ -264,6 +267,18 @@ def _capture_simple(
     }
 
 
+def _retained_directory(vault: Vault, directory: str, created: str) -> str:
+    try:
+        destination = meeting_archive.destination(
+            directory, created, meeting_archive.retention_cutoff()
+        )
+    except ValueError as exc:
+        raise LexiconError("invalid_record", f"Invalid meeting date: {created!r}") from exc
+    if vault.resolve_path(destination) != vault.root.resolve() / destination:
+        raise LexiconError("path_collision", f"Meeting destination is redirected: {destination}")
+    return destination
+
+
 def _capture_fireflies(
     vault: Vault,
     *,
@@ -288,10 +303,11 @@ def _capture_fireflies(
     one serialized write session.
     """
     filename = canonical_filename(created, title, stable_id)
-    rel = f"{dir_rel}/{filename}"
     with write_session(vault, f"capture transcript fireflies {stable_id}") as session:
         if vault.resolve_path(dir_rel) != vault.root.resolve() / dir_rel:
             raise LexiconError("invalid_account", f"Fireflies account is redirected: {dir_rel}")
+        destination_dir = _retained_directory(vault, dir_rel, created)
+        rel = f"{destination_dir}/{filename}"
         existing = scan_ids(vault, dir_rel, stable_id)
         hit = None
         if existing:
@@ -363,7 +379,7 @@ def capture(
         if dedupe != "content":
             raise LexiconError(
                 "invalid_params",
-                f'dedupe="stable_id" only supports --kind chat|transcript',
+                'dedupe="stable_id" only supports --kind chat|transcript',
             )
         return _capture_simple(
             vault,
@@ -496,17 +512,16 @@ def capture(
     # Scan, dedupe decision, revision allocation, and write all happen inside
     # one serialized write session so concurrent captures cannot pick the
     # same destination or lose a revision.
+    start = meeting_start(parsed.timestamp) if kind == "transcript" else None
+    local_date = start.astimezone(PACIFIC).date().isoformat() if start else created
     if kind == "transcript" and origin == FIREFLIES_ORIGIN:
-        start = meeting_start(parsed.timestamp)
-        if start is not None:
-            created = start.astimezone(PACIFIC).date().isoformat()
         return _capture_fireflies(
             vault,
             started_at=start.isoformat() if start is not None else None,
             dir_rel=dir_rel,
             stable_id=stable_id,
             title=final_title,
-            created=created,
+            created=local_date,
             captured=captured,
             content_sha256=content_sha256,
             body=body,
@@ -514,7 +529,7 @@ def capture(
         )
 
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
-        existing = scan_existing(vault, dir_rel, safe)
+        existing = scan_existing(vault, dir_rel, safe, include_archive=kind == "transcript")
         hit = None
         if dedupe == "stable_id":
             # Opt-in identity dedupe at the serialized write boundary:
@@ -541,7 +556,10 @@ def capture(
                 filename = f"{safe}.r{revision}.md"
                 previous = f"[[{prior['stem']}]]"
                 revision_of = prior["rel"]
-            rel = f"{dir_rel}/{filename}"
+            destination = dir_rel
+            if kind == "transcript":
+                destination = _retained_directory(vault, dir_rel, local_date)
+            rel = f"{destination}/{filename}"
             note = render_note(
                 kind=kind,
                 origin=origin,
@@ -554,6 +572,7 @@ def capture(
                 body=body,
                 area=final_area,
                 previous=previous,
+                started_at=start.isoformat() if start else None,
             )
             session.write_text(rel, note)
     assert session.result is not None

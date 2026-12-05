@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 
+from lexicon.capture.meeting_archive import retention_dirs
 from lexicon.errors import LexiconError
 from lexicon.note_templates import get_template
 
@@ -474,17 +475,20 @@ def validate_simple_frontmatter(note: str, kind: str) -> dict:
     return front
 
 
-def scan_simple_existing(vault, dir_rel: str) -> list[dict]:
+def scan_simple_existing(vault, dir_rel: str, *, include_archive: bool = False) -> list[dict]:
     """Scan ``*.md`` frontmatter in a simple-note dir, sorted by name."""
     base = vault.resolve_path(dir_rel)
     found: list[dict] = []
-    if base.is_dir():
-        for path in sorted(base.iterdir(), key=lambda p: p.name):
+    directories = retention_dirs(base) if include_archive else [base]
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
             if not path.is_file() or path.suffix != ".md":
                 continue
             if path.name.lower() == "readme.md":
                 continue
-            rel = f"{dir_rel}/{path.name}"
+            rel = f"{dir_rel}/{path.relative_to(base).as_posix()}"
             try:
                 front = parse_frontmatter(path.read_text(encoding="utf-8"))
             except OSError:
@@ -510,12 +514,15 @@ def unique_filename(vault, dir_rel: str, base: str) -> str:
         index += 1
 
 
-def scan_existing(vault, dir_rel: str, safe: str) -> list[dict]:
+def scan_existing(vault, dir_rel: str, safe: str, *, include_archive: bool = False) -> list[dict]:
     """Scan ``<safe>.md`` and ``<safe>.r<n>.md`` frontmatter, sorted by revision."""
     base = vault.resolve_path(dir_rel)
     found: list[dict] = []
-    if base.is_dir():
-        for path in base.iterdir():
+    directories = retention_dirs(base) if include_archive else [base]
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
             name = path.name
             revision: int | None = None
             if name == f"{safe}.md":
@@ -526,7 +533,7 @@ def scan_existing(vault, dir_rel: str, safe: str) -> list[dict]:
                     revision = int(middle)
             if revision is None or not path.is_file():
                 continue
-            rel = f"{dir_rel}/{name}"
+            rel = f"{dir_rel}/{path.relative_to(base).as_posix()}"
             try:
                 front = parse_frontmatter(path.read_text(encoding="utf-8"))
             except OSError:

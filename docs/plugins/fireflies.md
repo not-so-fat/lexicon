@@ -222,3 +222,25 @@ frontmatter.
 `--apply` prints the same plan headed `(applied through the engine)` and a
 final `sync: <status> commit=<sha>` line; `--json` returns the same plan
 (without file contents) plus the `sync` result.
+
+
+### Meeting and transcript retention
+
+Vault-writing `lexicon fetch fireflies` and `lexicon fireflies fetch-date`
+age existing notes after a successful fetch, even with no new records.
+The agent-box timer can keep its existing command. Capture uses the same
+cutoff for backfills, and dedupe includes archived notes.
+
+The cutoff is the current Pacific date minus two calendar months, clamped
+to the last day of the resulting month. Notes on the cutoff date stay at
+the top level. Older notes go to `archive/<YYYY>/` in their existing
+meeting account or transcript folder. Meeting analysis and raw transcripts
+are kept as separate notes. Date-only legacy notes use their stored date.
+HiDock recordings in the shared folder use `Sources/Transcripts/HiDock/archive/<YYYY>/`.
+
+Run `lexicon --root <vault> fireflies migrate` to preview aging, canonical
+Fireflies transcript names, slash-folder repair, and link rewrites together.
+Review the result before repeating the command with `--apply`. A move that
+only adds archive directories preserves basename wikilinks. The migration
+repairs path-qualified links and prunes directories emptied by slash repair.
+The scheduled fetch performs aging alone.

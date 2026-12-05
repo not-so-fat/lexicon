@@ -17,12 +17,11 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
+from lexicon.capture.meeting_archive import PACIFIC as PACIFIC
 from lexicon.capture.store import parse_frontmatter, safe_id
 from lexicon.errors import LexiconError
 
-PACIFIC = ZoneInfo("America/Los_Angeles")
 MAX_FILENAME_BYTES = 255
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

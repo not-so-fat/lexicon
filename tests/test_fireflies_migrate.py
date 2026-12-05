@@ -26,7 +26,7 @@ def _note(stable_id: str | None, title: str | None, created: str | None,
     if stable_id:
         lines.append(f'stable_id: "{stable_id}"')
     if title is not None:
-        lines.append(f"title: {json.dumps(title)}")
+        lines.append(f"title: {json.dumps(title, ensure_ascii=False)}")
     if created:
         lines.append(f'created: "{created}"')
     lines.append('captured: "2026-03-20T00:00:00Z"')
@@ -138,7 +138,7 @@ def test_preview_is_read_only_and_repeatable(legacy, capsys):
     assert "2026-03-09_Old: Title_ff-keep-4.md" in first
     assert (
         "summary: redated=0 missing_start=7 renamed=3 flattened=1 merged_groups=1 duplicates_removed=2 "
-        "distinct_merged=1 link_files=1 links=8 conflicts=0 ambiguous_links=0"
+        "distinct_merged=1 link_files=2 links=9 conflicts=0 ambiguous_links=0"
     ) in first
     assert "Rerun with --apply" in first
 
@@ -458,7 +458,7 @@ def test_apply_commits_through_engine(legacy, capsys, monkeypatch):
     assert payload["applied"] is True
     assert payload["sync"]["committed"] is True
     assert payload["sync"]["status"] == "no_remote"
-    assert git("log", "-1", "--format=%s") == "lexicon: migrate fireflies transcript names"
+    assert git("log", "-1", "--format=%s") == "lexicon: archive and migrate meeting notes"
     assert git("status", "--porcelain") == ""
     assert "content" not in payload["groups"][0]
 
@@ -534,3 +534,62 @@ def test_preview_counts_a_missing_date_field(vault):
     migrate.apply(engine)
     assert 'date: "2026-12-02"' in (vault / KITE / "2026-12-02_Missing Date_ff-id.md").read_text()
     assert migrate.plan(engine)["groups"] == []
+
+
+def test_archive_and_repair_separate_meeting_and_transcript_notes(vault, monkeypatch):
+    from datetime import date
+
+    from lexicon.capture import meeting_archive
+
+    monkeypatch.setattr(meeting_archive, "retention_cutoff", lambda: date(2026, 10, 5))
+    meetings = "Sources/Meetings/kite"
+    examples = [
+        ("2026-09-01", "Demo flow — Passport seller/buyer walkthrough & Google Summit prep", "ff-demo"),
+        ("2026-10-07", "Edwin × Yusuke — Hermes GPT git/sign path, Paperclip glance", "ff-hermes"),
+    ]
+    for day, title, ident in examples:
+        _put(vault, f"{meetings}/{day} {title}.md", _note(ident, title, day, "Meeting analysis"))
+        _put(vault, f"{KITE}/{day}_{title}_{ident}.md", _note(ident, title, day, "Raw transcript"))
+    old = "Sources/Transcripts/Manual/kite/2025-12-30_Interview.md"
+    boundary = "Sources/Transcripts/HiDock/2026-10-05 Recording.md"
+    _put(vault, old, _note(
+        "manual", "Interview", "2025-12-30", "Meeting recording. [[../../../../links#Section]]"
+    ))
+    _put(vault, boundary, _note("recording", "Recording", "2026-10-05", "Boundary"))
+    _put(vault, "links.md", f"[[2025-12-30_Interview]]\n![[{old}#Topic|alias]]\n[Recording]({old}#Topic)")
+    engine = Vault(vault)
+    preview = migrate.plan(engine)
+    assert preview["summary"]["archived"] == 3
+    assert preview["summary"]["flattened"] == 4
+    assert preview["summary"]["links"] == 3
+    assert not preview["conflicts"]
+    assert (vault / old).exists()
+    assert not (vault / "Sources/Transcripts/Manual/kite/archive").exists()
+
+    migrate.apply(engine)
+    for day, title, ident in examples:
+        canonical = f"{day}_{title.replace('/', '-')}_{ident}.md"
+        folder = "archive/2026/" if day == "2026-09-01" else ""
+        assert "Meeting analysis" in (vault / meetings / folder / canonical).read_text()
+        assert "Raw transcript" in (vault / KITE / folder / canonical).read_text()
+        assert not (vault / meetings / (day + " " + title.split("/")[0])).exists()
+    target = old.replace("/kite/", "/kite/archive/2025/")
+    assert (vault / "links.md").read_text() == (
+        f"[[2025-12-30_Interview]]\n![[{target}#Topic|alias]]\n[Recording]({target}#Topic)"
+    )
+    assert (vault / boundary).exists()
+    assert "[[../../../../../../links#Section]]" in (vault / target).read_text()
+    assert not migrate.plan(engine)["groups"]
+
+
+def test_two_calendar_month_cutoff_clamps_in_pacific():
+    from datetime import date
+
+    from lexicon.capture import meeting_archive
+
+    assert meeting_archive.retention_cutoff(
+        datetime.fromisoformat("2026-05-01T06:00:00+00:00")
+    ) == date(2026, 2, 28)
+    assert meeting_archive.retention_cutoff(
+        datetime.fromisoformat("2026-01-05T12:00:00+00:00")
+    ) == date(2025, 11, 5)
