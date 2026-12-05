@@ -88,8 +88,8 @@ def _notes(vault: Path, account: str) -> list[str]:
 
 
 EXPECTED = [
-    "2026-03-10_Kite_-_Acme_sync_ff-a-001.md",
-    "2026-03-10_Kite_-_Acme_sync_ff-b-002.md",
+    "2026-03-10_Kite - Acme sync_ff-a-001.md",
+    "2026-03-10_Kite - Acme sync_ff-b-002.md",
 ]
 
 

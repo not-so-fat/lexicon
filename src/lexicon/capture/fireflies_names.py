@@ -15,80 +15,39 @@ already hold a given ID.
 from __future__ import annotations
 
 import re
-import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from lexicon.capture.store import parse_frontmatter, safe_id
+from lexicon.errors import LexiconError
 
-#: Upper bound for a canonical filename in UTF-8 bytes (most filesystems
-#: cap a name at 255 bytes; the margin leaves room for sync conflict
-#: suffixes and ``.r<n>`` copies written by other tools).
-MAX_FILENAME_BYTES = 200
+PACIFIC = ZoneInfo("America/Los_Angeles")
+MAX_FILENAME_BYTES = 255
 
-#: Characters replaced in titles: path separators, characters that are
-#: unsafe on Windows/macOS/Android filesystems, and Obsidian wikilink
-#: delimiters that would make the note unaddressable from ``[[...]]``.
-UNSAFE_TITLE_CHARS = '/\\:*?"<>|#[]^'
-
-_UNSAFE_RE = re.compile(
-    "[" + re.escape(UNSAFE_TITLE_CHARS) + "\\x00-\\x1f\\x7f-\\x9f]"
-)
-_DASH_RUN_RE = re.compile(r"-{2,}")
-_UNDERSCORE_RUN_RE = re.compile(r"_{2,}")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 #: Meeting dates in frontmatter: engine ``YYYY-MM-DD`` (optionally an ISO
 #: timestamp) and the legacy Mac ``YYYY/MM/DD`` / ``YYYY.MM.DD`` forms.
 _FRONT_DATE_RE = re.compile(r"^(\d{4})([-/.])(\d{2})\2(\d{2})(?:$|[T\s])")
 #: ``YYYY-MM-DD_<anything>_<id>`` (optionally a ``.r<n>`` revision suffix).
-LEGACY_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.*)_([^_/]+?)(?:\.r(\d+))?$")
+LEGACY_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.*)_([^_/]+?)(?:\.r(\d+))?$", re.DOTALL)
 _REVISION_RE = re.compile(r"^(.+?)\.r(\d+)$")
-UNTITLED = "Untitled"
-
 
 def sanitize_title(title: str) -> str:
-    """Map a meeting title to a single filename segment.
-
-    Follows the historical Mac convention: words are joined by ``_``
-    (every whitespace run, including tabs and newlines, becomes one
-    ``_``), and path separators, portable-unsafe characters, Obsidian link
-    delimiters, and control characters become ``-``. So
-    ``"Kite / Acme sync"`` becomes ``Kite_-_Acme_sync``. Runs of ``-`` or
-    ``_`` collapse to one and leading/trailing ``_``, ``.``, ``-`` are
-    trimmed. Never returns an empty string and never contains ``/`` or a
-    space.
-    """
-    text = unicodedata.normalize("NFC", title or "")
-    text = "_".join(text.split())  # tabs/newlines count as whitespace
-    text = _UNSAFE_RE.sub("-", text)
-    text = _DASH_RUN_RE.sub("-", text)
-    text = _UNDERSCORE_RUN_RE.sub("_", text)
-    text = text.strip("_.-")
-    return text or UNTITLED
-
-
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    cut = encoded[:max(max_bytes, 0)].decode("utf-8", errors="ignore")
-    return cut.rstrip("_ .-")
+    """Keep the meeting title verbatim apart from the path separator."""
+    return title.replace("/", "-")
 
 
 def canonical_stem(date: str, title: str, stable_id: str) -> str:
-    """``YYYY-MM-DD_<Title>_<ID>`` with the title cut to the byte budget.
-
-    The date prefix and the ID suffix are never truncated; only the title
-    shrinks (on a UTF-8 character boundary) to keep the filename within
-    :data:`MAX_FILENAME_BYTES`.
-    """
-    if not _DATE_RE.match(date or ""):
-        raise ValueError(f"invalid meeting date: {date!r}")
-    ident = safe_id(stable_id)
-    fixed = len(f"{date}__{ident}.md".encode("utf-8"))
-    budget = MAX_FILENAME_BYTES - fixed
-    clean = _truncate_utf8(sanitize_title(title), budget) or UNTITLED[: max(budget, 1)]
-    return f"{date}_{clean}_{ident}"
+    """Build the literal title path or report an unrepresentable filename."""
+    if not _DATE_RE.fullmatch(date or ""):
+        raise LexiconError("invalid_record", f"Invalid meeting date: {date!r}")
+    stem = f"{date}_{sanitize_title(title)}_{safe_id(stable_id)}"
+    if "\x00" in stem or len(f"{stem}.md".encode("utf-8")) > MAX_FILENAME_BYTES:
+        raise LexiconError(
+            "invalid_filename", f"Fireflies title cannot be stored as a filename for {stable_id}."
+        )
+    return stem
 
 
 def canonical_filename(date: str, title: str, stable_id: str) -> str:

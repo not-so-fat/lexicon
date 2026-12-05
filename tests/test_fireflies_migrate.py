@@ -69,12 +69,12 @@ Kept [[2026-03-09_Old Title_ff-keep-4]] and [[Other note]].
 
 LINKS_AFTER = """# Links
 
-See [[2026-03-10_Weekly_Sync_ff-bare-1]] and [[2026-03-10_Weekly_Sync_ff-bare-1#Decisions|the sync]].
-Embed ![[2026-03-11_Design_Review_ff-dup-2]] and path [[Sources/Transcripts/Fireflies/kite/2026-03-11_Design_Review_ff-dup-2.md|old]].
-Block [[2026-03-10_Weekly_Sync_ff-bare-1#^abc123]].
-| table | [[2026-03-10_Weekly_Sync_ff-bare-1\\|alias]] |
-Nested [[2026-03-12_Kite-Acme_sync_ff-nest-3|nested]].
-Kept [[2026-03-09_Old Title_ff-keep-4]] and [[Other note]].
+See [[2026-03-10_Weekly Sync_ff-bare-1]] and [[2026-03-10_Weekly Sync_ff-bare-1#Decisions|the sync]].
+Embed ![[2026-03-11_Design Review_ff-dup-2]] and path [[Sources/Transcripts/Fireflies/kite/2026-03-11_Design Review_ff-dup-2.md|old]].
+Block [[2026-03-10_Weekly Sync_ff-bare-1#^abc123]].
+| table | [[2026-03-10_Weekly Sync_ff-bare-1\\|alias]] |
+Nested [[2026-03-12_Kite-Acme sync_ff-nest-3|nested]].
+Kept [[2026-03-09_Old: Title_ff-keep-4]] and [[Other note]].
 """
 
 
@@ -89,12 +89,12 @@ def legacy(vault: Path) -> Path:
          _note("ff-dup-2", "Design Review", "2026-03-11", "A: second take.\n",
                revision=2, previous="[[ff-dup-2]]"))
     # Mac legacy copy (legacy schema), byte-identical body to ff-dup-2.md.
-    _put(vault, f"{KITE}/2026-03-11_Design_Review_ff-dup-2.md",
+    _put(vault, f"{KITE}/2026-03-11_Design Review_ff-dup-2.md",
          MAC_FRONT.format(id="ff-dup-2", title="Design Review", date="2026/03/11")
          + "\nA: first take.\n")
     # Slash-created nested path (no frontmatter, Mac legacy).
     _put(vault, f"{KITE}/2026-03-12_Kite/Acme sync_ff-nest-3.md", "A: nested.\n")
-    # Healthy legacy single copy: must stay untouched.
+    # Top-level legacy spelling: restore the stored punctuation.
     _put(vault, f"{KITE}/2026-03-09_Old Title_ff-keep-4.md",
          _note("ff-keep-4", "Old: Title", "2026-03-09", "A: keep.\n"))
     _put(vault, f"{PERSONAL}/ff-p-6.md",
@@ -125,20 +125,20 @@ def test_preview_is_read_only_and_repeatable(legacy, capsys):
     assert _snapshot(legacy) == before
     assert "preview; no changes written" in first
     assert (
-        f"rename   {KITE}/ff-bare-1.md -> {KITE}/2026-03-10_Weekly_Sync_ff-bare-1.md"
+        f"rename   {KITE}/ff-bare-1.md -> {KITE}/2026-03-10_Weekly Sync_ff-bare-1.md"
         in first
     )
     assert (
         f"flatten  {KITE}/2026-03-12_Kite/Acme sync_ff-nest-3.md -> "
-        f"{KITE}/2026-03-12_Kite-Acme_sync_ff-nest-3.md" in first
+        f"{KITE}/2026-03-12_Kite-Acme sync_ff-nest-3.md" in first
     )
-    assert f"rename   {PERSONAL}/ff-p-6.md -> {PERSONAL}/2026-03-13_1-1_-notes_ff-p-6.md" in first
+    assert f"rename   {PERSONAL}/ff-p-6.md -> {PERSONAL}/2026-03-13_1:1 [notes]_ff-p-6.md" in first
     assert f"merge    {KITE}/ff-dup-2.md, {KITE}/ff-dup-2.r2.md -> " in first
-    assert "links    Synthesis/links.md (7 link(s))" in first
-    assert "ff-keep-4" not in first.replace("[[2026-03-09_Old Title_ff-keep-4]]", "")
+    assert "links    Synthesis/links.md (8 link(s))" in first
+    assert "2026-03-09_Old: Title_ff-keep-4.md" in first
     assert (
-        "summary: redated=0 missing_start=7 renamed=2 flattened=1 merged_groups=1 duplicates_removed=2 "
-        "distinct_merged=1 link_files=1 links=7 conflicts=0 ambiguous_links=0"
+        "summary: redated=0 missing_start=7 renamed=3 flattened=1 merged_groups=1 duplicates_removed=2 "
+        "distinct_merged=1 link_files=1 links=8 conflicts=0 ambiguous_links=0"
     ) in first
     assert "Rerun with --apply" in first
 
@@ -148,16 +148,16 @@ def test_apply_renames_flattens_merges_and_repairs_links(legacy, capsys):
     out = capsys.readouterr().out
     assert "applied through the engine" in out
     assert _files(legacy, KITE) == [
-        "2026-03-09_Old Title_ff-keep-4.md",
-        "2026-03-10_Weekly_Sync_ff-bare-1.md",
-        "2026-03-11_Design_Review_ff-dup-2.md",
-        "2026-03-12_Kite-Acme_sync_ff-nest-3.md",
+        "2026-03-09_Old: Title_ff-keep-4.md",
+        "2026-03-10_Weekly Sync_ff-bare-1.md",
+        "2026-03-11_Design Review_ff-dup-2.md",
+        "2026-03-12_Kite-Acme sync_ff-nest-3.md",
     ]
     assert not (legacy / KITE / "2026-03-12_Kite").exists()
-    assert _files(legacy, PERSONAL) == ["2026-03-13_1-1_-notes_ff-p-6.md"]
+    assert _files(legacy, PERSONAL) == ["2026-03-13_1:1 [notes]_ff-p-6.md"]
     assert (legacy / "Synthesis/links.md").read_text(encoding="utf-8") == LINKS_AFTER
 
-    merged = (legacy / KITE / "2026-03-11_Design_Review_ff-dup-2.md").read_text(
+    merged = (legacy / KITE / "2026-03-11_Design Review_ff-dup-2.md").read_text(
         encoding="utf-8")
     assert "A: second take." in merged  # newest revision is primary
     assert merged.count("A: first take.") == 1  # identical copies collapse
@@ -174,7 +174,7 @@ def test_apply_renames_flattens_merges_and_repairs_links(legacy, capsys):
     assert front.count("title:") == 1  # same value, not duplicated
     assert migrate.MERGE_METADATA_MARKER not in merged
 
-    bare = (legacy / KITE / "2026-03-10_Weekly_Sync_ff-bare-1.md").read_text(
+    bare = (legacy / KITE / "2026-03-10_Weekly Sync_ff-bare-1.md").read_text(
         encoding="utf-8")
     assert bare == _note("ff-bare-1", "Weekly Sync", "2026-03-10", "A: bare body.\n")
 
@@ -226,7 +226,7 @@ def test_conflicts_reported_and_block_apply(legacy, capsys):
                  "--skip-conflicts"]) == 0
     assert (legacy / KITE / "ff-nodate-5.md").is_file()
     assert (legacy / KITE / "2026-03-14_X/Y_ff-name-7.md").is_file()
-    assert (legacy / KITE / "2026-03-10_Weekly_Sync_ff-bare-1.md").is_file()
+    assert (legacy / KITE / "2026-03-10_Weekly Sync_ff-bare-1.md").is_file()
 
 
 def test_target_occupied_by_other_note_is_conflict(vault, capsys):
@@ -311,10 +311,10 @@ def test_legacy_mac_slash_date_drives_nested_flatten(vault, capsys):
     assert result["conflicts"] == []
     (group,) = result["groups"]
     assert group["action"] == "flatten"
-    assert group["target"] == f"{KITE}/2026-11-26_Partner-Kite_sync_ff-mac-9.md"
+    assert group["target"] == f"{KITE}/2026-11-26_Partner-Kite sync_ff-mac-9.md"
     assert main(["--root", str(vault), "fireflies", "migrate", "--apply"]) == 0
     capsys.readouterr()
-    assert _files(vault, KITE) == ["2026-11-26_Partner-Kite_sync_ff-mac-9.md"]
+    assert _files(vault, KITE) == ["2026-11-26_Partner-Kite sync_ff-mac-9.md"]
     assert not (vault / KITE / "Partner").exists()
     raw = json.dumps({"kind": "transcript", "origin": "fireflies",
                       "stable_id": "ff-mac-9", "timestamp": "2026-11-26T09:00:00Z",
@@ -330,12 +330,12 @@ def test_merge_combines_metadata_from_engine_and_mac_copies(vault):
          _note("ff-meta-1", "Passport Security", "2026-11-26", "A: engine.\n",
                revision=2).replace("revision: 2\n",
                                    "revision: 2\nparticipants:\n  - Owner\n"))
-    _put(vault, f"{KITE}/2026-11-26_Passport_Security_ff-meta-1.md",
+    _put(vault, f"{KITE}/2026-11-26_Passport Security_ff-meta-1.md",
          MAC_FRONT.format(id="ff-meta-1", title="Passport Security", date="2026/11/26")
          + "\nA: mac.\n")
     result = migrate.plan(Vault(vault))
     (group,) = result["groups"]
-    assert group["target"] == f"{KITE}/2026-11-26_Passport_Security_ff-meta-1.md"
+    assert group["target"] == f"{KITE}/2026-11-26_Passport Security_ff-meta-1.md"
     content = group["content"]
     front, body = content.split("\n---\n", 1)
     assert 'stable_id: "ff-meta-1"' in front
@@ -346,7 +346,7 @@ def test_merge_combines_metadata_from_engine_and_mac_copies(vault):
     assert "revision: 2" in front and "captured:" in front
     # Conflicting value cannot share the key: kept verbatim in the body.
     assert (
-        f"{migrate.MERGE_METADATA_MARKER} {KITE}/2026-11-26_Passport_Security_ff-meta-1.md"
+        f"{migrate.MERGE_METADATA_MARKER} {KITE}/2026-11-26_Passport Security_ff-meta-1.md"
         "\n\n```yaml\nparticipants:\n  - Owner\n  - Guest\n```" in body
     )
     assert "A: engine." in body and "A: mac." in body
@@ -390,7 +390,7 @@ def test_apply_writes_before_deleting(legacy, monkeypatch):
 def test_account_filter_limits_scope(legacy, capsys):
     assert main(["--root", str(legacy), "fireflies", "migrate", "--account",
                  "personal", "--apply"]) == 0
-    assert _files(legacy, PERSONAL) == ["2026-03-13_1-1_-notes_ff-p-6.md"]
+    assert _files(legacy, PERSONAL) == ["2026-03-13_1:1 [notes]_ff-p-6.md"]
     assert (legacy / KITE / "ff-bare-1.md").is_file()
 
 
@@ -466,7 +466,7 @@ def test_redate_filename_and_metadata_preserving_links(vault):
     marker = vault / ".lexicon.toml"
     marker.write_text('timezone = "America/Los_Angeles"\n' + marker.read_text())
     stale = f"{KITE}/2026-12-03_Original Title_ff-id.md"
-    target = f"{KITE}/2026-12-02_Original Title_ff-id.md"
+    target = f"{KITE}/2026-12-02_Current title_ff-id.md"
     fixed_name = f"{KITE}/2026-12-02_Existing_ff-other.md"
     _put(vault, stale, _note("ff-id", "Current title", "2026-12-03", "Body"))
     _put(vault, fixed_name, _note("ff-other", "Existing", "2026-12-03", "Body"))
@@ -532,5 +532,5 @@ def test_preview_counts_a_missing_date_field(vault):
     assert preview["summary"]["redated"] == 1
     assert preview["groups"][0]["redated"] == [rel]
     migrate.apply(engine)
-    assert 'date: "2026-12-03"' in (vault / rel).read_text()
+    assert 'date: "2026-12-02"' in (vault / KITE / "2026-12-02_Missing Date_ff-id.md").read_text()
     assert migrate.plan(engine)["groups"] == []

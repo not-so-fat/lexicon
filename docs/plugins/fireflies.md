@@ -94,17 +94,12 @@ Fireflies ID:
 Sources/Transcripts/Fireflies/<account>/YYYY-MM-DD_<Title>_<FirefliesID>.md
 ```
 
-- `YYYY-MM-DD` is the meeting start date in the vault timezone. A Fireflies record requires a
+- `YYYY-MM-DD` is the meeting start date in Pacific time (America/Los_Angeles). A Fireflies record requires a
   meeting `timestamp`. Capture rejects account paths redirected by symlinks.
-- `<Title>` follows the historical Mac convention: words are joined by
-  `_` (any run of spaces, tabs, or newlines becomes one `_`), and `/`,
-  `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, the Obsidian link delimiters
-  `#`, `[`, `]`, `^`, and control characters become `-`. Runs of `_` or
-  `-` collapse to one; leading/trailing `_`, `.`, `-` are trimmed. So
-  `Passport Security` gives `2026-11-26_Passport_Security_<ID>.md` and
-  `Kite / Acme sync` gives `2026-11-26_Kite_-_Acme_sync_<ID>.md`. Slashes
-  never create directories. The filename is capped at 200 UTF-8 bytes by
-  shortening only the title, never the date or ID.
+- `<Title>` keeps the Fireflies title's spaces and punctuation. Each `/`
+  becomes `-`, so `Kite / Acme sync` gives
+  `2026-11-26_Kite - Acme sync_<ID>.md`. If the filesystem cannot store
+  the literal name, capture reports a filename error and migration reports a conflict.
 - The original title stays in the `title:` frontmatter.
 - `<account>` is `--account`, else the record's `account` field, else
   the default `personal`; nothing is written directly under
@@ -123,9 +118,13 @@ Set the vault timezone with a top-level IANA timezone name in `.lexicon.toml`:
 timezone = "America/Los_Angeles"
 ```
 
-Vaults without the setting use UTC. Fireflies capture stores the local date in
+Vaults without the setting use UTC. This setting controls the `--day` fetch window. Fireflies capture stores the Pacific date in
 `created` and preserves the complete meeting start timestamp in `started_at`.
 Upgrade Lexicon on all clients before adding the setting to a synced vault.
+
+GraphQL `too_many_requests` responses are retried after 5, 10, 20, and 40
+seconds. If Fireflies keeps throttling, the command exits with
+`fireflies_rate_limited` so the scheduler can surface the failed run.
 
 ## Migrating historical names
 
@@ -143,8 +142,8 @@ lexicon fireflies migrate --lookup-dates
 capture); values such as `../Manual` are rejected with `invalid_account`
 before anything is read.
 
-The migration corrects existing filenames and frontmatter from the stored meeting
-start. For older notes with date-only metadata, pass `--lookup-dates` with the
+The migration corrects legacy title spellings from frontmatter and dates from the
+stored meeting start. For older notes with date-only metadata, pass `--lookup-dates` with the
 Fireflies API key for each selected account. The preview reports how many source
 files would be re-dated and how many lack an available meeting start. Files with
 no start time retain their existing date during the name migration.

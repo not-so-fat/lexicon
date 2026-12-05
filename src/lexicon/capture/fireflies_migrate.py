@@ -11,9 +11,9 @@ Scope (per account folder under ``Sources/Transcripts/Fireflies/``):
 * wikilinks and embeds pointing at a moved file are rewritten with their
   headings, block references, and aliases intact.
 
-A healthy top-level note keeps its title spelling. When a meeting start
-is available, the filename prefix and frontmatter dates are synchronized
-to the vault calendar.
+Top-level notes with legacy spellings are renamed from their stored title.
+When a meeting start is available, filename and frontmatter dates use the
+Pacific calendar.
 
 :func:`plan` is read-only. :func:`apply` re-plans under the vault write
 lock and writes through one engine write session (commit, sync, index).
@@ -28,6 +28,7 @@ from pathlib import Path
 
 from lexicon.capture.fireflies_names import (
     LEGACY_NAME_RE,
+    PACIFIC,
     canonical_filename,
     front_id,
     iter_notes,
@@ -36,7 +37,6 @@ from lexicon.capture.fireflies_names import (
     name_id,
     normalize_date,
     revision_of,
-    strip_revision,
 )
 from lexicon.capture.formats import ACCOUNT_RE
 from lexicon.capture.store import parse_frontmatter, quote, safe_id, transcript_dir
@@ -255,16 +255,9 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
     ident = fid or nid
     if ident is None:
         return {"rel": rel, "conflict": "no Fireflies ID in frontmatter or name"}
-    bare = not nested and strip_revision(stem) in (ident, safe_id(ident))
-    healthy = (
-        not nested
-        and revision_of(stem) == 1
-        and LEGACY_NAME_RE.match(stem) is not None
-        and name_id(stem, ident) is not None
-    )
     date = meeting_date(front) or (parsed.group(1) if parsed else None)
     title = front.get("title") if isinstance(front.get("title"), str) else None
-    if not title and parsed:
+    if title is None and parsed:
         title = parsed.group(2)
     revision = front.get("revision")
     if not isinstance(revision, int):
@@ -277,10 +270,7 @@ def _member(dir_rel: str, path: Path, base: Path) -> dict:
         "front_block": front_block,
         "body": body,
         "nested": nested,
-        "bare": bare,
-        "healthy": healthy,
         "revision": max(revision, revision_of(stem)),
-        "name_revision": revision_of(stem),
         "date": date,
         "name_date": parsed.group(1) if parsed else None,
         "date_fields": {
@@ -310,24 +300,17 @@ def _choose_target(
     members: list[dict], dir_rel: str, local_date: str | None
 ) -> tuple[str | None, str | None]:
     """Return (target rel, conflict reason)."""
-    healthy = [m for m in members if m["healthy"]]
     primary = _primary(members)
     date = local_date or primary["date"] or next((m["date"] for m in members if m["date"]), None)
-    title = primary["title"] or next((m["title"] for m in members if m["title"]), None)
-    canonical = None
-    if date and title:
-        canonical = f"{dir_rel}/{canonical_filename(date, title, primary['id'])}"
-    if local_date and healthy:
-        # Keep existing title spelling and prefer a path already on the right day.
-        original = min(healthy, key=lambda m: (m["name_date"] != local_date, m["rel"]))
-        return f"{dir_rel}/{local_date}{Path(original['rel']).name[10:]}", None
-    if canonical and any(m["rel"] == canonical for m in members):
-        return canonical, None
-    if healthy:
-        return sorted(m["rel"] for m in healthy)[0], None
-    if canonical is None:
+    title = primary["title"]
+    if title is None:
+        title = next((m["title"] for m in members if m["title"] is not None), None)
+    if date is None or title is None:
         return None, "missing meeting date or title in frontmatter"
-    return canonical, None
+    try:
+        return f"{dir_rel}/{canonical_filename(date, title, primary['id'])}", None
+    except LexiconError as exc:
+        return None, exc.message
 
 
 def _primary(members: list[dict]) -> dict:
@@ -380,7 +363,7 @@ def plan(
             start = starts.get(ident) or primary["start"] or next(
                 (m["start"] for m in members if m["start"]), None
             )
-            local_date = start.astimezone(vault.config.timezone).date().isoformat() if start else None
+            local_date = start.astimezone(PACIFIC).date().isoformat() if start else None
             if start is None:
                 undated.extend(m["rel"] for m in members)
             needs_date = local_date is not None and any(
@@ -391,16 +374,14 @@ def plan(
             # local date is already right, or every later lookup repeats it.
             if starts.get(ident) is not None and not any(m["has_started_at"] for m in members):
                 needs_date = True
-            if len(members) == 1:
-                only = members[0]
-                if not (needs_date or only["bare"] or only["nested"] or only["name_revision"] > 1):
-                    continue  # healthy (or out-of-scope) single copy
             target, reason = _choose_target(members, dir_rel, local_date)
             if target is None:
                 conflicts.append(
                     {"path": ", ".join(m["rel"] for m in members), "id": ident,
                      "reason": reason}
                 )
+                continue
+            if len(members) == 1 and members[0]["rel"] == target and not needs_date:
                 continue
             occupied = vault.root / target
             if occupied.is_symlink() or (
