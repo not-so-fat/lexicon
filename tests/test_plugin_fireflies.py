@@ -146,9 +146,9 @@ def creds(monkeypatch, tmp_path):
     return empty_config
 
 
-OWN = "2026-03-10_Weekly_Sync_ff-own-001.md"
-GUEST = "2026-03-10_Weekly_Sync_ff-guest-002.md"
-OTHER = "2026-03-10_Design_Review_ff-other-004.md"
+OWN = "2026-03-10_Weekly Sync_ff-own-001.md"
+GUEST = "2026-03-10_Weekly Sync_ff-guest-002.md"
+OTHER = "2026-03-10_Design Review_ff-other-004.md"
 
 
 def _note_paths(vault: Path, account: str = ACCOUNT) -> list[Path]:
@@ -412,3 +412,44 @@ def test_invalid_date_rejected(vault, capsys, graphql, creds):
     err = capsys.readouterr().err
     assert "invalid_params" in err
     assert _note_paths(vault) == []
+
+
+@pytest.mark.parametrize("phase", ["list", "detail"])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_graphql_throttling_retries_or_fails_loudly(
+    phase, exhausted, creds, graphql, monkeypatch, capsys,
+):
+    delegate = urllib.request.urlopen
+    delays = []
+    attempts = 0
+
+    def fake_urlopen(request, timeout=None):
+        nonlocal attempts
+        query = json.loads(request.data)["query"]
+        matches = ("transcripts(" if phase == "list" else "transcript(") in query
+        if matches and (exhausted or attempts < 2):
+            attempts += 1
+            return _FakeHTTPResponse({
+                "data": None,
+                "errors": [{"message": "Rate limited", "extensions": {"code": "too_many_requests"}}],
+            })
+        return delegate(request, timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ff.time, "sleep", delays.append)
+    code = main(["fireflies", "fetch-date", "2026-03-10", "--account", ACCOUNT, "--emit-only"])
+    output = capsys.readouterr()
+    assert "not found; skipping" not in output.err
+    if exhausted:
+        assert attempts == 5
+        assert delays == [5, 10, 20, 40]
+        assert code == 2
+        assert "error [fireflies_rate_limited]" in output.err
+        assert output.out == ""
+    else:
+        assert attempts == 2
+        assert delays == [5, 10]
+        assert code == 0
+        assert [json.loads(line)["stable_id"] for line in output.out.splitlines()] == [
+            "ff-own-001", "ff-guest-002", "ff-other-004",
+        ]

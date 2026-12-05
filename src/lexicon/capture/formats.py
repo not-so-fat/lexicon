@@ -108,7 +108,11 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
     if not isinstance(stable_id, str) or not stable_id.strip():
         raise _invalid("record field 'stable_id' is required")
 
-    title = _opt_str(data.get("title"))
+    raw_title = data.get("title")
+    if expected_kind == "transcript" and record_origin == "fireflies" and isinstance(raw_title, str):
+        title = raw_title
+    else:
+        title = _opt_str(raw_title)
     area = _opt_str(data.get("area"))
 
     if expected_kind == "chat":

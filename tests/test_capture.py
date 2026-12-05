@@ -612,7 +612,7 @@ def test_transcript_origin_folder_mapping(vault, capsys, tmp_path, origin, folde
         # Account-less Fireflies records use the personal account.
         head, name = result["path"].rsplit("/", 1)
         assert head == f"Sources/Transcripts/{folder}/personal"
-        assert name == "2026-03-10_Mapping_fireflies_map-fireflies-001.md"
+        assert name == "2026-03-10_Mapping fireflies_map-fireflies-001.md"
     else:
         assert result["path"] == (
             f"Sources/Transcripts/{folder}/map-{origin}-001.md"
@@ -730,7 +730,7 @@ def test_fireflies_without_account_defaults_to_personal(vault, capsys, tmp_path)
     args = ["--kind", "transcript", "--origin", "fireflies", "--input", str(path)]
     code, first = _capture(vault, *args, capsys=capsys)
     assert code == 0
-    expected = "Sources/Transcripts/Fireflies/personal/2026-03-10_No_account_ff-noacct-001.md"
+    expected = "Sources/Transcripts/Fireflies/personal/2026-03-10_No account_ff-noacct-001.md"
     assert first["path"] == expected
     assert first["created"] is True
     # Nothing written directly under the Fireflies root.
@@ -803,7 +803,7 @@ def test_fireflies_account_dedupe_by_id(vault, capsys, tmp_path):
     assert code == 0
     expected = (
         "Sources/Transcripts/Fireflies/kite/"
-        "2026-03-10_Accounted_meeting_ff-acct-001.md"
+        "2026-03-10_Accounted meeting_ff-acct-001.md"
     )
     assert first["path"] == expected
     assert first["created"] is True
@@ -829,7 +829,7 @@ def test_fireflies_account_dedupe_by_id(vault, capsys, tmp_path):
     files = sorted(
         p.name for p in (vault / "Sources/Transcripts/Fireflies/kite").glob("*.md")
     )
-    assert files == ["2026-03-10_Accounted_meeting_ff-acct-001.md"]
+    assert files == ["2026-03-10_Accounted meeting_ff-acct-001.md"]
 
 
 # ---------------------------------------------------------------------------

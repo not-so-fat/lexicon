@@ -53,6 +53,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -149,11 +150,35 @@ def _error_body(raw: bytes) -> object:
     return parsed
 
 
+def _rate_limited(error: object) -> bool:
+    if not isinstance(error, dict):
+        return False
+    extensions = error.get("extensions")
+    values = [error.get("code"), error.get("message")]
+    if isinstance(extensions, dict):
+        values.append(extensions.get("code"))
+    return any(
+        isinstance(value, str) and value.lower().replace(" ", "_") == "too_many_requests"
+        for value in values
+    )
+
+
 def run_query(
     query: str, config: dict, variables: dict | None = None,
     timeout: int = GRAPHQL_TIMEOUT,
 ) -> dict:
-    """POST one GraphQL query. Raises LexiconError on transport or API errors."""
+    """Retry throttled requests before exposing a visible CLI failure."""
+    for delay in (5, 10, 20, 40):
+        try:
+            return _query_once(query, config, variables, timeout)
+        except LexiconError as exc:
+            if exc.code != "fireflies_rate_limited":
+                raise
+            time.sleep(delay)
+    return _query_once(query, config, variables, timeout)
+
+
+def _query_once(query: str, config: dict, variables: dict | None, timeout: int) -> dict:
     if not config["api_key"]:
         validate_config(config, config["name"])
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
@@ -198,7 +223,13 @@ def run_query(
         raise _api_error(
             status, "", body.get("errors", body) if body else "", config["name"]
         )
-    return body.get("data", {})
+    errors = body.get("errors")
+    if isinstance(errors, list) and any(_rate_limited(error) for error in errors):
+        raise LexiconError(
+            "fireflies_rate_limited",
+            f"Fireflies rate limit for {config['name']} (too_many_requests).",
+        )
+    return body.get("data") or {}
 
 
 def parse_date(date_str: str) -> datetime:

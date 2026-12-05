@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from lexicon.capture import formats
 from lexicon.capture.areas import validate_area
-from lexicon.capture.fireflies_names import canonical_filename, meeting_start, scan_ids
+from lexicon.capture.fireflies_names import PACIFIC, canonical_filename, meeting_start, scan_ids
 from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
 from lexicon.capture.sanitize import (
     compile_redactions,
@@ -437,13 +437,15 @@ def capture(
             "invalid_record", f"{resolved} export has no session ID (pass --id)"
         )
 
-    if title is not None and title.strip():
+    if kind == "transcript" and origin == FIREFLIES_ORIGIN:
+        final_title = title if title is not None else parsed.title
+        if final_title is None:
+            final_title = f"{origin} {stable_id}"
+    elif title is not None and title.strip():
         final_title = title.strip()
     elif getattr(parsed, "title", None):
         final_title = parsed.title or ""
     else:
-        final_title = f"{origin} {stable_id}"
-    if not final_title:
         final_title = f"{origin} {stable_id}"
 
     if area is not None:
@@ -497,7 +499,7 @@ def capture(
     if kind == "transcript" and origin == FIREFLIES_ORIGIN:
         start = meeting_start(parsed.timestamp)
         if start is not None:
-            created = start.astimezone(vault.config.timezone).date().isoformat()
+            created = start.astimezone(PACIFIC).date().isoformat()
         return _capture_fireflies(
             vault,
             started_at=start.isoformat() if start is not None else None,
