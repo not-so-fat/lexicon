@@ -319,27 +319,54 @@ def test_dry_run_reports_everything_and_mutates_nothing(legacy, capsys):
     pairs = {(r["source"], r["target"]) for r in out["renames"]}
     assert pairs == {
         (ARMS_OLD, ARMS_NEW), (CALIB_OLD, CALIB_NEW), (MAP_OLD, MAP_NEW),
-        (HICCUPS_OLD, HICCUPS_NEW), (LEADER_OLD, LEADER_NEW), (KITE_OLD, KITE_NEW),
+        (HICCUPS_OLD, HICCUPS_NEW), (KITE_OLD, KITE_NEW),
     }
     updates = {u["path"]: u for u in out["link_updates"]}
     assert set(updates) == {LINKS}
-    assert updates[LINKS]["links"] == 9
+    assert updates[LINKS]["links"] == 8
     assert any("|the PRD]]" in item for item in updates[LINKS]["rewrites"])
-    assert out["collisions"] == [] and out["ambiguous_dates"] == []
-    assert out["summary"]["renamed"] == 6
+    assert out["collisions"] == []
+    # A single UTC-day prefix matches an explicit --date of that day too.
+    assert [a["path"] for a in out["ambiguous_dates"]] == [LEADER_OLD]
+    assert out["ambiguous_dates"][0]["reason"].startswith("uncertain:")
+    assert "--confirm-date " + LEADER_OLD in out["ambiguous_dates"][0]["reason"]
+    assert out["summary"]["renamed"] == 5
     assert "rename   " + ARMS_OLD + " -> " + ARMS_NEW in out["text"]
     assert _snapshot(legacy) == before
     assert _git(legacy, "status", "--porcelain") == ""
 
+    # Once the reviewer confirms it, the UTC-dated single prefix is planned.
+    code, out = _migrate(legacy, capsys, "--confirm-date", LEADER_OLD)
+    assert (LEADER_OLD, LEADER_NEW) in {(r["source"], r["target"]) for r in out["renames"]}
+    assert out["ambiguous_dates"] == [] and out["summary"]["links"] == 9
+    assert _snapshot(legacy) == before
 
-def test_apply_renames_preserves_content_and_links_then_noop(legacy, capsys):
+
+def test_apply_renames_preserves_content_and_links_then_noop(
+    legacy, capsys, monkeypatch
+):
     originals = {rel: (legacy / rel).read_text() for rel in
                  (ARMS_OLD, CALIB_OLD, MAP_OLD, HICCUPS_OLD, LEADER_OLD, KITE_OLD)}
     untouched = {rel: (legacy / rel).read_bytes() for rel in (EXPLICIT, CORRECT, UNDATED)}
     head = _git(legacy, "rev-parse", "HEAD").strip()
-    code, out = _migrate(legacy, capsys, "--apply")
+
+    # Apply writes files only: no commit, push, or index side effects.
+    from lexicon import index as index_hooks
+    from lexicon import sync as sync_hooks
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("migration apply must not run sync/index hooks")
+
+    with monkeypatch.context() as m:
+        m.setattr(sync_hooks, "post_write", forbidden)
+        m.setattr(index_hooks, "post_write", forbidden)
+        code, out = _migrate(legacy, capsys, "--apply", "--confirm-date", LEADER_OLD)
     assert code == 0, out
     assert out["applied"] is True
+    assert "sync" not in out
+    assert _git(legacy, "rev-parse", "HEAD").strip() == head
+    assert _remote_head(legacy) == head
+    assert _git(legacy, "status", "--porcelain") != ""
     for old, new in [(CALIB_OLD, CALIB_NEW), (MAP_OLD, MAP_NEW), (KITE_OLD, KITE_NEW)]:
         assert not (legacy / old).exists()
         assert (legacy / new).read_text() == originals[old]
@@ -358,13 +385,15 @@ def test_apply_renames_preserves_content_and_links_then_noop(legacy, capsys):
     assert (legacy / LINKS).read_text() == LINKS_AFTER
     for rel, data in untouched.items():
         assert (legacy / rel).read_bytes() == data
-    # Written through the engine: one normal sync commit pushed as a
-    # fast-forward of the previous remote head (no force push).
-    assert out["sync"]["status"] == "pushed", out["sync"]
+
+    # The normal vault sync then commits and pushes it as a fast-forward
+    # of the previous remote head (no force push).
+    assert main(["--root", str(legacy), "sync"]) == 0
+    capsys.readouterr()
     new_head = _git(legacy, "rev-parse", "HEAD").strip()
+    assert new_head != head
     assert _git(legacy, "rev-parse", "HEAD~1").strip() == head
     assert _remote_head(legacy) == new_head
-    assert "repair idea filename dates" in _git(legacy, "log", "-1", "--format=%s")
     assert _git(legacy, "status", "--porcelain") == ""
     renamed = _git(legacy, "show", "--name-status", "-M", "--format=", "HEAD")
     assert f"R100\t{CALIB_OLD}\t{CALIB_NEW}" in renamed
@@ -372,12 +401,116 @@ def test_apply_renames_preserves_content_and_links_then_noop(legacy, capsys):
     snapshot = _snapshot(legacy)
     code, again = _migrate(legacy, capsys)
     assert again["renames"] == [] and again["link_updates"] == []
+    assert again["ambiguous_dates"] == [] and again["collisions"] == []
     assert "Nothing to migrate." in again["text"]
     code, again = _migrate(legacy, capsys, "--apply")
     assert code == 0 and again["applied"] is False
     assert _snapshot(legacy) == snapshot
-    assert _git(legacy, "rev-parse", "HEAD").strip() == new_head
-    assert _remote_head(legacy) == new_head
+    assert _git(legacy, "status", "--porcelain") == ""
+
+
+def test_crlf_note_keeps_line_endings(pacific, capsys):
+    rel = f"{IDEAS}/personal/2026-10-05-2026-10-05-crlf.md"
+    data = _idea("2026-10-05 crlf", "2026-10-05", "2026-10-05T18:00:00Z").replace("\n", "\r\n")
+    (pacific / rel).parent.mkdir(parents=True, exist_ok=True)
+    (pacific / rel).write_bytes(data.encode())
+    code, out = _migrate(pacific, capsys, "--apply")
+    assert code == 0 and out["applied"] is True
+    assert (pacific / f"{IDEAS}/personal/2026-10-05-crlf.md").read_bytes() == data.encode()
+
+
+def test_single_prefix_explicit_utc_day_is_uncertain_and_kept(pacific, capsys):
+    # `--date 2026-12-09` given at 6:31 PM PT on Dec 8 leaves exactly the
+    # metadata the old default would have written; it must not be changed.
+    rel = f"{IDEAS}/robotics/2026-12-09-planned-for-tomorrow.md"
+    _put(pacific, rel, _idea("Planned for tomorrow", "2026-12-09", EVENING_PT))
+    no_created = f"{IDEAS}/robotics/2026-12-09-hand-named.md"
+    _put(pacific, no_created, _idea("Hand named", None, EVENING_PT))
+    before = _snapshot(pacific)
+    code, out = _migrate(pacific, capsys)
+    assert out["renames"] == []
+    assert [a["path"] for a in out["ambiguous_dates"]] == [no_created, rel]
+    assert all(a["reason"].startswith("uncertain:") for a in out["ambiguous_dates"])
+    code = main(["--root", str(pacific), "--json", "ideas", "migrate-dates", "--apply"])
+    assert code == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "migration_conflicts"
+    code, out = _migrate(pacific, capsys, "--apply", "--skip-review")
+    assert code == 0 and out["applied"] is False
+    assert _snapshot(pacific) == before
+
+
+def test_ambiguous_link_blocks_the_moves_it_may_mean(pacific, capsys):
+    v = pacific
+    a = f"{IDEAS}/robotics/2026-11-10-2026-11-10-same.md"
+    b = f"{IDEAS}/personal/2026-11-10-2026-11-10-same.md"
+    _put(v, a, _idea("2026-11-10 same", "2026-11-10", "2026-11-10T18:00:00Z"))
+    _put(v, b, _idea("2026-11-10 same", "2026-11-10", "2026-11-10T19:00:00Z"))
+    _put(v, MAP_OLD, _idea("2026-12-08 map", "2026-12-08", "2026-12-08T17:15:00Z"))
+    note = "Synthesis/hub.md"
+    hub = (
+        "- [[2026-11-10-2026-11-10-same|which one?]]\n"
+        "- [[2026-12-08-2026-12-08-robot-exploration-map-what-solves-what]]\n"
+    )
+    _put(v, note, hub)
+    before = _snapshot(v)
+    code, out = _migrate(v, capsys)
+    assert [r["source"] for r in out["renames"]] == [MAP_OLD]
+    assert {c["path"] for c in out["collisions"]} == {a, b}
+    assert all("ambiguous link" in c["reason"] for c in out["collisions"])
+    assert out["ambiguous_links"] == [{"path": note, "link": "2026-11-10-2026-11-10-same"}]
+    assert _snapshot(v) == before
+    code = main(["--root", str(v), "--json", "ideas", "migrate-dates", "--apply"])
+    assert code == 2
+    capsys.readouterr()
+    assert _snapshot(v) == before
+
+    code, out = _migrate(v, capsys, "--apply", "--skip-review")
+    assert code == 0 and out["applied"] is True
+    # The notes the ambiguous link may mean stay, so the link still resolves.
+    assert (v / a).exists() and (v / b).exists()
+    assert (v / MAP_NEW).exists() and not (v / MAP_OLD).exists()
+    assert (v / note).read_text() == (
+        "- [[2026-11-10-2026-11-10-same|which one?]]\n"
+        "- [[2026-12-08-robot-exploration-map-what-solves-what]]\n"
+    )
+
+
+def test_chain_target_held_by_another_moving_note_is_a_collision(pacific, capsys):
+    v = pacific
+    # A -> B (doubled prefix), and B itself -> C (confirmed UTC error).
+    a = f"{IDEAS}/robotics/2026-12-09-2026-12-08-chain.md"
+    b = f"{IDEAS}/robotics/2026-12-08-chain.md"
+    c = f"{IDEAS}/robotics/2026-12-07-chain.md"
+    a_text = _idea("2026-12-08 chain", "2026-12-09", EVENING_PT, "A body.\n")
+    b_text = _idea("chain", "2026-12-08", "2026-12-08T03:00:00Z", "B body.\n")
+    _put(v, a, a_text)
+    _put(v, b, b_text)
+
+    # Unconfirmed, B is an uncertain date and blocks A as an existing target.
+    _, out = _migrate(v, capsys)
+    assert [x["path"] for x in out["ambiguous_dates"]] == [b]
+    assert [(x["path"], x["target"]) for x in out["collisions"]] == [(a, b)]
+    assert out["renames"] == []
+
+    # Confirmed, B moves, but A still may not take B's name in the same run.
+    _, out = _migrate(v, capsys, "--confirm-date", b)
+    assert [(r["source"], r["target"]) for r in out["renames"]] == [(b, c)]
+    assert [(x["path"], x["target"]) for x in out["collisions"]] == [(a, b)]
+    assert "itself being renamed" in out["collisions"][0]["reason"]
+    code, out = _migrate(v, capsys, "--apply", "--skip-review", "--confirm-date", b)
+    assert code == 0 and out["applied"] is True
+    assert (v / a).read_text() == a_text
+    assert parse_frontmatter((v / c).read_text())["created"] == "2026-12-07"
+    assert "B body." in (v / c).read_text()
+    assert not (v / b).exists()
+
+    # The next run moves A into the now-free name; then nothing is left.
+    code, out = _migrate(v, capsys, "--apply")
+    assert code == 0 and out["applied"] is True
+    assert "A body." in (v / b).read_text() and not (v / a).exists()
+    assert "B body." in (v / c).read_text()
+    _, out = _migrate(v, capsys)
+    assert out["renames"] == [] and out["collisions"] == [] and out["ambiguous_dates"] == []
 
 
 def test_collisions_are_reported_and_block_apply(pacific, capsys):
@@ -390,8 +523,9 @@ def test_collisions_are_reported_and_block_apply(pacific, capsys):
     _put(v, f"{IDEAS}/personal/2026-11-03-dup.md",
          _idea("dup", "2026-11-03", "2026-11-03T02:00:00Z"))
     _put(v, MAP_OLD, _idea("2026-12-08 map", "2026-12-08", "2026-12-08T17:15:00Z"))
+    confirm = ("--confirm-date", f"{IDEAS}/personal/2026-11-03-dup.md")
     before = _snapshot(v)
-    code, out = _migrate(v, capsys)
+    code, out = _migrate(v, capsys, *confirm)
     paths = {c["path"] for c in out["collisions"]}
     assert paths == {
         ARMS_OLD, f"{IDEAS}/personal/2026-11-02-2026-11-02-dup.md",
@@ -400,12 +534,12 @@ def test_collisions_are_reported_and_block_apply(pacific, capsys):
     assert [r["source"] for r in out["renames"]] == [MAP_OLD]
     assert "collision " in out["text"]
 
-    code = main(["--root", str(v), "--json", "ideas", "migrate-dates", "--apply"])
+    code = main(["--root", str(v), "--json", "ideas", "migrate-dates", "--apply", *confirm])
     err = json.loads(capsys.readouterr().out)
     assert code == 2 and err["error"]["code"] == "migration_conflicts"
     assert _snapshot(v) == before
 
-    code, out = _migrate(v, capsys, "--apply", "--skip-review")
+    code, out = _migrate(v, capsys, "--apply", "--skip-review", *confirm)
     assert code == 0 and out["applied"] is True
     assert (v / MAP_NEW).exists() and not (v / MAP_OLD).exists()
     assert (v / ARMS_OLD).exists()
@@ -447,13 +581,18 @@ def test_timezone_override_and_unknown_zone(vault, capsys):
     _, out = _migrate(vault, capsys)
     assert out["timezone"] == "UTC" and out["renames"] == []
     _, out = _migrate(vault, capsys, "--timezone", "America/Los_Angeles")
+    assert [a["path"] for a in out["ambiguous_dates"]] == [LEADER_OLD]
+    _, out = _migrate(
+        vault, capsys, "--timezone", "America/Los_Angeles", "--confirm-date", LEADER_OLD
+    )
     assert [r["target"] for r in out["renames"]] == [LEADER_NEW]
     with pytest.raises(LexiconError):
         idea_dates.resolve_zone(Vault(vault), "Mars/Base")
 
 
 def test_capture_after_migration_dedupes_against_renamed_note(legacy, capsys):
-    _migrate(legacy, capsys, "--apply")
+    code, out = _migrate(legacy, capsys, "--apply", "--confirm-date", LEADER_OLD)
+    assert code == 0 and out["applied"] is True
     result = capture(
         Vault(legacy), kind="idea", raw="Fresh idea.\n", title=ARMS_TITLE,
         area="robotics", now=EVENING_PT,

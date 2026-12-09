@@ -14,12 +14,15 @@ note's correct calendar date in the vault timezone. The date comes from
 the note's own capture metadata:
 
 * ``captured`` (the UTC capture instant) and ``created`` (the date capture
-  wrote). When ``created`` equals the UTC date of ``captured`` the note
-  took the buggy default, so the correct date is ``captured`` in the vault
-  timezone. Otherwise ``created`` was an explicit ``--date`` and wins.
-* A note with a single prefix is only touched when that prefix is the
-  UTC date the bug would have produced and the vault-timezone date
-  differs, so explicit dates and hand-named notes stay as they are.
+  wrote). For a doubled prefix, ``created`` equal to the UTC date of
+  ``captured`` means the buggy default, so the correct date is
+  ``captured`` in the vault timezone; any other ``created`` was an
+  explicit ``--date`` and wins.
+* A single prefix equal to the UTC capture day (local day differs) is what
+  the bug produced, but an explicit ``--date`` of that same day leaves the
+  same metadata and history, so such notes are reported as uncertain and
+  only renamed once the reviewer confirms them (``--confirm-date``).
+  Other single prefixes are left as they are.
 * A doubled prefix without usable ``captured`` metadata uses ``created``,
   or the prefixes when they all agree; otherwise it is reported as an
   ambiguous date and left alone.
@@ -30,22 +33,27 @@ the wrong UTC date is corrected to the new date (the body and
 relative Markdown links that point at a renamed note are rewritten with
 aliases, heading and block references intact.
 
-Collisions (the target already exists, or two notes want the same target)
-and ambiguous dates are reported and never changed. :func:`plan` is
-read-only; :func:`apply` re-plans under the vault write lock and writes
-through one engine write session, so the normal vault sync commits and
-pushes the result. A second run finds nothing to do.
+Collisions (the target already exists, even when that note is itself
+being renamed, or two notes want the same target), renames an ambiguous
+link may refer to, and ambiguous or uncertain dates are reported and never
+changed. :func:`plan` is read-only; :func:`apply` re-plans under the vault
+write lock and writes files only: no commit, push or index update. The
+vault's normal sync commits and pushes the result. A second run finds
+nothing to do.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from lexicon.capture.fireflies_migrate import (
     _link_resolver,
+    _matches_partial_path,
+    _noext,
     _repair_markdown,
     _restore,
     _split_front,
@@ -58,7 +66,8 @@ from lexicon.capture.store import (
     split_leading_dates,
 )
 from lexicon.errors import LexiconError
-from lexicon.writes import vault_lock, write_session
+from lexicon.vault import Vault
+from lexicon.writes import vault_lock
 
 IDEAS_ROOT = "Sources/Ideas"
 
@@ -103,13 +112,22 @@ def _clean(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def correct_date(stem: str, front: dict, zone: tzinfo) -> tuple[str | None, str, str | None]:
+def correct_date(
+    stem: str, front: dict, zone: tzinfo, *, confirmed: bool = False
+) -> tuple[str | None, str, str | None]:
     """Decide one note's correct date.
 
     Returns ``(date, source, wrong_created)``: ``date`` is ``None`` when
-    the note needs no change; ``source`` names the evidence (or the reason
-    the note is ambiguous, with ``date`` ``None``); ``wrong_created`` is the
-    ``created`` value to correct, when it carries the UTC error.
+    the note needs no change; ``source`` names the evidence (or, with
+    ``date`` ``None``, why the note is ``ambiguous``/``uncertain``);
+    ``wrong_created`` is the ``created`` value to correct, when it carries
+    the UTC error.
+
+    A single prefix equal to the UTC capture day (with ``created`` equal to
+    it or missing) is what the old default produced, but an explicit
+    ``--date`` of that same day leaves identical metadata, so the note is
+    reported as ``uncertain`` and left alone unless ``confirmed`` by the
+    reviewer.
     """
     prefixes, _ = split_leading_dates(stem)
     if not prefixes:
@@ -122,23 +140,27 @@ def correct_date(stem: str, front: dict, zone: tzinfo) -> tuple[str | None, str,
     if instant is not None:
         utc_date = instant.astimezone(timezone.utc).date().isoformat()
         local = instant.astimezone(zone).date().isoformat()
+        utc_default = created is None or created == utc_date
+        if not doubled:
+            if prefixes[0] != utc_date or local == utc_date or not utc_default:
+                return None, "unchanged", None
+            if not confirmed:
+                return None, (
+                    f"uncertain: prefix {utc_date} is the UTC day of captured "
+                    f"(local {local}); an explicit --date {utc_date} leaves the same "
+                    f"metadata. Confirm with --confirm-date {{path}} to rename"
+                ), None
+            return local, "captured (confirmed by reviewer)", created
         if created is None:
             if prefixes[0] in (utc_date, local):
                 return local, "captured", None
-            if doubled:
-                return None, (
-                    "ambiguous: no created date and the prefixes match neither "
-                    f"captured UTC ({utc_date}) nor local ({local})"
-                ), None
-            return None, "unchanged", None
+            return None, (
+                "ambiguous: no created date and the prefixes match neither "
+                f"captured UTC ({utc_date}) nor local ({local})"
+            ), None
         if created == utc_date:
-            wrong = created if created != local else None
-            if not doubled and prefixes[0] != utc_date:
-                return None, "unchanged", None
-            return local, "captured", wrong
-        if doubled:
-            return created, "created", None
-        return None, "unchanged", None
+            return local, "captured", created if created != local else None
+        return created, "created", None
     if not doubled:
         return None, "unchanged", None
     if created is not None:
@@ -167,31 +189,40 @@ def _fix_created(text: str, wrong: str, date: str) -> str:
     return "".join(lines) + body
 
 
-def plan(vault, zone: tzinfo | None = None) -> dict:
-    """Read-only migration plan for every idea under ``Sources/Ideas``."""
+def _read(vault, rel: str) -> str:
+    """Exact note text (line endings kept)."""
+    return vault.resolve_path(rel).read_bytes().decode("utf-8")
+
+
+def plan(vault, zone: tzinfo | None = None, *, confirm: Iterable[str] = ()) -> dict:
+    """Read-only migration plan for every idea under ``Sources/Ideas``.
+
+    ``confirm`` lists idea paths whose uncertain single-prefix UTC date the
+    reviewer has confirmed as the old default.
+    """
     zone = zone or vault.config.timezone
+    confirmed = {Vault.normalize_rel(c) for c in confirm}
     renames: list[dict] = []
     ambiguous_dates: list[dict] = []
     collisions: list[dict] = []
     texts: dict[str, str] = {}
     ideas = _idea_notes(vault)
     for rel in ideas:
-        path = vault.resolve_path(rel)
-        stem = path.stem
+        stem = Path(rel).stem
         prefixes, _ = split_leading_dates(stem)
         if not prefixes:
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = _read(vault, rel)
         except (OSError, UnicodeDecodeError):
             if len(prefixes) > 1:
                 ambiguous_dates.append({"path": rel, "reason": "unreadable note"})
             continue
         front = parse_frontmatter(text)
-        date, source, wrong = correct_date(stem, front, zone)
+        date, source, wrong = correct_date(stem, front, zone, confirmed=rel in confirmed)
         if date is None:
-            if source.startswith("ambiguous"):
-                ambiguous_dates.append({"path": rel, "reason": source})
+            if source.startswith(("ambiguous", "uncertain")):
+                ambiguous_dates.append({"path": rel, "reason": source.replace("{path}", rel)})
             continue
         new_rel = f"{Path(rel).parent.as_posix()}/{_new_stem(stem, date)}.md"
         if new_rel == rel and wrong is None:
@@ -205,70 +236,100 @@ def plan(vault, zone: tzinfo | None = None) -> dict:
             "doubled": len(prefixes) > 1,
         })
 
-    # Collisions: a target that exists and is not itself moving away, a
-    # case-variant of an existing file, or two notes claiming one target.
+    # Collisions: any existing note at the target (including one this plan
+    # would itself move away, so chains such as A->B, B->C never overwrite
+    # B), a case-variant of one, or two notes claiming one target.
     all_notes = _vault_notes(vault)
+    existing = {rel.lower(): rel for rel in all_notes}
     moving = {r["source"] for r in renames if r["target"] != r["source"]}
-    existing = {rel.lower(): rel for rel in all_notes if rel not in moving}
     claims: dict[str, list[dict]] = {}
     for r in renames:
-        claims.setdefault(r["target"].lower(), []).append(r)
+        if r["source"] in moving:
+            claims.setdefault(r["target"].lower(), []).append(r)
     blocked: set[str] = set()
     for key, group in claims.items():
         holder = existing.get(key)
-        others = [r for r in group if r["source"] != holder]
-        if holder is not None and others:
-            for r in others:
-                collisions.append({
-                    "path": r["source"], "target": r["target"],
-                    "reason": f"target already exists: {holder}",
-                })
-                blocked.add(r["source"])
-        elif len(group) > 1:
+        if len(group) > 1:
             names = ", ".join(r["source"] for r in group)
-            for r in group:
-                collisions.append({
-                    "path": r["source"], "target": r["target"],
-                    "reason": f"several notes would share this name: {names}",
-                })
-                blocked.add(r["source"])
-    renames = [r for r in renames if r["source"] not in blocked]
+            reason = f"several notes would share this name: {names}"
+        elif holder is not None and holder != group[0]["source"]:
+            reason = f"target already exists: {holder}"
+            if holder in moving:
+                reason += " (itself being renamed; resolve it first, then rerun)"
+        else:
+            continue
+        for r in group:
+            collisions.append({"path": r["source"], "target": r["target"], "reason": reason})
+            blocked.add(r["source"])
 
-    moves = {r["source"]: r["target"] for r in renames if r["target"] != r["source"]}
+    # Link repair. A link several notes could answer cannot be rewritten
+    # safely, and moving a note it may mean would break it, so every move
+    # implicated by an ambiguous link is blocked and the scan repeats.
     note_paths = set(all_notes)
-    stem_owners: dict[str, set[str]] = {}
-    for rel in [r for r in all_notes if r not in moves] + list(moves):
-        stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
-
-    contents: dict[str, str] = {}
-    link_updates: list[dict] = []
     ambiguous_links: list[dict] = []
-    for r in renames:
-        text = texts[r["source"]]
-        if r["fix_created"]:
-            text = _fix_created(text, r["created"], r["date"])
-        contents[r["source"]] = text
-    if moves:
-        resolve = _link_resolver(moves, stem_owners)
-        for rel in all_notes:
-            if rel in contents:
-                text = contents[rel]
-            else:
-                try:
-                    text = vault.resolve_path(rel).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-            new_text, count, amb = resolve(text, rel, note_paths)
-            new_text, markdown = _repair_markdown(new_text, rel, moves, note_paths)
-            count += markdown
-            ambiguous_links.extend({"path": rel, "link": item} for item in amb)
-            if count:
-                link_updates.append({
-                    "path": rel, "links": count,
-                    "rewrites": _link_diff(text, new_text),
-                })
-                contents[rel] = new_text
+    while True:
+        active = [r for r in renames if r["source"] not in blocked]
+        moves = {r["source"]: r["target"] for r in active if r["target"] != r["source"]}
+        contents: dict[str, str] = {}
+        for r in active:
+            text = texts[r["source"]]
+            if r["fix_created"]:
+                text = _fix_created(text, r["created"], r["date"])
+            contents[r["source"]] = text
+        link_updates: list[dict] = []
+        found: list[dict] = []
+        if moves:
+            stem_owners: dict[str, set[str]] = {}
+            for rel in [r for r in all_notes if r not in moves] + list(moves):
+                stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
+            resolve = _link_resolver(moves, stem_owners)
+            for rel in all_notes:
+                if rel in contents:
+                    text = contents[rel]
+                else:
+                    try:
+                        text = _read(vault, rel)
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                new_text, count, amb = resolve(text, rel, note_paths)
+                new_text, markdown = _repair_markdown(new_text, rel, moves, note_paths)
+                count += markdown
+                found.extend({"path": rel, "link": item} for item in amb)
+                if count:
+                    link_updates.append({
+                        "path": rel, "links": count,
+                        "rewrites": _link_diff(text, new_text),
+                    })
+                    contents[rel] = new_text
+        if not found:
+            break
+        implicated: dict[str, list[dict]] = {}
+        for item in found:
+            key = _noext(item["link"].strip()).lower().lstrip("/")
+            for source in moves:
+                if _matches_partial_path(source, key):
+                    implicated.setdefault(source, []).append(item)
+        for item in found:
+            if item not in ambiguous_links:
+                ambiguous_links.append(item)
+        if not implicated:
+            # Fail closed: an ambiguous link no move explains.
+            raise LexiconError(
+                "migration_conflicts",
+                "ambiguous link(s) could not be tied to a rename: "
+                + ", ".join(f"[[{a['link']}]] in {a['path']}" for a in found),
+            )
+        for source, links in implicated.items():
+            r = next(r for r in renames if r["source"] == source)
+            collisions.append({
+                "path": source, "target": r["target"],
+                "reason": "ambiguous link(s) "
+                + ", ".join(f"[[{a['link']}]] in {a['path']}" for a in links)
+                + " may mean this note; make the link a full path first",
+            })
+            blocked.add(source)
 
+    renames = [r for r in renames if r["source"] not in blocked]
     summary = {
         "scanned": len(ideas),
         "renamed": len(moves),
@@ -305,49 +366,62 @@ def _link_diff(old: str, new: str) -> list[str]:
     return [f"{a} -> {b}" for a, b in zip(before, after) if a != b]
 
 
-def apply(vault, zone: tzinfo | None = None, *, skip_review: bool = False) -> dict:
-    """Re-plan under the write lock and apply through one engine session."""
+def apply(
+    vault,
+    zone: tzinfo | None = None,
+    *,
+    skip_review: bool = False,
+    confirm: Iterable[str] = (),
+) -> dict:
+    """Re-plan under the vault write lock and write the files in place.
+
+    Filesystem only: no commit, sync or index hook runs here; the vault's
+    normal sync (timer or ``lexicon sync``) commits and pushes the result.
+    Notes flagged for review are never touched; without ``skip_review``
+    any flag refuses the whole apply.
+    """
     with vault_lock(vault):
-        result = plan(vault, zone)
-        flagged = (
-            len(result["collisions"])
-            + len(result["ambiguous_dates"])
-            + len(result["ambiguous_links"])
-        )
+        result = plan(vault, zone, confirm=confirm)
+        flagged = len(result["collisions"]) + len(result["ambiguous_dates"])
         if flagged and not skip_review:
             raise LexiconError(
                 "migration_conflicts",
-                f"{flagged} item(s) need review (collisions, ambiguous dates or "
-                "ambiguous links); "
-                "resolve them or rerun with --apply --skip-review to migrate the rest.",
+                f"{flagged} item(s) need review (collisions, ambiguous or uncertain "
+                "dates, ambiguous links); resolve them or rerun with --apply "
+                "--skip-review to migrate the rest.",
             )
+        result["applied"] = False
+        result["changed"] = []
         if not result["contents"]:
-            result["applied"] = False
-            result["sync"] = None
             return result
         moves = {r["source"]: r["target"] for r in result["renames"]
                  if r["target"] != r["source"]}
-        with write_session(vault, "repair idea filename dates") as session:
-            # Write every target and link repair first, then remove the old
-            # names; any failure restores the touched files.
-            backups: dict[str, bytes | None] = {}
-            try:
-                for rel, text in result["contents"].items():
-                    dest = moves.get(rel, rel)
-                    path = vault.resolve_path(dest)
-                    backups.setdefault(dest, path.read_bytes() if path.is_file() else None)
-                    session.write_text(dest, text)
-                for rel in moves:
-                    path = vault.resolve_path(rel)
-                    backups.setdefault(rel, path.read_bytes())
-                    session.delete(rel)
-            except BaseException:
-                _restore(vault, backups)
-                raise
-        assert session.result is not None
+        changed: list[str] = []
+        # Write every target and link repair first, then remove the old
+        # names; any failure restores the touched files.
+        backups: dict[str, bytes | None] = {}
+        try:
+            for rel, text in result["contents"].items():
+                dest = moves.get(rel, rel)
+                path = vault.resolve_path(dest)
+                if dest != rel and (path.exists() or path.is_symlink()):
+                    raise LexiconError(
+                        "migration_conflicts", f"rename target appeared: {dest}"
+                    )
+                backups.setdefault(dest, path.read_bytes() if path.is_file() else None)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(text.encode("utf-8"))
+                changed.append(dest)
+            for rel in moves:
+                path = vault.resolve_path(rel)
+                backups.setdefault(rel, path.read_bytes())
+                path.unlink()
+                changed.append(rel)
+        except BaseException:
+            _restore(vault, backups)
+            raise
         result["applied"] = True
-        result["sync"] = session.result["sync"]
-        result["index"] = session.result["index"]
+        result["changed"] = changed
         return result
 
 
@@ -355,7 +429,8 @@ def render(result: dict) -> str:
     applied = result.get("applied")
     lines = [
         "Idea filename date repair "
-        + ("(applied through the engine)" if applied else "(dry run; no changes written)"),
+        + ("(applied; files written under the vault lock)" if applied
+           else "(dry run; no changes written)"),
         f"timezone: {result['timezone']}",
     ]
     for r in result["renames"]:
@@ -381,10 +456,12 @@ def render(result: dict) -> str:
     s = result["summary"]
     lines.append("summary: " + " ".join(f"{k}={v}" for k, v in s.items()))
     if applied:
-        sync = result.get("sync") or {}
-        lines.append(f"sync: {sync.get('status')} commit={sync.get('commit')}")
+        lines.append(
+            f"changed {len(result.get('changed', []))} file(s); the normal vault sync "
+            "commits and pushes them (or run `lexicon sync`)."
+        )
     elif result["renames"]:
-        lines.append("Review the plan, then rerun with --apply to write it through the engine.")
+        lines.append("Review the plan, then rerun with --apply to write it.")
     else:
         lines.append("Nothing to migrate.")
     return "\n".join(lines)

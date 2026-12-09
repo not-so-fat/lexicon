@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the UTC capture day or a doubled date prefix: each note gets one
   prefix in the vault timezone from its `captured:`/`created:`
   metadata, vault-wide links are rewritten with aliases and heading or
-  block targets intact, and collisions or ambiguous dates are reported
-  for review instead of changed (NOT-793).
+  block targets intact, and collisions (including chained renames and
+  targets of ambiguous links) and ambiguous or uncertain dates are
+  reported for review instead of changed. A single UTC-day prefix is
+  renamed only after `--confirm-date`. `--apply` writes files under the
+  vault lock and leaves commit and push to the normal vault sync
+  (NOT-793).
 - `lexicon fetch fireflies --account <kite|personal> [--since DATE |
   --day DATE]` fetches on demand on a Mac or the VPS through the same
   window fetch, ID dedupe, and capture as `lexicon fireflies fetch-date`.
