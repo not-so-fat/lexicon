@@ -298,6 +298,7 @@ def _capture_fireflies(
     body: str,
     area: str | None,
     started_at: str | None,
+    incomplete: bool = False,
 ) -> dict:
     """Store a Fireflies transcript at its one canonical path.
 
@@ -308,6 +309,13 @@ def _capture_fireflies(
     second file. Otherwise the note is written as
     ``YYYY-MM-DD_<Title>_<ID>.md``. The scan and the write happen inside
     one serialized write session.
+
+    The one exception is a note marked ``incomplete: true`` (a sparse
+    capture): when a later fetch returns different content for the ID, the
+    note is rewritten in place at its existing path with the next
+    ``revision`` number, so grown content replaces the sparse copy without
+    a duplicate file. ``incomplete`` is dropped once the new capture is no
+    longer sparse.
     """
     filename = canonical_filename(created, title, stable_id)
     with write_session(vault, f"capture transcript fireflies {stable_id}") as session:
@@ -317,9 +325,31 @@ def _capture_fireflies(
         rel = f"{destination_dir}/{filename}"
         existing = scan_ids(vault, dir_rel, stable_id)
         hit = None
+        updated = False
+        revision = 1
         if existing:
             canonical = [item for item in existing if item["rel"] == rel]
             hit = canonical[0] if canonical else existing[-1]
+            if hit["incomplete"] and hit["content_sha256"] != content_sha256:
+                updated = True
+                revision = (hit["revision"] or 1) + 1
+                session.write_text(
+                    hit["rel"],
+                    render_note(
+                        kind="transcript",
+                        origin=FIREFLIES_ORIGIN,
+                        stable_id=stable_id,
+                        title=title,
+                        created=created,
+                        captured=captured,
+                        content_sha256=content_sha256,
+                        revision=revision,
+                        body=body,
+                        area=area,
+                        started_at=started_at,
+                        incomplete=incomplete,
+                    ),
+                )
         else:
             destination = vault.root / rel
             if destination.is_symlink() or destination.exists():
@@ -336,14 +366,20 @@ def _capture_fireflies(
                 body=body,
                 area=area,
                 started_at=started_at,
+                incomplete=incomplete,
             )
             session.write_text(rel, note)
     assert session.result is not None
+    if hit is not None and not updated:
+        revision = hit["revision"]
+        incomplete = hit["incomplete"]
     return {
         "ok": True,
         "path": hit["rel"] if hit is not None else rel,
         "created": hit is None,
-        "revision": hit["revision"] if hit is not None else 1,
+        "updated": updated,
+        "incomplete": incomplete,
+        "revision": revision,
         "revision_of": None,
         "origin": FIREFLIES_ORIGIN,
         "stable_id": stable_id,
@@ -533,6 +569,7 @@ def capture(
             content_sha256=content_sha256,
             body=body,
             area=final_area,
+            incomplete=parsed.incomplete,
         )
 
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:

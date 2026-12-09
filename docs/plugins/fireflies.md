@@ -111,6 +111,55 @@ vault write lock: if any note already holds the ID — frontmatter
 `YYYY-MM-DD_<title>_<id>.md`, or slash-nested name — capture returns that
 path and writes nothing, even when the title or body changed. Distinct IDs
 on the same day with the same title get separate files.
+The one exception is a note marked `incomplete: true` (see
+[Sparse transcripts](#sparse-transcripts)): a later capture with different
+content rewrites that note in place at its existing path with the next
+`revision`, so no duplicate file appears.
+
+## Sparse transcripts
+
+Fireflies sometimes returns a long meeting with almost no sentences (for
+example a 123-minute meeting holding one 5.5-second sentence) and no usable
+processing status. Fetch captures such a transcript but flags it instead
+of storing it silently.
+
+Rule: coverage = seconds covered by the union of sentence
+`start_time`–`end_time` intervals ÷ (reported `duration` minutes × 60).
+Fireflies reports `duration` in minutes and sentence times in seconds; the
+detail `duration` is used, falling back to the listing row. A transcript
+that passed the 5-minute listing filter is **sparse** when coverage is
+below **1%** (under 3 s of a 5-minute call, under 73.8 s of a 123-minute
+one). Ordinary speech covers well over half of a recording, so 1% trips
+only when transcription stopped or never finished. When the duration or
+every sentence timestamp is missing, coverage cannot be judged and the
+transcript is not flagged.
+
+For a sparse transcript:
+
+- stderr prints one line per Fireflies ID, with the meeting start in
+  Pacific time:
+
+  ```text
+  warning: Fireflies transcript 01M9CM6X5ZRCB64H0VNVXWDT6X looks incomplete: 1 sentence(s) cover 5.5s of 123 min (0.07% < 1%); meeting 'Nathan - Chi - Yijing' started 2026-12-08 21:25 PST; ...
+  ```
+
+- the `--emit-only` record carries `"incomplete": true`;
+- the capture output adds an `incomplete: true` line;
+- the note frontmatter carries the unquoted YAML boolean
+  `incomplete: true`. The file name is unchanged.
+
+Every later fetch of the ID repeats the warning while the note stays
+incomplete. When a later fetch returns different content, the note is
+rewritten in place (`updated <path>`, `revision: <n+1>`); `incomplete` is
+removed once the new content is no longer sparse. Complete notes are never
+rewritten.
+
+**Delivery contract for consumers (Agent Box delivery watch):** a Fireflies
+note whose frontmatter has `incomplete: true` is not delivered, even though
+its `stable_id` matches. Treat delivery as complete only when the note for
+the ID exists and has no `incomplete` key. Lexicon's own frontmatter parser
+reads the value as the string `"true"`; YAML parsers read the boolean
+`true`. Accept either.
 
 Set the vault timezone with a top-level IANA timezone name in `.lexicon.toml`:
 

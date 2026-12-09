@@ -293,4 +293,8 @@ Fireflies ID as `YYYY-MM-DD_<Title>_<FirefliesID>.md` under
 `--account` nor an `account` field goes to the default `personal`
 account), and a repeat with the same ID returns the existing note without
 a revision (see
-[Fireflies](plugins/fireflies.md#file-names)).
+[Fireflies](plugins/fireflies.md#file-names)). A transcript record may set
+the boolean `"incomplete": true`; the note then carries `incomplete: true`
+in frontmatter, and a later capture with different content rewrites that
+note in place as the next revision (see
+[Sparse transcripts](plugins/fireflies.md#sparse-transcripts)).

@@ -185,6 +185,7 @@ def scan_ids(vault, dir_rel: str, stable_id: str) -> list[dict]:
                 "revision": revision,
                 "sort_revision": revision_of(stem),
                 "content_sha256": front.get("content_sha256"),
+                "incomplete": front.get("incomplete") in (True, "true"),
             }
         )
     found.sort(key=lambda item: (item["sort_revision"], item["rel"]))
