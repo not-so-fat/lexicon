@@ -57,7 +57,7 @@ def register(subparsers) -> None:
     parser.add_argument(
         "--date",
         default=None,
-        help="Note date YYYY-MM-DD (meeting/idea/clipping; default: today UTC).",
+        help="Note date YYYY-MM-DD (meeting/idea/clipping; default: today in the vault timezone).",
     )
     parser.add_argument(
         "--redact", action="append", default=None, help="Extra redaction regex."

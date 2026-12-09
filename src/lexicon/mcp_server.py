@@ -277,7 +277,7 @@ TOOLS: list[dict] = [
                 "date": {
                     "type": "string",
                     "description": "Note date YYYY-MM-DD (meeting/idea/clipping; "
-                    "default: today UTC).",
+                    "default: today in the vault timezone).",
                 },
                 "redact": {
                     "anyOf": [
