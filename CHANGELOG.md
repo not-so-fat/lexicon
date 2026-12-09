@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lexicon ideas migrate-dates` previews (read-only) and, with `--apply`,
+  repairs idea filenames under every `Sources/Ideas/` area that carry
+  the UTC capture day or a doubled date prefix: each note gets one
+  prefix in the vault timezone from its `captured:`/`created:`
+  metadata, vault-wide links are rewritten with aliases and heading or
+  block targets intact, and collisions or ambiguous dates are reported
+  for review instead of changed (NOT-793).
 - `lexicon fetch fireflies --account <kite|personal> [--since DATE |
   --day DATE]` fetches on demand on a Mac or the VPS through the same
   window fetch, ID dedupe, and capture as `lexicon fireflies fetch-date`.
@@ -60,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`scripts/pipeline.py`), restructured
   (`src/hinotes_organizer/pipeline.py`), and installed console-script
   organizer entries; `export` and `capture-dir` are unchanged (NOT-742).
+
+### Fixed
+
+- Meeting, idea, and clipping captures without `--date` use the capture
+  day in the vault timezone instead of the UTC day, and a title that
+  starts with a date no longer repeats it in the filename (NOT-793).
 
 ## [0.3.3] - 2026-12-05
 

@@ -26,8 +26,8 @@ lexicon capture --kind clipping --input page.md --title "Cool tool" --area acme 
 | `--source` | no | clipping only | one-line string → `source:` frontmatter |
 | `--url` | no | clipping only | one-line string → `url:` frontmatter |
 | `--origin` | no | all three | slug `[A-Za-z0-9][A-Za-z0-9._-]*`, or omit |
-| `--date` | no | all three | `YYYY-MM-DD` (default: today UTC) |
-| `--id` | no | all three | filename stem override (default: `YYYY-MM-DD-<slug>`) |
+| `--date` | no | all three | `YYYY-MM-DD` (default: today in the vault `timezone`) |
+| `--id` | no | all three | filename stem override (default: `YYYY-MM-DD-<slug>`; a date already leading the title is not repeated) |
 | `--redact` | no | all three | repeatable extra redaction regex |
 | `--format` | no | all three | accepted, ignored for these kinds (`auto` default) |
 
@@ -217,6 +217,48 @@ Repeating unchanged content returns the existing path (`created: false`);
 changed content under the same title branches to a suffixed file and
 never overwrites. Captures run under the vault write lock and then
 commit and sync like every other engine write.
+
+`YYYY-MM-DD` is the `--date` value when given, otherwise the capture
+day in the vault `timezone` (`.lexicon.toml`, default `UTC`): with
+`timezone = "America/Los_Angeles"`, an idea captured at 6:31 PM on
+December 8 is `2026-12-08-<slug>.md` even though the UTC timestamp in
+`captured:` already reads December 9. A title that starts with a date
+(`2026-12-08 ARMS lab PRD v2`) still yields one prefix
+(`2026-12-08-arms-lab-prd-v2.md`), whatever date it names; the full
+title stays in `title:` and the heading.
+
+### Repairing idea filename dates
+
+Engines before NOT-793 named ideas from the UTC capture day and repeated
+a leading title date (`2026-12-09-2026-12-08-<slug>.md`). Preview the
+repair first; the dry run is read-only:
+
+```bash
+lexicon --root <vault> ideas migrate-dates
+```
+
+It scans every area under `Sources/Ideas/` recursively and lists each
+proposed rename with its evidence, every wikilink, embed and relative
+Markdown link it would rewrite (aliases, `#heading` and `#^block`
+targets kept), collisions, and ambiguous dates. The correct date comes
+from the note's `captured:` timestamp in the vault timezone when
+`created:` equals its UTC day (the old default), and from `created:`
+otherwise (an explicit `--date`). Singly prefixed notes are renamed only
+when the prefix is that UTC day and the local day differs; a `created:`
+holding the UTC day is corrected to the new date, and the body is kept
+byte for byte. Pass `--timezone <IANA zone>` to override the vault
+timezone.
+
+After reviewing the preview, apply it through the engine (one commit,
+normal sync, index):
+
+```bash
+lexicon --root <vault> ideas migrate-dates --apply
+```
+
+`--apply` refuses while collisions, ambiguous dates, or ambiguous links
+are listed; resolve them, or add `--skip-review` to apply the rest and
+leave those notes untouched. A second run reports `Nothing to migrate.`
 
 ## Chats and transcripts
 
