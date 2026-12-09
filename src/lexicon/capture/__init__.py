@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 
 from lexicon.capture import formats, meeting_archive
 from lexicon.capture.areas import validate_area
@@ -19,6 +19,7 @@ from lexicon.capture.sanitize import (
 )
 from lexicon.capture.store import (
     hash_simple_note,
+    local_date,
     note_dir,
     parse_frontmatter,
     quote,
@@ -26,7 +27,7 @@ from lexicon.capture.store import (
     render_note,
     render_simple_note,
     scan_simple_existing,
-    slugify_title,
+    simple_stem,
     unique_filename,
     validate_simple_frontmatter,
 )
@@ -103,10 +104,16 @@ def _one_line(value: str) -> str:
 
 
 def _resolve_simple_date(
-    kind: str, date: str | None, captured: str
+    kind: str, date: str | None, captured: str, zone: tzinfo = timezone.utc
 ) -> str:
+    """Explicit ``--date``, else the capture instant's date in ``zone``.
+
+    ``zone`` is the vault timezone, so an idea captured at 6:31 PM in
+    Los Angeles on December 8 is dated ``2026-12-08`` even though the UTC
+    timestamp already reads December 9.
+    """
     if date is None:
-        return captured[:10]
+        return local_date(captured, zone)
     candidate = date.strip()
     if not _DATE_RE.match(candidate):
         raise LexiconError(
@@ -183,7 +190,7 @@ def _capture_simple(
         raise LexiconError("invalid_record", f"{kind} input is empty")
 
     captured = now or _utc_now_iso()
-    final_date = _resolve_simple_date(kind, date, captured)
+    final_date = _resolve_simple_date(kind, date, captured, vault.config.timezone)
     content_sha256 = hash_simple_note(
         kind,
         final_title,
@@ -200,7 +207,7 @@ def _capture_simple(
         base = _safe_id(stem_input)
         stable_id = stem_input
     else:
-        base = f"{final_date}-{slugify_title(final_title)}"
+        base = simple_stem(final_date, final_title)
         stable_id = base
 
     dir_rel = note_dir(kind, final_area)

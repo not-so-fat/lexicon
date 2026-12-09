@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone, tzinfo
 
 from lexicon.capture.meeting_archive import retention_dirs
 from lexicon.errors import LexiconError
@@ -157,13 +158,84 @@ def render_chat_body(turns: list[tuple[str, str, str | None]]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
+SLUG_MAX = 60
+
+
+def _slug(title: str) -> str:
+    slug = re.sub(r"[^\w]+", "-", title.strip().lower(), flags=re.UNICODE)
+    return slug.strip("-_")
+
+
 def slugify_title(title: str) -> str:
     """Map a note title to a safe filename slug (unicode-aware)."""
-    slug = re.sub(r"[^\w]+", "-", title.strip().lower(), flags=re.UNICODE)
-    slug = slug.strip("-_")
+    slug = _slug(title)
     if not slug:
         return "note"
-    return slug[:60].strip("-_") or "note"
+    return slug[:SLUG_MAX].strip("-_") or "note"
+
+
+_LEADING_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-|$)")
+
+
+def is_valid_date(value: str) -> bool:
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def split_leading_dates(stem: str) -> tuple[list[str], str]:
+    """Split ``YYYY-MM-DD-`` prefixes (valid calendar dates only) off a stem.
+
+    ``"2026-12-09-2026-12-08-arms-lab"`` -> ``(["2026-12-09", "2026-12-08"],
+    "arms-lab")``. Invalid dates such as ``2026-13-40`` stay in the rest.
+    """
+    dates: list[str] = []
+    rest = stem
+    while True:
+        match = _LEADING_DATE_RE.match(rest)
+        if match is None or not is_valid_date(match.group(1)):
+            return dates, rest
+        dates.append(match.group(1))
+        rest = rest[match.end():]
+
+
+def simple_stem(date: str, title: str) -> str:
+    """Filename stem for a meeting, idea, or clipping: one date prefix.
+
+    A title that already starts with a date (``2026-12-08 ARMS lab``) would
+    otherwise produce ``<date>-2026-12-08-arms-lab``; leading title dates
+    are dropped from the slug so the stem carries exactly ``date``. The
+    full title is kept in the note's frontmatter and heading.
+    """
+    _, rest = split_leading_dates(_slug(title))
+    rest = rest[:SLUG_MAX].strip("-_")
+    return f"{date}-{rest}" if rest else date
+
+
+def parse_instant(value: object) -> datetime | None:
+    """Parse an ISO-8601 capture timestamp; naive values are UTC."""
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        instant = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant
+
+
+def local_date(captured: str, zone: tzinfo) -> str:
+    """Calendar date of a capture timestamp in ``zone`` (the vault timezone)."""
+    instant = parse_instant(captured)
+    if instant is None:
+        return captured[:10]
+    return instant.astimezone(zone).date().isoformat()
 
 
 def note_dir(kind: str, area: str) -> str:
