@@ -156,17 +156,21 @@ def is_credential_error(exc: BaseException) -> bool:
 def record(
     vault, account: str, state: dict, plan: dict | None, *,
     now: datetime, stats: dict | None = None, error: BaseException | None = None,
+    exit_code: int = 0,
 ) -> dict:
     """Persist the run's outcome; advance the checkpoint only on full success.
 
-    Success means no ``error`` and, in ``stats``, zero capture failures
-    and zero listed transcripts whose detail could not be fetched.
+    Success means no ``error``, a zero fetch ``exit_code`` (migration
+    conflicts and sync errors return nonzero) and, in ``stats``, zero
+    capture failures, zero listed transcripts whose detail could not be
+    fetched, and zero listed transcripts that had no sentences yet.
     Returns the account-specific outcome (also stored as ``last_outcome``).
     """
     stats = dict(stats or {})
     before = state.get("checkpoint")
-    failed_items = stats.get("capture_failures", 0) + stats.get("missing_details", 0)
-    ok = error is None and not failed_items
+    failed_items = (stats.get("capture_failures", 0) + stats.get("missing_details", 0)
+                    + stats.get("empty_transcripts", 0))
+    ok = error is None and not failed_items and exit_code == 0
     outcome: dict = {
         "account": account,
         "status": "ok" if ok else "failed",
@@ -182,7 +186,7 @@ def record(
         "error": None,
         **{key: stats[key] for key in (
             "listed", "chosen", "created", "updated", "exists",
-            "capture_failures", "missing_details",
+            "capture_failures", "missing_details", "empty_transcripts",
         ) if key in stats},
     }
     new = {**state, "version": STATE_VERSION, "account": account}
@@ -198,10 +202,16 @@ def record(
                 error.to_dict() if isinstance(error, LexiconError)
                 else {"code": type(error).__name__, "message": str(error)}
             )
-        else:
+        elif failed_items:
             outcome["error"] = {
                 "code": "capture_incomplete",
                 "message": f"{failed_items} listed transcript(s) were not captured",
+            }
+        else:
+            outcome["error"] = {
+                "code": "fetch_failed",
+                "message": f"fetch exited with status {exit_code} "
+                           "(migration conflict or sync error)",
             }
         credential = error is not None and is_credential_error(error)
         outcome["credential_error"] = credential

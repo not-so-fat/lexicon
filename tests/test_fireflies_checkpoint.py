@@ -64,7 +64,9 @@ class FakeFireflies:
     def __init__(self):
         self.meetings: dict[str, dict] = {}
         self.lists: list[dict] = []
-        self.fail: str | None = None  # "auth" | "server" | None
+        # "auth" | "server" (HTTP errors) | "gql_auth" | "gql_server" (HTTP 200
+        # with a GraphQL errors payload) | None
+        self.fail: str | None = None
         self.fail_detail: set[str] = set()
         self.missing: set[str] = set()  # listed, but the detail is null
 
@@ -88,6 +90,12 @@ class FakeFireflies:
             raise urllib.error.HTTPError(
                 ff.URL, 500, "Server Error", {}, io.BytesIO(b"oops")
             )
+        if self.fail == "gql_server":
+            return _Resp({"data": None, "errors": [
+                {"message": "Internal error", "extensions": {"code": "internal_server_error"}}]})
+        if self.fail == "gql_auth":
+            return _Resp({"data": None, "errors": [
+                {"message": "Invalid API key", "extensions": {"code": "invalid_api_key"}}]})
         assert request.get_header("Authorization") == f"Bearer {KEY}"
         body = json.loads(request.data.decode("utf-8"))
         variables = body.get("variables") or {}
@@ -102,8 +110,10 @@ class FakeFireflies:
         mid = variables["id"]
         if mid in self.fail_detail:
             raise urllib.error.HTTPError(ff.URL, 502, "Bad Gateway", {}, io.BytesIO(b""))
-        detail = None if mid in self.missing else self.meetings.get(mid)
-        return _Resp({"data": {"transcript": detail}})
+        if mid in self.missing:
+            return _Resp({"data": {"transcript": None}, "errors": [
+                {"message": "Transcript not found", "extensions": {"code": "object_not_found"}}]})
+        return _Resp({"data": {"transcript": self.meetings.get(mid)}})
 
 
 @pytest.fixture
@@ -278,6 +288,69 @@ def test_partial_capture_failure_is_visible_and_not_advanced(vault, api, clock, 
     out = capsys.readouterr().out
     assert "status=failed" in out and "missing_details=1" in out
     assert state(vault)["checkpoint"] == original
+
+
+def test_listed_transcript_without_sentences_keeps_checkpoint(vault, api, clock, capsys):
+    assert run(vault) == 0
+    original = state(vault)["checkpoint"]
+    first = clock["now"]
+    # Listed, but Fireflies has not produced sentences yet: not captured.
+    api.add("ff-pending", "Pending", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 1
+    out = capsys.readouterr().out
+    assert "status=failed" in out and "empty_transcripts=1" in out
+    saved = state(vault)
+    assert saved["checkpoint"] == original
+    assert saved["last_outcome"]["error"]["code"] == "capture_incomplete"
+    assert notes(vault) == []
+    # Days later (well past the 48 h overlap) the body arrives; the preserved
+    # checkpoint still covers it, so it is captured and only then advanced.
+    api.add("ff-pending", "Pending", iso(first + timedelta(hours=2)), lines=5)
+    clock["now"] = first + timedelta(days=5)
+    assert run(vault) == 0
+    assert [n for n in notes(vault) if "ff-pending" in n]
+    assert state(vault)["checkpoint"] == iso(clock["now"])
+
+
+def test_nonzero_fetch_exit_never_advances_checkpoint(vault, api, clock, monkeypatch, capsys):
+    assert run(vault) == 0
+    original = state(vault)["checkpoint"]
+    clock["now"] += timedelta(days=1)
+    api.add("ff-ok", "Fine", "2026-12-02T01:00:00Z")
+    real_apply = ff.fireflies_migrate.apply
+
+    def conflicted(*args, **kwargs):
+        result = real_apply(*args, **kwargs)
+        return {**result, "conflicts": [{"id": "ff-ok"}]}
+
+    monkeypatch.setattr(ff.fireflies_migrate, "apply", conflicted)
+    monkeypatch.setattr(ff.fireflies_migrate, "render", lambda result: "conflict")
+    capsys.readouterr()
+    assert main(["--json", "--root", str(vault), "fetch", "fireflies",
+                 "--account", ACCOUNT]) == 1
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert payload["outcome"]["status"] == "failed"
+    assert payload["outcome"]["error"]["code"] == "fetch_failed"
+    saved = state(vault)
+    assert saved["checkpoint"] == original
+    assert saved["last_outcome"]["status"] == "failed"
+    assert saved["last_outcome"]["advanced"] is False
+
+
+@pytest.mark.parametrize("mode, credential", [("gql_server", False), ("gql_auth", True)])
+def test_graphql_errors_with_http_200_keep_checkpoint(vault, api, clock, mode, credential):
+    assert run(vault) == 0
+    original = state(vault)["checkpoint"]
+    clock["now"] += timedelta(days=1)
+    api.fail = mode
+    assert run(vault) == 2
+    saved = state(vault)
+    assert saved["checkpoint"] == original
+    assert saved["last_outcome"]["status"] == "failed"
+    assert saved["last_outcome"]["error"]["code"] == "fireflies_api_error"
+    assert saved["credential_failure"] is credential
 
 
 # --- R5: credential-missing runs and recovery -------------------------------------

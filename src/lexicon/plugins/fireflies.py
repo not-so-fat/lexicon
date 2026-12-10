@@ -191,6 +191,22 @@ def _rate_limited(error: object) -> bool:
     )
 
 
+_NOT_FOUND_CODES = {"object_not_found", "not_found"}
+_CREDENTIAL_CODES = {
+    "invalid_api_key", "unauthenticated", "unauthorized", "forbidden",
+    "auth_failed", "authentication_failed",
+}
+
+
+def _error_code(error: object) -> str:
+    if not isinstance(error, dict):
+        return ""
+    extensions = error.get("extensions")
+    code = extensions.get("code") if isinstance(extensions, dict) else None
+    code = code or error.get("code") or ""
+    return code.lower() if isinstance(code, str) else ""
+
+
 def run_query(
     query: str, config: dict, variables: dict | None = None,
     timeout: int = GRAPHQL_TIMEOUT,
@@ -257,6 +273,18 @@ def _query_once(query: str, config: dict, variables: dict | None, timeout: int) 
             "fireflies_rate_limited",
             f"Fireflies rate limit for {config['name']} (too_many_requests).",
         )
+    if errors:
+        # Fireflies reports most failures (bad key, server errors) as HTTP 200
+        # with an ``errors`` payload. Only "not found" is a normal answer (the
+        # detail stays null); anything else must fail loudly so an empty
+        # listing can never advance the scheduled checkpoint.
+        items = errors if isinstance(errors, list) else [errors]
+        codes = [_error_code(item) for item in items]
+        if not all(code in _NOT_FOUND_CODES for code in codes):
+            credential = any(code in _CREDENTIAL_CODES for code in codes)
+            raise _api_error(
+                401 if credential else status, "GraphQL error", errors, config["name"]
+            )
     return body.get("data") or {}
 
 
@@ -571,13 +599,15 @@ def fetch_window_command(
     ``lexicon fetch fireflies``: list, dedupe by Fireflies ID, fetch each
     detail, and capture through the engine (canonical name, ID dedupe).
     Listing and detail errors propagate. ``stats`` (optional) receives
-    ``listed``, ``chosen``, ``missing_details`` and the capture counts, so
+    ``listed``, ``chosen``, ``missing_details``, ``empty_transcripts``
+    (listed but no sentences yet, so not captured) and the capture counts, so
     the scheduled fetch can tell whether the whole scan was captured.
     """
     stats = stats if stats is not None else {}
     transcripts = list_between(start, end, config)
     chosen, ignored_short = dedup_transcripts(transcripts)
-    stats.update(listed=len(transcripts), chosen=len(chosen), missing_details=0)
+    stats.update(listed=len(transcripts), chosen=len(chosen), missing_details=0,
+                 empty_transcripts=0)
     records: list[dict] = []
     skipped_empty = 0
     for target in chosen:
@@ -595,6 +625,7 @@ def fetch_window_command(
         )
         if record is None:
             skipped_empty += 1
+            stats["empty_transcripts"] = skipped_empty
             continue
         records.append(record)
     if ignored_short:

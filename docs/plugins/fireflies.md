@@ -72,11 +72,14 @@ ${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/<account>.json
   transcripts that Fireflies finishes processing late are listed again.
   The previous UTC midnight no longer decides what a scheduled run covers.
 - The checkpoint advances to the scan's end **only** when listing and the
-  capture of every listed transcript both succeed. An API error, a missing
-  or rejected key, a capture error, or a listed transcript whose detail
-  cannot be fetched leaves it unchanged; the run exits non-zero.
+  capture of every listed transcript both succeed. An API error (including
+  a GraphQL `errors` payload returned with HTTP 200), a missing or rejected
+  key, a capture error, a listed transcript whose detail cannot be fetched
+  or that has no sentences yet, or a non-zero fetch result (migration
+  conflict or sync error) leaves it unchanged; the run exits non-zero.
 - **Backfill** runs on first enablement (no checkpoint yet) and on the
-  first run after a credential failure (missing key, or HTTP 401/403). It
+  first run after a credential failure (missing key, HTTP 401/403, or a
+  GraphQL authentication error). It
   starts at now minus the backfill bound, 60 days by default, or at the
   older checkpoint minus the overlap if that reaches further back, so the
   bound never truncates catch-up. Set the bound with `--backfill-days N` or
@@ -94,7 +97,7 @@ ${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/<account>.json
 Every scheduled run prints one account-level summary line, for example:
 
 ```text
-scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
+scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 empty_transcripts=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
 ```
 
 **Outcome contract for the Agent Box bridge and watch:** the checkpoint

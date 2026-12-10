@@ -154,7 +154,9 @@ def _scheduled(args, config: dict, vault, days: int) -> tuple[dict, int]:
     except LexiconError as exc:
         checkpoint.record(vault, account, state, plan, now=now, stats=stats, error=exc)
         raise
-    outcome = checkpoint.record(vault, account, state, plan, now=now, stats=stats)
+    outcome = checkpoint.record(
+        vault, account, state, plan, now=now, stats=stats, exit_code=code
+    )
     if outcome["status"] != "ok":
         code = code or 1
     return {
@@ -186,7 +188,7 @@ def format_outcome(outcome: dict) -> str:
         parts.append(f"reason={outcome['reason']}")
     parts += [f"from={outcome['from']}", f"to={outcome['to']}"]
     for key in ("listed", "created", "updated", "exists", "capture_failures",
-                "missing_details"):
+                "missing_details", "empty_transcripts"):
         if key in outcome:
             parts.append(f"{key}={outcome[key]}")
     parts.append(
