@@ -123,8 +123,13 @@ def render_note(
     area: str | None = None,
     previous: str | None = None,
     started_at: str | None = None,
+    incomplete: bool = False,
 ) -> str:
-    """Render a capture note. All frontmatter strings are double-quoted."""
+    """Render a capture note. All frontmatter strings are double-quoted.
+
+    ``incomplete: true`` (an unquoted YAML boolean) marks a transcript the
+    source reported as materially sparse; complete notes omit the key.
+    """
     lines = ["---"]
     lines.append(f"kind: {quote(kind)}")
     lines.append(f"origin: {quote(origin)}")
@@ -140,6 +145,8 @@ def render_note(
     lines.append(f"revision: {revision}")
     if previous is not None:
         lines.append(f"previous: {quote(previous)}")
+    if incomplete:
+        lines.append("incomplete: true")
     lines.append("---")
     lines.append("")
     text = "\n".join(lines) + "\n" + body

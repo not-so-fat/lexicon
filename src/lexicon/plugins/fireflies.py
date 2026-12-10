@@ -32,6 +32,11 @@ Fetch rules:
   * Meetings under 5 minutes are skipped.
   * ``fetch-date`` and ``lexicon fetch fireflies`` share one window fetch,
     so both store the same meeting at the same canonical path.
+  * Sparse transcripts are captured but flagged: when the sentence
+    timestamps cover less than ``SPARSE_COVERAGE_THRESHOLD`` (1%) of the
+    reported meeting length, the record carries ``"incomplete": true``, the
+    note frontmatter gets ``incomplete: true``, and stderr prints one
+    ``warning: Fireflies transcript <ID> looks incomplete ...`` line.
 
 Each transcript becomes one record::
 
@@ -57,6 +62,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from lexicon.capture import capture as engine_capture
 from lexicon.capture import fireflies_migrate
@@ -69,6 +75,18 @@ URL = "https://api.fireflies.ai/graphql"
 ORIGIN = "fireflies"
 MIN_DURATION_MIN = 5
 GRAPHQL_TIMEOUT = 30
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+# Sparse-transcript rule (NOT-796). Units: Fireflies reports ``duration`` in
+# minutes and sentence ``start_time``/``end_time`` in seconds from the start
+# of the recording. Coverage = seconds covered by the union of sentence
+# intervals / (reported duration minutes * 60). A meeting that passed the
+# 5-minute listing filter but whose sentences cover under 1% of it (under
+# 3 s of a 5-minute call, under 74 s of a 123-minute one) is not a quiet
+# meeting: normal speech covers well over half of the recording, so 1%
+# only trips when transcription stopped or never finished. The 123-minute
+# meeting with one 5.5 s sentence that motivated this rule covers 0.07%.
+SPARSE_COVERAGE_THRESHOLD = 0.01
 
 
 def plugin_env_path() -> str:
@@ -274,10 +292,87 @@ def dedup_transcripts(
     return chosen, ignored
 
 
-def build_record(
-    detail: dict, area: str, account: str = "personal"
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def transcript_coverage(
+    detail: dict, listed_duration: object = None
 ) -> dict | None:
-    """Build a transcript capture record from a full transcript object."""
+    """Share of the reported meeting length covered by sentence timestamps.
+
+    Returns ``{"duration_min", "covered_sec", "coverage", "sentences",
+    "sparse"}`` or ``None`` when coverage cannot be judged: no positive
+    duration (detail first, then the listing row), or no sentence carries
+    usable ``start_time``/``end_time`` seconds. Overlapping sentence
+    intervals count once.
+    """
+    duration_min = _number(detail.get("duration"))
+    if duration_min is None or duration_min <= 0:
+        duration_min = _number(listed_duration)
+    if duration_min is None or duration_min <= 0:
+        return None
+    sentences = detail.get("sentences") or []
+    intervals = []
+    for sentence in sentences:
+        start = _number(sentence.get("start_time"))
+        end = _number(sentence.get("end_time"))
+        if start is None or end is None or end < start:
+            continue
+        intervals.append((start, end))
+    if not intervals:
+        return None
+    covered = 0.0
+    cursor = None
+    for start, end in sorted(intervals):
+        if cursor is not None and start < cursor:
+            start = cursor
+        if end > start:
+            covered += end - start
+        cursor = end if cursor is None else max(cursor, end)
+    coverage = covered / (duration_min * 60)
+    return {
+        "duration_min": duration_min,
+        "covered_sec": covered,
+        "coverage": coverage,
+        "sentences": len(sentences),
+        "sparse": coverage < SPARSE_COVERAGE_THRESHOLD,
+    }
+
+
+def pacific_label(ms: object) -> str:
+    """Human-facing meeting start in PT, e.g. ``2026-12-08 21:25 PST``."""
+    value = _number(ms)
+    if value is None:
+        return "unknown start"
+    start = datetime.fromtimestamp(value / 1000, tz=timezone.utc).astimezone(PACIFIC)
+    return start.strftime("%Y-%m-%d %H:%M %Z")
+
+
+def sparse_warning(detail: dict, stats: dict) -> str:
+    """One stderr line naming the transcript ID, PT start, and coverage."""
+    return (
+        f"warning: Fireflies transcript {detail.get('id')} looks incomplete: "
+        f"{stats['sentences']} sentence(s) cover {stats['covered_sec']:.1f}s of "
+        f"{stats['duration_min']:g} min ({stats['coverage']:.2%} < "
+        f"{SPARSE_COVERAGE_THRESHOLD:.0%}); meeting {detail.get('title')!r} "
+        f"started {pacific_label(detail.get('date'))}; captured with "
+        "incomplete: true and will update in place when a later fetch "
+        "returns more content."
+    )
+
+
+def build_record(
+    detail: dict, area: str, account: str = "personal",
+    listed_duration: object = None,
+) -> dict | None:
+    """Build a transcript capture record from a full transcript object.
+
+    A materially sparse transcript (see ``transcript_coverage``) gets
+    ``"incomplete": true``; the caller prints ``sparse_warning``.
+    """
     sentences = detail.get("sentences") or []
     lines = [
         f"{s.get('speaker_name', '')}: {s.get('text', '')}" for s in sentences
@@ -299,6 +394,10 @@ def build_record(
     }
     if area:
         record["area"] = area
+    stats = transcript_coverage(detail, listed_duration)
+    if stats is not None and stats["sparse"]:
+        record["incomplete"] = True
+        print(sparse_warning(detail, stats), file=sys.stderr)
     return record
 
 
@@ -307,8 +406,8 @@ def fetch_detail(meeting_id: str, config: dict) -> dict | None:
     query = """
     query GetTranscript($id: String!) {
       transcript(id: $id) {
-        id, title, date, participants, transcript_url
-        sentences { speaker_name, text }
+        id, title, date, duration, participants, transcript_url
+        sentences { speaker_name, text, start_time, end_time }
       }
     }
     """
@@ -465,7 +564,10 @@ def fetch_window_command(
                 file=sys.stderr,
             )
             continue
-        record = build_record(detail, config["area"], config["name"])
+        record = build_record(
+            detail, config["area"], config["name"],
+            listed_duration=target.get("duration"),
+        )
         if record is None:
             skipped_empty += 1
             continue

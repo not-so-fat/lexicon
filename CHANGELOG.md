@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fireflies fetch flags materially sparse transcripts (sentence timestamps
+  covering under 1% of the reported meeting length) instead of capturing
+  them silently: stderr warns with the transcript ID and the Pacific start
+  time, and the note frontmatter gets `incomplete: true` for delivery
+  watchers. A later fetch with more content updates the incomplete note in
+  place as the next revision without a duplicate file.
+
 - `lexicon ideas migrate-dates` previews (read-only) and, with `--apply`,
   repairs idea filenames under every `Sources/Ideas/` area that carry
   the UTC capture day or a doubled date prefix: each note gets one

@@ -96,7 +96,9 @@ def run(args) -> tuple[dict, int]:
 
 
 def render(result: dict) -> str:
-    state = "created" if result["created"] else "exists"
+    state = "created" if result["created"] else (
+        "updated" if result.get("updated") else "exists"
+    )
     lines = [
         f"{state} {result['path']}",
         f"origin: {result.get('origin') or '-'}",
@@ -106,4 +108,6 @@ def render(result: dict) -> str:
     ]
     if result.get("revision_of"):
         lines.append(f"revision_of: {result['revision_of']}")
+    if result.get("incomplete"):
+        lines.append("incomplete: true")
     return "\n".join(lines)

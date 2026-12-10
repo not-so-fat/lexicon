@@ -39,6 +39,7 @@ class ParsedTranscript:
     origin: str | None = None
     account: str | None = None
     timestamp: str | None = None
+    incomplete: bool = False
 
 
 def _invalid(message: str) -> LexiconError:
@@ -162,6 +163,9 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         raise _invalid(f"record field 'account' is invalid: {raw_account!r}")
     else:
         account = raw_account
+    incomplete = data.get("incomplete", False)
+    if not isinstance(incomplete, bool):
+        raise _invalid("record field 'incomplete' must be a boolean")
     return ParsedTranscript(
         body=body,
         stable_id=stable_id,
@@ -171,6 +175,7 @@ def parse_record(raw: str, expected_kind: str) -> ParsedChat | ParsedTranscript:
         origin=record_origin,
         account=account,
         timestamp=data.get("timestamp") if created else None,
+        incomplete=incomplete,
     )
 
 
