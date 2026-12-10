@@ -6,7 +6,9 @@ and the fetch/dedupe rules; the engine owns paths, validation, dedupe of
 stored notes, and indexing.
 
 Usage:
-  lexicon fetch fireflies --account ACCOUNT [--since DATE | --day DATE] [--emit-only]
+  lexicon fetch fireflies --account ACCOUNT [--since DATE | --day DATE]
+      [--backfill-days N] [--emit-only]
+  lexicon fireflies status --account ACCOUNT
   lexicon fireflies fetch-date YYYY-MM-DD --account ACCOUNT [--emit-only]
   lexicon fireflies fetch ID --account ACCOUNT [--emit-only]
   lexicon fireflies migrate [--account ACCOUNT] [--apply]
@@ -32,6 +34,11 @@ Fetch rules:
   * Meetings under 5 minutes are skipped.
   * ``fetch-date`` and ``lexicon fetch fireflies`` share one window fetch,
     so both store the same meeting at the same canonical path.
+  * Without ``--since``/``--day``, ``lexicon fetch fireflies`` is the
+    scheduled scan: it starts from the account's stored checkpoint (with
+    overlap), backfills on first enablement and credential recovery, and
+    advances the checkpoint only when the whole scan was captured (see
+    ``lexicon.plugins.fireflies_checkpoint``).
   * Sparse transcripts are captured but flagged: when the sentence
     timestamps cover less than ``SPARSE_COVERAGE_THRESHOLD`` (1%) of the
     reported meeting length, the record carries ``"incomplete": true``, the
@@ -152,7 +159,9 @@ def _api_error(status: int, reason: str, detail: object, account: str) -> Lexico
         message += (
             f" Check that FIREFLIES_API_KEY_{account} is correct and not expired."
         )
-    return LexiconError("fireflies_api_error", message)
+    error = LexiconError("fireflies_api_error", message)
+    error.status = status  # 401/403 mark a credential failure (checkpoint)
+    return error
 
 
 def _error_body(raw: bytes) -> object:
@@ -459,15 +468,6 @@ def since_window(
     return start, end
 
 
-def default_window(now: datetime | None = None) -> tuple[datetime, datetime]:
-    """Default fetch window: the previous UTC day 00:00 through now."""
-    end = now or datetime.now(timezone.utc)
-    start = (end - timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    return start, end
-
-
 def list_between(start: datetime, end: datetime, config: dict) -> list[dict]:
     """List transcript summaries in a UTC window (paginated past the 50-row cap)."""
     query = """
@@ -504,8 +504,7 @@ def list_for_date(date_str: str, config: dict) -> list[dict]:
     return list_between(*day_window(date_str), config)
 
 
-def capture_record(record: dict, vault: Vault) -> tuple[bool, str]:
-    """Capture one record through the engine (in-process). Returns (ok, output)."""
+def _capture_one(record: dict, vault: Vault) -> tuple[dict | None, str]:
     try:
         result = engine_capture(
             vault,
@@ -515,27 +514,46 @@ def capture_record(record: dict, vault: Vault) -> tuple[bool, str]:
             fmt="record",
         )
     except LexiconError as exc:
-        return False, f"error [{exc.code}]: {exc.message}"
-    return True, capture_cmd.render(result)
+        return None, f"error [{exc.code}]: {exc.message}"
+    return result, capture_cmd.render(result)
+
+
+def capture_record(record: dict, vault: Vault) -> tuple[bool, str]:
+    """Capture one record through the engine (in-process). Returns (ok, output)."""
+    result, output = _capture_one(record, vault)
+    return result is not None, output
 
 
 def emit_or_capture(
-    records: list[dict], *, emit_only: bool, vault: Vault | None
+    records: list[dict], *, emit_only: bool, vault: Vault | None,
+    stats: dict | None = None,
 ) -> int:
-    """Print records as JSON Lines, or capture each through the engine."""
+    """Print records as JSON Lines, or capture each through the engine.
+
+    ``stats`` (optional) receives ``created``/``updated``/``exists`` and
+    ``capture_failures`` counts.
+    """
+    stats = stats if stats is not None else {}
     if emit_only:
         for record in records:
             print(json.dumps(record))
         return 0
     assert vault is not None
-    failures = 0
+    for key in ("created", "updated", "exists", "capture_failures"):
+        stats.setdefault(key, 0)
     for record in records:
-        ok, output = capture_record(record, vault)
+        result, output = _capture_one(record, vault)
         if output:
             print(output)
-        if not ok:
-            failures += 1
-    return 1 if failures else 0
+        if result is None:
+            stats["capture_failures"] += 1
+        elif result["created"]:
+            stats["created"] += 1
+        elif result.get("updated"):
+            stats["updated"] += 1
+        else:
+            stats["exists"] += 1
+    return 1 if stats["capture_failures"] else 0
 
 
 def fetch_window_command(
@@ -545,20 +563,27 @@ def fetch_window_command(
     *,
     emit_only: bool,
     vault: Vault | None,
+    stats: dict | None = None,
 ) -> int:
     """Fetch every transcript in a UTC window and emit or capture records.
 
     The single fetch path behind ``lexicon fireflies fetch-date`` and
     ``lexicon fetch fireflies``: list, dedupe by Fireflies ID, fetch each
     detail, and capture through the engine (canonical name, ID dedupe).
+    Listing and detail errors propagate. ``stats`` (optional) receives
+    ``listed``, ``chosen``, ``missing_details`` and the capture counts, so
+    the scheduled fetch can tell whether the whole scan was captured.
     """
+    stats = stats if stats is not None else {}
     transcripts = list_between(start, end, config)
     chosen, ignored_short = dedup_transcripts(transcripts)
+    stats.update(listed=len(transcripts), chosen=len(chosen), missing_details=0)
     records: list[dict] = []
     skipped_empty = 0
     for target in chosen:
         detail = fetch_detail(target["id"], config)
         if detail is None:
+            stats["missing_details"] += 1
             print(
                 f"warning: transcript {target['id']} not found; skipping",
                 file=sys.stderr,
@@ -583,7 +608,7 @@ def fetch_window_command(
             f"Skipped {skipped_empty} transcript(s) with no sentences.",
             file=sys.stderr,
         )
-    code = emit_or_capture(records, emit_only=emit_only, vault=vault)
+    code = emit_or_capture(records, emit_only=emit_only, vault=vault, stats=stats)
     if code or emit_only:
         return code
     result = fireflies_migrate.apply(vault, archive_only=True, skip_conflicts=True)

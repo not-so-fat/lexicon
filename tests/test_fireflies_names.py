@@ -123,8 +123,9 @@ def test_legacy_frontmatter_id_dedupes_under_any_name(vault):
     path = vault / KITE / "Whatever name.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        '---\nstable_id: "ff-front"\ntitle: "X"\n---\n\nbody\n', encoding="utf-8"
+        '---\nstable_id: "ff-front"\ntitle: "X"\n---\n\nOwner: hello.\n', encoding="utf-8"
     )
+    # Same-length body: identity dedupe, no revision (a longer body revises).
     result = _cap(vault, _record("ff-front", "X"))
     assert result["created"] is False
     assert result["path"] == f"{KITE}/Whatever name.md"

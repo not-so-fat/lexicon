@@ -1,17 +1,20 @@
-"""``lexicon fetch <source>``: on-demand fetch through the scheduled path.
+"""``lexicon fetch <source>``: on-demand and scheduled fetch.
 
 ``lexicon fetch fireflies --account <kite|personal> [--since DATE | --day DATE]``
 runs the same window fetch, Fireflies-ID dedupe, and canonical capture as
-the scheduled ``lexicon fireflies fetch-date`` job, on a Mac or the VPS.
+``lexicon fireflies fetch-date``, on a Mac or the VPS. Without a window it
+is the scheduled scan: it resumes from the account's stored checkpoint
+(see ``lexicon.plugins.fireflies_checkpoint``).
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import timezone
+from datetime import datetime, timezone
 
 from lexicon.capture.formats import ACCOUNT_RE
 from lexicon.plugins import fireflies as plugin
+from lexicon.plugins import fireflies_checkpoint as checkpoint
 from lexicon.errors import LexiconError
 from lexicon.vault import resolve_root
 
@@ -26,10 +29,25 @@ credentials:
   AREA_<account>               optional default area hint.
 
 window:
-  default       previous UTC day 00:00 through now
+  default       scheduled scan: from the account's last fully successful
+                scan (minus 48 h overlap) through now; the checkpoint
+                advances only when listing and capture both succeed
   --day DATE    that calendar day in the vault timezone (UTC by default)
   --since DATE  DATE 00:00 UTC through now
+
+backfill:
+  The scheduled scan backfills on first enablement (no checkpoint) and on
+  the first run after a credential failure: from now minus
+  --backfill-days (default 60, or FIREFLIES_BACKFILL_DAYS), or from the
+  older checkpoint if that reaches further back. --day and --since never
+  read or move the checkpoint. Inspect it with
+  `lexicon fireflies status --account ACCOUNT`.
 """
+
+
+def _now() -> datetime:
+    """Scan clock (tests pin it)."""
+    return datetime.now(timezone.utc)
 
 
 def _account(value: str) -> str:
@@ -71,6 +89,10 @@ def register(subparsers) -> None:
         "--day", metavar="DATE", help="Fetch one day in the vault timezone (YYYY-MM-DD)."
     )
     ff.add_argument(
+        "--backfill-days", type=int, metavar="N", default=None,
+        help="Scheduled scan backfill bound in days (default 60).",
+    )
+    ff.add_argument(
         "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
     )
     ff.set_defaults(func=run_fireflies)
@@ -79,21 +101,32 @@ def register(subparsers) -> None:
 def run_fireflies(args) -> tuple[dict, int]:
     plugin.load_plugin_env()
     config = plugin.get_config(args.account)
-    plugin.validate_config(config, args.account)
+    scheduled = not args.day and not args.since
+    if not scheduled and args.backfill_days is not None:
+        raise LexiconError(
+            "invalid_params", "--backfill-days only applies to the scheduled scan "
+            "(no --day/--since)"
+        )
+    days = checkpoint.backfill_days(args.backfill_days) if scheduled else None
     vault = None
-    if args.day or not args.emit_only:
-        try:
-            vault = resolve_root(explicit=args.root)
-        except LexiconError as exc:
-            if not (args.emit_only and args.root is None and exc.code == "root_not_found"):
-                raise
+    try:
+        vault = resolve_root(explicit=args.root)
+    except LexiconError as exc:
+        if not (args.emit_only and args.root is None and exc.code == "root_not_found"):
+            raise
+    if scheduled and not args.emit_only:
+        return _scheduled(args, config, vault, days)
+    plugin.validate_config(config, args.account)
     if args.day:
         zone = vault.config.timezone if vault is not None else timezone.utc
         start, end = plugin.day_window(args.day, zone)
     elif args.since:
         start, end = plugin.since_window(args.since)
     else:
-        start, end = plugin.default_window()
+        # --emit-only preview of the scheduled window; never moves the checkpoint.
+        state = checkpoint.load(vault, config["name"]) if vault is not None else {}
+        plan = checkpoint.plan_scan(state, _now(), days=days)
+        start, end = plan["start"], plan["end"]
     code = plugin.fetch_window_command(
         start, end, config, emit_only=args.emit_only, vault=vault
     )
@@ -106,6 +139,60 @@ def run_fireflies(args) -> tuple[dict, int]:
     }, code
 
 
+def _scheduled(args, config: dict, vault, days: int) -> tuple[dict, int]:
+    """Checkpointed scan: record every outcome, advance only on full success."""
+    account = config["name"]
+    state = checkpoint.load(vault, account)
+    now = _now()
+    plan = checkpoint.plan_scan(state, now, days=days)
+    stats: dict = {}
+    try:
+        plugin.validate_config(config, args.account)
+        code = plugin.fetch_window_command(
+            plan["start"], plan["end"], config, emit_only=False, vault=vault, stats=stats
+        )
+    except LexiconError as exc:
+        checkpoint.record(vault, account, state, plan, now=now, stats=stats, error=exc)
+        raise
+    outcome = checkpoint.record(vault, account, state, plan, now=now, stats=stats)
+    if outcome["status"] != "ok":
+        code = code or 1
+    return {
+        "ok": code == 0,
+        "command": "fetch fireflies",
+        "account": account,
+        "from": outcome["from"],
+        "to": outcome["to"],
+        "outcome": outcome,
+    }, code
+
+
 def render(result: dict) -> str:
-    # Per-note outcomes print incrementally while the fetch runs.
-    return ""
+    # Per-note outcomes print incrementally while the fetch runs; the
+    # scheduled scan adds one account-level summary line.
+    outcome = result.get("outcome")
+    if not outcome:
+        return ""
+    return format_outcome(outcome)
+
+
+def format_outcome(outcome: dict) -> str:
+    parts = [
+        f"scan: account={outcome['account']}",
+        f"status={outcome['status']}",
+        f"mode={outcome['mode']}",
+    ]
+    if outcome.get("reason"):
+        parts.append(f"reason={outcome['reason']}")
+    parts += [f"from={outcome['from']}", f"to={outcome['to']}"]
+    for key in ("listed", "created", "updated", "exists", "capture_failures",
+                "missing_details"):
+        if key in outcome:
+            parts.append(f"{key}={outcome[key]}")
+    parts.append(
+        f"checkpoint={outcome['checkpoint_after']}"
+        + (" (advanced)" if outcome["advanced"] else " (unchanged)")
+    )
+    if outcome.get("error"):
+        parts.append(f"error={outcome['error']['code']}")
+    return " ".join(parts)
