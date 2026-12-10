@@ -345,6 +345,35 @@ def test_nonzero_fetch_exit_never_advances_checkpoint(vault, api, clock, monkeyp
     assert saved["last_outcome"]["advanced"] is False
 
 
+@pytest.mark.parametrize("sync_status", ["conflict", "error"])
+def test_capture_sync_failure_keeps_checkpoint(vault, api, clock, monkeypatch, sync_status):
+    assert run(vault) == 0
+    original = state(vault)["checkpoint"]
+    first = clock["now"]
+    api.add("ff-sync", "Pending sync", iso(first + timedelta(hours=2)))
+    clock["now"] = first + timedelta(days=1)
+    real_capture = ff._capture_one
+
+    def capture_with_sync_error(record, target_vault):
+        result, output = real_capture(record, target_vault)
+        assert result is not None
+        return {**result, "sync": {"status": sync_status}}, output
+
+    monkeypatch.setattr(ff, "_capture_one", capture_with_sync_error)
+    assert run(vault) == 1
+    saved = state(vault)
+    assert saved["checkpoint"] == original
+    assert saved["last_outcome"]["status"] == "failed"
+    assert saved["last_outcome"]["capture_failures"] == 1
+    assert saved["last_outcome"]["advanced"] is False
+    assert len(notes(vault)) == 1
+
+    monkeypatch.setattr(ff, "_capture_one", real_capture)
+    assert run(vault) == 0
+    assert state(vault)["checkpoint"] == iso(clock["now"])
+    assert len(notes(vault)) == 1
+
+
 @pytest.mark.parametrize("mode, credential", [("gql_server", False), ("gql_auth", True)])
 def test_graphql_errors_with_http_200_keep_checkpoint(vault, api, clock, mode, credential):
     assert run(vault) == 0

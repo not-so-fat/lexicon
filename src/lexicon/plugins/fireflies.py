@@ -587,7 +587,10 @@ def emit_or_capture(
             print(output)
         if result is None:
             stats["capture_failures"] += 1
-        elif result["created"]:
+            continue
+        if (result.get("sync") or {}).get("status") in ("conflict", "error"):
+            stats["capture_failures"] += 1
+        if result["created"]:
             stats["created"] += 1
         elif result.get("updated"):
             stats["updated"] += 1
