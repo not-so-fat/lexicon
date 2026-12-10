@@ -100,6 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.3.5] - 2026-12-10
+
+Flag sparse Fireflies transcripts and add per-account Fireflies checkpoint, backfill, and in-place revisions
+
+- f2ff252 NOT-798: Fireflies fetch: per-account checkpoint, backfill, and in-place revisions (#49)
+- 4c9ab34 NOT-796: Flag sparse Fireflies transcripts with incomplete: true (#48)
+
 ## [0.3.4] - 2026-12-09
 
 Fix idea filenames using UTC dates and duplicate date prefixes
