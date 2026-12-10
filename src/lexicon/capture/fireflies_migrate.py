@@ -719,6 +719,35 @@ def repair_links(
     return _link_resolver(moves, stem_owners)(text)
 
 
+def link_repairs(vault, moves: dict[str, str]) -> tuple[dict[str, str], list[dict]]:
+    """Repaired text of every vault note linking to a moved file.
+
+    Returns ``({rel: new_text}, ambiguous)``: wikilinks, embeds, and
+    vault-local Markdown links resolving to a key of ``moves`` are
+    rewritten to its value; ``ambiguous`` lists ``{"path", "link"}`` for
+    bare links that several notes could answer (left unchanged).
+    """
+    all_notes = _vault_notes(vault)
+    note_paths = set(all_notes)
+    stem_owners: dict[str, set[str]] = {}
+    for rel in [r for r in all_notes if r not in moves] + list(moves):
+        stem_owners.setdefault(Path(rel).stem.lower(), set()).add(rel)
+    wikilinks = _link_resolver(moves, stem_owners)
+    repaired: dict[str, str] = {}
+    ambiguous: list[dict] = []
+    for rel in all_notes:
+        try:
+            text = vault.resolve_path(rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text, count, amb = wikilinks(text, rel, note_paths)
+        new_text, markdown_count = _repair_markdown(new_text, rel, moves, note_paths)
+        ambiguous.extend({"path": rel, "link": item} for item in amb)
+        if count + markdown_count:
+            repaired[rel] = new_text
+    return repaired, ambiguous
+
+
 def _link_resolver(moves, stem_owners):
     by_path = {_noext(old).lower(): new for old, new in moves.items()}
     by_stem: dict[str, list[str]] = {}

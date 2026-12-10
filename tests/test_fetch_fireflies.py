@@ -100,7 +100,8 @@ def test_help_documents_account_window_and_credentials(capsys):
     out = capsys.readouterr().out
     for needle in ("--account {kite,personal}", "--since DATE", "--day DATE",
                    "FIREFLIES_API_KEY_kite", "FIREFLIES_API_KEY_personal",
-                   "previous UTC day 00:00 through now",
+                   "last fully successful scan", "--backfill-days N",
+                   "default 60",
                    "No organizer email is required"):
         assert needle in " ".join(out.split()) or needle in out
 
@@ -161,16 +162,12 @@ def test_since_and_default_windows_use_same_key(vault, capsys, api):
     assert main(["--root", str(vault), "fetch", "fireflies",
                  "--account", "kite"]) == 0
     default = api[0]["list"]
-    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
-    assert default["fromDate"] == f"{yesterday}T00:00:00.000Z"
+    # NOT-798: no checkpoint yet, so the scheduled scan backfills 60 days
+    # instead of starting at the previous UTC midnight.
+    start = datetime.strptime(default["fromDate"], "%Y-%m-%dT%H:%M:%S.%fZ")
+    end = datetime.strptime(default["toDate"], "%Y-%m-%dT%H:%M:%S.%fZ")
+    assert end - start == timedelta(days=60)
     assert {c["account"] for c in api} == {"kite"}
-
-
-def test_default_window_function():
-    now = datetime(2026, 3, 10, 7, 30, tzinfo=timezone.utc)
-    start, end = ff.default_window(now)
-    assert start == datetime(2026, 3, 9, tzinfo=timezone.utc)
-    assert end == now
 
 
 def test_since_and_day_are_exclusive(capsys):
@@ -224,7 +221,9 @@ def test_day_uses_vault_timezone_across_dst(vault, api, day, start, end):
 def test_lookup_meeting_starts_requests_dates_only(monkeypatch):
     monkeypatch.setenv("FIREFLIES_API_KEY_kite", KEYS["kite"])
 
-    def run_query(query, config, variables):
+    def run_query(query, config, variables, allow_not_found=False):
+        # ID lookups may treat "not found" as an absent date; listings may not.
+        assert allow_not_found is True
         assert "sentences" not in query
         assert "id0: transcript(id: $id0) { date }" in query
         assert config["api_key"] == KEYS["kite"]

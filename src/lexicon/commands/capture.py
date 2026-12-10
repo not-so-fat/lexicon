@@ -108,6 +108,10 @@ def render(result: dict) -> str:
     ]
     if result.get("revision_of"):
         lines.append(f"revision_of: {result['revision_of']}")
+    if result.get("moved_from"):
+        lines.append(f"moved_from: {result['moved_from']}")
+    for link_rel in result.get("link_files") or []:
+        lines.append(f"links: {link_rel}")
     if result.get("incomplete"):
         lines.append("incomplete: true")
     return "\n".join(lines)

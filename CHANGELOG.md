@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Scheduled `lexicon fetch fireflies --account <account>` (no `--since` or
+  `--day`) scans from a per-account checkpoint kept under
+  `${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/`, with a
+  48-hour overlap, instead of the previous UTC midnight. The checkpoint
+  advances only after listing and capture of the whole scan succeed, so
+  missed timer days, credential outages, and restarts leave no gap. First
+  enablement and credential recovery backfill 60 days (`--backfill-days`,
+  `FIREFLIES_BACKFILL_DAYS`), or from an older checkpoint if that reaches
+  further back. `lexicon fireflies status --account <account>` (and
+  `--json`) reports the checkpoint and the last account-specific outcome
+  for the Agent Box bridge and watch (NOT-798).
+- A Fireflies capture that returns a longer, changed body for an existing
+  ID updates the note as the next revision. It uses the Pacific
+  meeting-date name, moves a UTC-dated copy and repairs links to it, and
+  keeps extra frontmatter. Repeating the same input is a no-op (NOT-798).
 - Fireflies fetch flags materially sparse transcripts (sentence timestamps
   covering under 1% of the reported meeting length) instead of capturing
   them silently: stderr warns with the transcript ID and the Pacific start

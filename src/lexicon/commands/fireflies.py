@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from lexicon.capture import fireflies_migrate as migrate
 from lexicon.plugins import fireflies as plugin
+from lexicon.plugins import fireflies_checkpoint as checkpoint
 from lexicon.vault import resolve_root
 
 
@@ -27,6 +28,18 @@ def register(subparsers) -> None:
         "--emit-only", action="store_true", help="Print JSON Lines, do not capture."
     )
     fetch_p.set_defaults(func=run_fetch)
+    status_p = nested.add_parser(
+        "status",
+        help="Show an account's scheduled-scan checkpoint and last outcome.",
+        description=(
+            "Print the per-account checkpoint of the scheduled "
+            "`lexicon fetch fireflies` scan and its last outcome (status, "
+            "mode, window, counts, error). Read-only; --json returns the "
+            "stored state for the Agent Box bridge and watch."
+        ),
+    )
+    status_p.add_argument("--account", required=True, help="Credential suffix.")
+    status_p.set_defaults(func=run_status)
     mig_p = nested.add_parser(
         "migrate",
         help="Preview or apply meeting archiving and Fireflies name repair.",
@@ -82,6 +95,28 @@ def run_fetch(args) -> tuple[dict, int]:
     return {"ok": code == 0, "command": "fetch"}, code
 
 
+def run_status(args) -> tuple[dict, int]:
+    from lexicon.capture.formats import ACCOUNT_RE
+    from lexicon.errors import LexiconError
+
+    account = args.account.lower()
+    if not ACCOUNT_RE.fullmatch(account):
+        raise LexiconError("invalid_account", f"invalid account: {args.account!r}")
+    vault = resolve_root(explicit=args.root)
+    state = checkpoint.load(vault, account)
+    return {
+        "ok": True,
+        "command": "status",
+        "account": account,
+        "state_path": str(checkpoint.state_path(vault, account)),
+        "checkpoint": state.get("checkpoint"),
+        "credential_failure": bool(state.get("credential_failure")),
+        "consecutive_failures": int(state.get("consecutive_failures") or 0),
+        "last_success_at": state.get("last_success_at"),
+        "last_outcome": state.get("last_outcome"),
+    }, 0
+
+
 def run_migrate(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
     lookup_dates = None
@@ -107,6 +142,19 @@ def run_migrate(args) -> tuple[dict, int]:
 def render(result: dict) -> str:
     if result.get("command") == "migrate":
         return result.get("text", "")
+    if result.get("command") == "status":
+        from lexicon.commands.fetch import format_outcome
+
+        lines = [
+            f"account: {result['account']}",
+            f"checkpoint: {result['checkpoint'] or '- (none; next scan backfills)'}",
+            f"credential_failure: {str(result['credential_failure']).lower()}",
+            f"consecutive_failures: {result['consecutive_failures']}",
+            f"state: {result['state_path']}",
+        ]
+        if result["last_outcome"]:
+            lines.append("last " + format_outcome(result["last_outcome"]))
+        return "\n".join(lines)
     # Records and per-note outcomes are printed incrementally while the
     # fetch runs; nothing remains to render.
     return ""

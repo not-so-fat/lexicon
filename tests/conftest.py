@@ -29,6 +29,12 @@ def open_vault(vault: Path) -> Vault:
 
 
 @pytest.fixture(autouse=True)
+def isolated_state(tmp_path_factory, monkeypatch):
+    """Keep scheduled-fetch checkpoints out of the real ``~/.local/state``."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture(autouse=True)
 def archive_clock(monkeypatch):
     """Keep historical fixtures in the active window unless testing retention."""
     from datetime import date

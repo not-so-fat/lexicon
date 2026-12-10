@@ -310,14 +310,23 @@ def _capture_fireflies(
     ``YYYY-MM-DD_<Title>_<ID>.md``. The scan and the write happen inside
     one serialized write session.
 
-    The one exception is a note marked ``incomplete: true`` (a sparse
-    capture): when a later fetch returns different content for the ID, the
-    note is rewritten in place at its existing path with the next
-    ``revision`` number, so grown content replaces the sparse copy without
-    a duplicate file. ``incomplete`` is dropped once the new capture is no
-    longer sparse.
+    Two cases revise the existing note instead (NOT-796, NOT-798): the
+    note is marked ``incomplete: true`` (a sparse capture) and the new
+    content differs, or the new body is longer than the stored one (more
+    non-blank lines, or as many lines and more characters) and differs —
+    Fireflies keeps adding sentences after the first fetch. The note is
+    rewritten as the next ``revision`` with no duplicate file; identical
+    content and shorter bodies never revise. The revision is named from
+    the meeting's Pacific start date and current title: when that path
+    differs from the stored one, the note moves there and vault links to
+    the old path are repaired in the same write session. If a link to the
+    old path is ambiguous, or the new path is taken, the note is revised
+    in place at its existing path instead. ``incomplete`` is dropped once
+    the new capture is no longer sparse.
     """
     filename = canonical_filename(created, title, stable_id)
+    moved_from = None
+    link_files: list[str] = []
     with write_session(vault, f"capture transcript fireflies {stable_id}") as session:
         if vault.resolve_path(dir_rel) != vault.root.resolve() / dir_rel:
             raise LexiconError("invalid_account", f"Fireflies account is redirected: {dir_rel}")
@@ -330,26 +339,40 @@ def _capture_fireflies(
         if existing:
             canonical = [item for item in existing if item["rel"] == rel]
             hit = canonical[0] if canonical else existing[-1]
-            if hit["incomplete"] and hit["content_sha256"] != content_sha256:
+            old_text = _read_note(vault, hit["rel"])
+            if hit["content_sha256"] != content_sha256 and (
+                hit["incomplete"] or _grew(body, old_text)
+            ):
                 updated = True
                 revision = (hit["revision"] or 1) + 1
-                session.write_text(
-                    hit["rel"],
-                    render_note(
-                        kind="transcript",
-                        origin=FIREFLIES_ORIGIN,
-                        stable_id=stable_id,
-                        title=title,
-                        created=created,
-                        captured=captured,
-                        content_sha256=content_sha256,
-                        revision=revision,
-                        body=body,
-                        area=area,
-                        started_at=started_at,
-                        incomplete=incomplete,
-                    ),
+                note = render_note(
+                    kind="transcript",
+                    origin=FIREFLIES_ORIGIN,
+                    stable_id=stable_id,
+                    title=title,
+                    created=created,
+                    captured=captured,
+                    content_sha256=content_sha256,
+                    revision=revision,
+                    body=body,
+                    area=area,
+                    started_at=started_at,
+                    incomplete=incomplete,
                 )
+                note = _carry_front(note, old_text)
+                target = hit["rel"]
+                if hit["rel"] != rel:
+                    repairs = _move_repairs(vault, hit["rel"], rel)
+                    if repairs is not None:
+                        target = rel
+                        moved_from = hit["rel"]
+                        for link_rel, text in repairs.items():
+                            session.write_text(link_rel, text)
+                            link_files.append(link_rel)
+                session.write_text(target, note)
+                if moved_from is not None:
+                    session.delete(moved_from)
+                    hit = {**hit, "rel": target}
         else:
             destination = vault.root / rel
             if destination.is_symlink() or destination.exists():
@@ -381,12 +404,78 @@ def _capture_fireflies(
         "incomplete": incomplete,
         "revision": revision,
         "revision_of": None,
+        "moved_from": moved_from,
+        "link_files": link_files,
         "origin": FIREFLIES_ORIGIN,
         "stable_id": stable_id,
         "content_sha256": content_sha256,
         "sync": session.result["sync"],
         "index": session.result["index"],
     }
+
+
+#: Frontmatter keys a Fireflies revision always recomputes; a stale value
+#: (a legacy UTC ``date``, an old ``incomplete`` flag) is never carried over.
+_RECOMPUTED_KEYS = {
+    "kind", "origin", "stable_id", "fireflies_id", "area", "title", "created",
+    "date", "meeting_date", "started_at", "captured", "content_sha256",
+    "revision", "previous", "incomplete",
+}
+
+
+def _read_note(vault: Vault, rel: str) -> str:
+    try:
+        return vault.resolve_path(rel).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _content_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def _grew(new_body: str, old_text: str) -> bool:
+    """True when ``new_body`` is longer than the stored note's body."""
+    from lexicon.capture.fireflies_migrate import _split_front
+
+    old_body = _split_front(old_text)[1]
+    new_lines, old_lines = _content_lines(new_body), _content_lines(old_body)
+    if len(new_lines) != len(old_lines):
+        return len(new_lines) > len(old_lines)
+    return len("".join(new_lines)) > len("".join(old_lines))
+
+
+def _carry_front(note: str, old_text: str) -> str:
+    """Keep frontmatter only the old copy carries (``participants`` …)."""
+    from lexicon.capture.fireflies_migrate import _front_entries, _split_front
+
+    old_front = _split_front(old_text)[0]
+    extra = "".join(
+        raw for key, raw in _front_entries(old_front)
+        if key and key not in _RECOMPUTED_KEYS
+    )
+    if not extra:
+        return note
+    front, body = _split_front(note)
+    return front[: -len("---\n")] + extra + "---\n" + body
+
+
+def _move_repairs(vault: Vault, old_rel: str, new_rel: str) -> dict[str, str] | None:
+    """Repaired link texts for moving ``old_rel``; ``None`` keeps the path.
+
+    The move is refused (``None``) when the target already exists or a
+    link may mean another note, so a revision never breaks a link.
+    """
+    from lexicon.capture.fireflies_migrate import link_repairs
+
+    target = vault.root / new_rel
+    if target.is_symlink() or target.exists():
+        return None
+    repairs, ambiguous = link_repairs(vault, {old_rel: new_rel})
+    if ambiguous:
+        return None
+    repairs.pop(old_rel, None)
+    return repairs
 
 
 def capture(
