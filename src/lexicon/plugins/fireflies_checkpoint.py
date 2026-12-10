@@ -127,11 +127,11 @@ def plan_scan(
     """Window and mode for a scheduled scan ending at ``now``."""
     checkpoint = _parse(state.get("checkpoint"))
     bound = now - timedelta(days=days)
-    if checkpoint is None:
-        mode, reason, start = "backfill", "first_enablement", bound
-    elif state.get("credential_failure"):
+    if state.get("credential_failure"):
         mode, reason = "backfill", "credential_recovery"
-        start = min(bound, checkpoint - overlap)
+        start = min(bound, checkpoint - overlap) if checkpoint is not None else bound
+    elif checkpoint is None:
+        mode, reason, start = "backfill", "first_enablement", bound
     else:
         mode, reason, start = "incremental", None, checkpoint - overlap
     return {

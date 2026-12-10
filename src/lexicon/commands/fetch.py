@@ -10,6 +10,7 @@ is the scheduled scan: it resumes from the account's stored checkpoint
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import datetime, timezone
 
 from lexicon.capture.formats import ACCOUNT_RE
@@ -152,21 +153,27 @@ def _scheduled(args, config: dict, vault, days: int) -> tuple[dict, int]:
             plan["start"], plan["end"], config, emit_only=False, vault=vault, stats=stats
         )
     except LexiconError as exc:
-        checkpoint.record(vault, account, state, plan, now=now, stats=stats, error=exc)
-        raise
-    outcome = checkpoint.record(
-        vault, account, state, plan, now=now, stats=stats, exit_code=code
-    )
-    if outcome["status"] != "ok":
-        code = code or 1
-    return {
+        code = 2
+        outcome = checkpoint.record(vault, account, state, plan, now=now, stats=stats, error=exc)
+        if not args.json:
+            print(f"error [{exc.code}]: {exc.message}", file=sys.stderr)
+    else:
+        outcome = checkpoint.record(
+            vault, account, state, plan, now=now, stats=stats, exit_code=code
+        )
+        if outcome["status"] != "ok":
+            code = code or 1
+    result = {
         "ok": code == 0,
         "command": "fetch fireflies",
         "account": account,
         "from": outcome["from"],
         "to": outcome["to"],
         "outcome": outcome,
-    }, code
+    }
+    if outcome["error"]:
+        result["error"] = outcome["error"]
+    return result, code
 
 
 def render(result: dict) -> str:

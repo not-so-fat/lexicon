@@ -642,6 +642,39 @@ def test_scheduled_json_result_carries_outcome(vault, api, clock, capsys):
     assert payload["outcome"]["checkpoint_after"] == iso(clock["now"])
 
 
+@pytest.mark.parametrize("failure, error_code", [
+    ("missing", "missing_config"), ("api", "fireflies_api_error"),
+])
+def test_scheduled_failure_reports_account_outcome(vault, api, clock, capsys, monkeypatch, failure, error_code):
+    if failure == "missing":
+        monkeypatch.delenv(f"FIREFLIES_API_KEY_{ACCOUNT}")
+    else:
+        api.fail = "auth"
+    assert main(["--root", str(vault), "--json", "fetch", "fireflies", "--account", ACCOUNT]) == 2
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert captured.err == ""
+    assert payload["ok"] is False
+    assert payload["account"] == ACCOUNT
+    assert payload["error"]["code"] == error_code
+    assert payload["outcome"] == state(vault)["last_outcome"]
+    assert payload["outcome"]["status"] == "failed"
+    assert payload["outcome"]["checkpoint_after"] is None
+
+    assert run(vault) == 2
+    captured = capsys.readouterr()
+    assert f"scan: account={ACCOUNT} status=failed" in captured.out
+    assert f"error={error_code}" in captured.out
+    assert f"error [{error_code}]" in captured.err
+
+    monkeypatch.setenv(f"FIREFLIES_API_KEY_{ACCOUNT}", KEY)
+    api.fail = None
+    assert run(vault) == 0
+    outcome = state(vault)["last_outcome"]
+    assert outcome["reason"] == "credential_recovery"
+    assert outcome["from"] == iso(clock["now"] - timedelta(days=60))
+
+
 def test_corrupt_checkpoint_fails_loudly(vault, api, clock):
     path = checkpoint.state_path(Vault(vault), ACCOUNT)
     path.parent.mkdir(parents=True)
