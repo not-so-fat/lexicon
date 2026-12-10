@@ -32,7 +32,7 @@ AREA_personal=personal            # optional default area hint
 
 On the VPS, inject `FIREFLIES_API_KEY_kite` or `FIREFLIES_API_KEY_personal`
 into the job environment; the same key serves `--day`, `--since`, and
-the default window. Paste the key itself — a leading `Bearer ` is
+the scheduled scan. Paste the key itself — a leading `Bearer ` is
 tolerated and dropped. No organizer email is needed: `EMAIL_<account>`
 is neither required nor read. Add more accounts with another suffix
 (e.g. `_acme` with `AREA_acme=...`). `PROJECT_<account>` still works as a
@@ -51,9 +51,68 @@ lexicon fetch fireflies --account kite --since 2026-03-01
 
 Fetch window (`--since` and `--day` are mutually exclusive):
 
-- default — the previous UTC day from 00:00 through now;
+- default — the **scheduled scan**: from the account's checkpoint (see
+  below) through now;
 - `--day DATE` — midnight through the end of that day in the vault timezone, including daylight saving transitions;
 - `--since DATE` — DATE 00:00 through now.
+
+### Scheduled scan and checkpoint
+
+`lexicon fetch fireflies --account <account>` without `--since` or `--day`
+is what the timer and the Agent Box bridge run. It keeps one checkpoint per
+vault and account, outside the vault, so it survives restarts:
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/<account>.json
+```
+
+- The **checkpoint** is the end of the last fully successful scan. Each run
+  scans from the checkpoint minus a 48-hour overlap through now, so a
+  missed timer day, an outage, or a restart never leaves a gap, and
+  transcripts that Fireflies finishes processing late are listed again.
+  The previous UTC midnight no longer decides what a scheduled run covers.
+- The checkpoint advances to the scan's end **only** when listing and the
+  capture of every listed transcript both succeed. An API error, a missing
+  or rejected key, a capture error, or a listed transcript whose detail
+  cannot be fetched leaves it unchanged; the run exits non-zero.
+- **Backfill** runs on first enablement (no checkpoint yet) and on the
+  first run after a credential failure (missing key, or HTTP 401/403). It
+  starts at now minus the backfill bound, 60 days by default, or at the
+  older checkpoint minus the overlap if that reaches further back, so the
+  bound never truncates catch-up. Set the bound with `--backfill-days N` or
+  `FIREFLIES_BACKFILL_DAYS`:
+
+  ```bash
+  lexicon fetch fireflies --account personal --backfill-days 14
+  ```
+
+- `--day`, `--since`, and `--emit-only` never move the checkpoint
+  (`--emit-only` without a window previews the scheduled window).
+- An unreadable checkpoint file stops the run with `checkpoint_corrupt`;
+  delete the file to backfill again.
+
+Every scheduled run prints one account-level summary line, for example:
+
+```text
+scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
+```
+
+**Outcome contract for the Agent Box bridge and watch:** the checkpoint
+file stores the latest run's `last_outcome` (`status` `ok`/`failed`,
+`mode` `incremental`/`backfill`, `reason` `first_enablement`/
+`credential_recovery`, `from`, `to`, `checkpoint_before`,
+`checkpoint_after`, `advanced`, `credential_error`, `error`, and counts),
+plus `checkpoint`, `credential_failure`, and `consecutive_failures`. Read
+it with:
+
+```bash
+lexicon fireflies status --account personal
+lexicon --json fireflies status --account personal
+```
+
+`lexicon --json fetch fireflies --account <account>` also returns the
+run's `outcome`. A failed run exits non-zero (2 for configuration and API
+errors, 1 when some listed transcript was not captured).
 
 The scheduled per-date fetch and single-transcript fetch stay available:
 
@@ -109,12 +168,33 @@ Capture dedupes by Fireflies ID within the account folder, under the
 vault write lock: if any note already holds the ID — frontmatter
 `stable_id`, or a bare `<id>.md`, `<id>.r<n>.md`, legacy
 `YYYY-MM-DD_<title>_<id>.md`, or slash-nested name — capture returns that
-path and writes nothing, even when the title or body changed. Distinct IDs
-on the same day with the same title get separate files.
-The one exception is a note marked `incomplete: true` (see
-[Sparse transcripts](#sparse-transcripts)): a later capture with different
-content rewrites that note in place at its existing path with the next
-`revision`, so no duplicate file appears.
+path and writes nothing when the body is unchanged, shorter, or only the
+title changed. Distinct IDs on the same day with the same title get
+separate files. Two cases revise the existing note instead, with no
+duplicate file: a note marked `incomplete: true` (see
+[Sparse transcripts](#sparse-transcripts)) that receives different
+content, and a note whose body grew (see
+[Grown transcripts](#grown-transcripts)).
+
+## Grown transcripts
+
+Fireflies keeps adding sentences after the first fetch (one meeting grew
+from 706 stored lines to 1,020). When a capture of an existing ID brings a
+changed body that is longer — more non-blank lines, or as many lines and
+more characters — the note is rewritten as the next `revision` (`updated
+<path>`, `revision: <n+1>`):
+
+- it is named from the meeting start date in Pacific time and the current
+  title. If that differs from the stored path (for example a copy an older
+  engine named by its UTC date), the note moves to the new path, the old
+  file is removed, and vault wikilinks, embeds, and relative Markdown links
+  to it are repaired in the same write (`moved_from: <old path>`,
+  `links: <note>`). If a bare link could mean another note, or the new path
+  is taken, the note is revised at its existing path instead;
+- frontmatter only the old copy carried (`participants`, …) is kept;
+  `created`, `started_at`, `revision`, and the hash are recomputed;
+- repeating the same input is a no-op: no duplicate and no further
+  revision. A shorter body never replaces a longer one.
 
 ## Sparse transcripts
 
@@ -151,8 +231,9 @@ For a sparse transcript:
 Every later fetch of the ID repeats the warning while the note stays
 incomplete. When a later fetch returns different content, the note is
 rewritten in place (`updated <path>`, `revision: <n+1>`); `incomplete` is
-removed once the new content is no longer sparse. Complete notes are never
-rewritten.
+removed once the new content is no longer sparse. A complete note is
+rewritten only when its body grows (see
+[Grown transcripts](#grown-transcripts)).
 
 **Delivery contract for consumers (Agent Box delivery watch):** a Fireflies
 note whose frontmatter has `incomplete: true` is not delivered, even though
@@ -277,7 +358,8 @@ final `sync: <status> commit=<sha>` line; `--json` returns the same plan
 
 Vault-writing `lexicon fetch fireflies` and `lexicon fireflies fetch-date`
 age existing notes after a successful fetch, even with no new records.
-The agent-box timer can keep its existing command. Capture uses the same
+The agent-box timer can keep its existing command; without `--since` it
+now runs the checkpointed scheduled scan. Capture uses the same
 cutoff for backfills, and dedupe includes archived notes.
 
 The cutoff is the current Pacific date minus two calendar months, clamped
