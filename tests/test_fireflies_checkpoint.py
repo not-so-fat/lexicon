@@ -69,6 +69,7 @@ class FakeFireflies:
         self.fail: str | None = None
         self.fail_detail: set[str] = set()
         self.missing: set[str] = set()  # listed, but the detail is null
+        self.list_error_code = "object_not_found"  # for fail="gql_list_not_found"
 
     def add(self, mid: str, title: str, start: str, lines: int = 3, prefix: str = "Line"):
         self.meetings[mid] = {
@@ -101,6 +102,11 @@ class FakeFireflies:
         variables = body.get("variables") or {}
         if "transcripts(" in body["query"]:
             self.lists.append(variables)
+            if self.fail == "gql_list_not_found":
+                # HTTP 200 whose listing carries a "not found" GraphQL error:
+                # the interval was never listed and must not count as empty.
+                return _Resp({"data": None, "errors": [
+                    {"message": "Not found", "extensions": {"code": self.list_error_code}}]})
             lo, hi = ms(variables["fromDate"]), ms(variables["toDate"])
             rows = [
                 {k: m[k] for k in ("id", "title", "date", "duration", "transcript_url")}
@@ -351,6 +357,57 @@ def test_graphql_errors_with_http_200_keep_checkpoint(vault, api, clock, mode, c
     assert saved["last_outcome"]["status"] == "failed"
     assert saved["last_outcome"]["error"]["code"] == "fireflies_api_error"
     assert saved["credential_failure"] is credential
+
+
+@pytest.mark.parametrize("code", ["object_not_found", "not_found"])
+def test_listing_not_found_graphql_error_keeps_checkpoint(vault, api, clock, capsys, code):
+    """A not-found error is only benign for a transcript-ID lookup.
+
+    On a scheduled scan's listing it means the interval was never listed, so
+    the run fails and the stored checkpoint stays put until a later scan
+    actually lists the interval.
+    """
+    assert run(vault) == 0
+    original = state(vault)["checkpoint"]
+    first = clock["now"]
+    api.add("ff-hidden", "Hidden", iso(first + timedelta(hours=3)))
+    clock["now"] = first + timedelta(days=1)
+    api.fail, api.list_error_code = "gql_list_not_found", code
+    api.lists.clear()
+    capsys.readouterr()
+    assert run(vault) == 2
+    assert api.lists, "the scheduled scan must have attempted the listing"
+    saved = state(vault)
+    assert saved["checkpoint"] == original
+    assert saved["last_outcome"]["status"] == "failed"
+    assert saved["last_outcome"]["advanced"] is False
+    assert saved["last_outcome"]["error"]["code"] == "fireflies_api_error"
+    assert notes(vault) == []
+    # Next scan lists successfully from the preserved checkpoint.
+    api.fail = None
+    clock["now"] = first + timedelta(days=2)
+    api.lists.clear()
+    assert run(vault) == 0
+    assert api.lists[0]["fromDate"] == iso(utc(original) - timedelta(hours=48))
+    assert notes(vault) == [
+        f"{(first + timedelta(hours=3)).astimezone(ff.PACIFIC).date()}_Hidden_ff-hidden.md"]
+    assert state(vault)["checkpoint"] == iso(clock["now"])
+
+
+def test_not_found_is_tolerated_only_for_detail_lookups(api):
+    config = ff.get_config(ACCOUNT)
+    query = "query GetTranscripts { transcripts(limit: 1) { id } }"
+    api.fail = "gql_list_not_found"
+    with pytest.raises(ff.LexiconError) as excinfo:
+        ff.run_query(query, config, {"fromDate": iso(utc("2026-12-01T00:00:00Z")),
+                                     "toDate": iso(utc("2026-12-02T00:00:00Z")),
+                                     "limit": 50, "skip": 0})
+    assert excinfo.value.code == "fireflies_api_error"
+    with pytest.raises(ff.LexiconError):
+        ff.list_between(utc("2026-12-01T00:00:00Z"), utc("2026-12-02T00:00:00Z"), config)
+    api.fail = None
+    api.missing = {"ff-gone"}
+    assert ff.fetch_detail("ff-gone", config) is None
 
 
 # --- R5: credential-missing runs and recovery -------------------------------------

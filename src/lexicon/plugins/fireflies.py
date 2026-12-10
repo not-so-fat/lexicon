@@ -209,20 +209,28 @@ def _error_code(error: object) -> str:
 
 def run_query(
     query: str, config: dict, variables: dict | None = None,
-    timeout: int = GRAPHQL_TIMEOUT,
+    timeout: int = GRAPHQL_TIMEOUT, allow_not_found: bool = False,
 ) -> dict:
-    """Retry throttled requests before exposing a visible CLI failure."""
+    """Retry throttled requests before exposing a visible CLI failure.
+
+    ``allow_not_found`` is only for lookups of specific transcript IDs, where a
+    "not found" error means that detail is absent. Listings keep the default,
+    so every GraphQL ``errors`` payload fails and cannot advance a checkpoint.
+    """
     for delay in (5, 10, 20, 40):
         try:
-            return _query_once(query, config, variables, timeout)
+            return _query_once(query, config, variables, timeout, allow_not_found)
         except LexiconError as exc:
             if exc.code != "fireflies_rate_limited":
                 raise
             time.sleep(delay)
-    return _query_once(query, config, variables, timeout)
+    return _query_once(query, config, variables, timeout, allow_not_found)
 
 
-def _query_once(query: str, config: dict, variables: dict | None, timeout: int) -> dict:
+def _query_once(
+    query: str, config: dict, variables: dict | None, timeout: int,
+    allow_not_found: bool = False,
+) -> dict:
     if not config["api_key"]:
         validate_config(config, config["name"])
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
@@ -275,12 +283,13 @@ def _query_once(query: str, config: dict, variables: dict | None, timeout: int) 
         )
     if errors:
         # Fireflies reports most failures (bad key, server errors) as HTTP 200
-        # with an ``errors`` payload. Only "not found" is a normal answer (the
-        # detail stays null); anything else must fail loudly so an empty
+        # with an ``errors`` payload. Only a transcript-ID lookup may treat
+        # "not found" as a normal answer (the detail stays null); any other
+        # error, and every error on a listing, must fail loudly so an empty
         # listing can never advance the scheduled checkpoint.
         items = errors if isinstance(errors, list) else [errors]
         codes = [_error_code(item) for item in items]
-        if not all(code in _NOT_FOUND_CODES for code in codes):
+        if not (allow_not_found and all(code in _NOT_FOUND_CODES for code in codes)):
             credential = any(code in _CREDENTIAL_CODES for code in codes)
             raise _api_error(
                 401 if credential else status, "GraphQL error", errors, config["name"]
@@ -448,7 +457,7 @@ def fetch_detail(meeting_id: str, config: dict) -> dict | None:
       }
     }
     """
-    data = run_query(query, config, {"id": meeting_id})
+    data = run_query(query, config, {"id": meeting_id}, allow_not_found=True)
     return data.get("transcript")
 
 
@@ -462,7 +471,10 @@ def lookup_meeting_starts(account: str, ids: list[str]) -> dict[str, datetime]:
         variables = {f"id{i}": ident for i, ident in enumerate(batch)}
         definitions = ", ".join(f"${key}: String!" for key in variables)
         fields = "\n".join(f"{key}: transcript(id: ${key}) {{ date }}" for key in variables)
-        data = run_query(f"query MeetingStarts({definitions}) {{ {fields} }}", config, variables)
+        data = run_query(
+            f"query MeetingStarts({definitions}) {{ {fields} }}", config, variables,
+            allow_not_found=True,
+        )
         if not data:
             raise LexiconError("fireflies_api_error", f"No meeting date response for {account}.")
         for key, ident in variables.items():

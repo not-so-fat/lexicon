@@ -221,7 +221,9 @@ def test_day_uses_vault_timezone_across_dst(vault, api, day, start, end):
 def test_lookup_meeting_starts_requests_dates_only(monkeypatch):
     monkeypatch.setenv("FIREFLIES_API_KEY_kite", KEYS["kite"])
 
-    def run_query(query, config, variables):
+    def run_query(query, config, variables, allow_not_found=False):
+        # ID lookups may treat "not found" as an absent date; listings may not.
+        assert allow_not_found is True
         assert "sentences" not in query
         assert "id0: transcript(id: $id0) { date }" in query
         assert config["api_key"] == KEYS["kite"]
