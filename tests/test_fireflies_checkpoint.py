@@ -8,12 +8,15 @@ first, UTC-dated copy.
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -702,6 +705,49 @@ def test_scheduled_failure_reports_account_outcome(vault, api, clock, capsys, mo
     outcome = state(vault)["last_outcome"]
     assert outcome["reason"] == "credential_recovery"
     assert outcome["from"] == iso(clock["now"] - timedelta(days=60))
+
+
+def test_overlapping_failed_scan_preserves_successful_checkpoint(vault, clock, monkeypatch):
+    first_entered, finish_first = Event(), Event()
+    second_started, second_fetch = Event(), Event()
+    cutoff = clock["now"]
+    window_starts = []
+    args = argparse.Namespace(account=ACCOUNT, json=True)
+    config = {"name": ACCOUNT}
+    checkpoint_vault = Vault(vault)
+
+    def fetch_window(start, end, config, **kwargs):
+        window_starts.append(start)
+        if len(window_starts) == 1:
+            first_entered.set()
+            assert finish_first.wait(5), "test did not release the first scan"
+            return 0
+        second_fetch.set()
+        return 1
+
+    def second_scan():
+        second_started.set()
+        return fetch_cmd._scheduled(args, config, checkpoint_vault, 60)
+
+    monkeypatch.setattr(ff, "validate_config", lambda *_: None)
+    monkeypatch.setattr(ff, "fetch_window_command", fetch_window)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(fetch_cmd._scheduled, args, config, checkpoint_vault, 60)
+        try:
+            assert first_entered.wait(5)
+            clock["now"] += timedelta(days=1)
+            second = pool.submit(second_scan)
+            assert second_started.wait(5)
+            assert not second_fetch.wait(0.2), "second scan entered before the first released the account"
+        finally:
+            finish_first.set()
+        assert first.result(timeout=5)[1] == 0
+        result, code = second.result(timeout=5)
+
+    assert code == 1 and result["outcome"]["status"] == "failed"
+    assert result["outcome"]["checkpoint_before"] == iso(cutoff)
+    assert state(vault)["checkpoint"] == iso(cutoff)
+    assert window_starts[1] == cutoff - timedelta(hours=48)
 
 
 def test_corrupt_checkpoint_fails_loudly(vault, api, clock):

@@ -143,6 +143,11 @@ def run_fireflies(args) -> tuple[dict, int]:
 def _scheduled(args, config: dict, vault, days: int) -> tuple[dict, int]:
     """Checkpointed scan: record every outcome, advance only on full success."""
     account = config["name"]
+    with checkpoint.scan_lock(vault, account):
+        return _locked_scheduled(args, config, vault, days, account)
+
+
+def _locked_scheduled(args, config: dict, vault, days: int, account: str) -> tuple[dict, int]:
     state = checkpoint.load(vault, account)
     now = _now()
     plan = checkpoint.plan_scan(state, now, days=days)

@@ -29,8 +29,10 @@ latest scheduled run — for the Agent Box bridge and watch
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -49,6 +51,19 @@ def state_base() -> Path:
 
 def state_path(vault, account: str) -> Path:
     return state_base() / vault.vault_id / "fireflies" / f"{account}.json"
+
+
+@contextmanager
+def scan_lock(vault, account: str):
+    """Serialize scheduled scans for this vault and Fireflies account."""
+    path = state_path(vault, account).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _iso(dt: datetime | None) -> str | None:
