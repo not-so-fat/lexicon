@@ -574,6 +574,45 @@ def _harness_attested_cli_args(action: str, item_id: str, quote: str) -> list[st
     ]
 
 
+def test_owner_attestation_trust_anchor_ignores_hostile_home(
+    tmp_path: Path, monkeypatch
+):
+    attacker_home = tmp_path / "attacker-home"
+    attacker_keyring = attacker_home / ".config/lexicon/owner-attestation-keys.json"
+    attacker_keyring.parent.mkdir(parents=True)
+    attacker_keyring.write_text(
+        json.dumps({"version": 1, "keys": []}), encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(attacker_home))
+
+    assert attestation_mod.keyring_path() == attestation_mod.SYSTEM_KEYRING_PATH
+    assert attestation_mod.keyring_path() != attacker_keyring
+
+
+def test_owner_attestation_verification_ignores_hostile_path(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    root = _submit_pair(open_vault)
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    quote = "I approve."
+    token = json.loads(sign(vault, "op-syn-s", "approve", quote, "hostile-path"))
+    token["signature"] = "fabricated signature"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_verifier = fake_bin / "ssh-keygen"
+    fake_verifier.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_verifier.chmod(0o700)
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.setenv("LD_PRELOAD", str(tmp_path / "attacker.so"))
+    monkeypatch.setenv(attestation_mod.ATTESTATION_ENV, json.dumps(token))
+
+    assert main([
+        "--root", str(root), *_attested_cli_args("approve", "op-syn-s", quote)
+    ]) == 2
+    assert _record(root, "op-syn-s")["status"] == "pending"
+
+
 def test_attested_approve_records_audit_and_commit_message(
     open_vault: Vault, tmp_path: Path, monkeypatch
 ):

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -23,7 +23,8 @@ from lexicon.triage.records import load_records
 from lexicon.vault import Vault
 
 ATTESTATION_ENV = "LEXICON_OWNER_ATTESTATION"
-KEYRING_REL = Path(".config/lexicon/owner-attestation-keys.json")
+SYSTEM_KEYRING_PATH = Path("/etc/lexicon/owner-attestation-keys.json")
+SYSTEM_SSH_KEYGEN_PATHS = (Path("/usr/bin/ssh-keygen"), Path("/bin/ssh-keygen"))
 NAMESPACE = "lexicon-owner-attestation-v1"
 CHANNELS = ("leader-chat", "huddo")
 MAX_LIFETIME_SECONDS = 600
@@ -51,7 +52,24 @@ class VerifiedAttestation:
 
 
 def keyring_path() -> Path:
-    return Path.home() / KEYRING_REL
+    """Return the environment-independent, administrator-owned trust anchor."""
+    return SYSTEM_KEYRING_PATH
+
+
+def _ssh_keygen_path() -> Path:
+    """Select a verifier only from system paths the caller cannot redirect."""
+    for candidate in SYSTEM_SSH_KEYGEN_PATHS:
+        try:
+            metadata = candidate.stat()
+        except OSError:
+            continue
+        if (
+            stat.S_ISREG(metadata.st_mode)
+            and metadata.st_uid != os.geteuid()
+            and not metadata.st_mode & 0o022
+        ):
+            return candidate
+    raise _invalid("trusted system ssh-keygen is required to verify owner attestation")
 
 
 def _invalid(message: str, code: str = "invalid_owner_attestation") -> LexiconError:
@@ -112,9 +130,7 @@ def _canonical(payload: dict) -> bytes:
 
 
 def _verify_signature(payload: dict, signature: str, approver: str, public_key: str) -> None:
-    ssh_keygen = shutil.which("ssh-keygen")
-    if ssh_keygen is None:
-        raise _invalid("ssh-keygen is required to verify owner attestation")
+    ssh_keygen = _ssh_keygen_path()
     try:
         with tempfile.TemporaryDirectory(prefix="lexicon-attestation-") as tmp:
             temp = Path(tmp)
@@ -123,7 +139,7 @@ def _verify_signature(payload: dict, signature: str, approver: str, public_key: 
             allowed.write_text(f"{approver} {public_key}\n", encoding="utf-8")
             sig.write_text(signature, encoding="utf-8")
             argv = [
-                ssh_keygen,
+                str(ssh_keygen),
                 "-Y",
                 "verify",
                 "-q",
@@ -136,7 +152,12 @@ def _verify_signature(payload: dict, signature: str, approver: str, public_key: 
                 "-s",
                 str(sig),
             ]
-            proc = subprocess.run(argv, input=_canonical(payload), capture_output=True)
+            proc = subprocess.run(
+                argv,
+                input=_canonical(payload),
+                capture_output=True,
+                env={"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            )
     except OSError as exc:
         raise _invalid("owner attestation signature verification failed") from exc
     if proc.returncode != 0:
