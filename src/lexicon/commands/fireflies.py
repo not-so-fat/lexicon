@@ -33,9 +33,10 @@ def register(subparsers) -> None:
         help="Show an account's scheduled-scan checkpoint and last outcome.",
         description=(
             "Print the per-account checkpoint of the scheduled "
-            "`lexicon fetch fireflies` scan and its last outcome (status, "
-            "mode, window, counts, error). Read-only; --json returns the "
-            "stored state for the Agent Box bridge and watch."
+            "`lexicon fetch fireflies` scan, its pending zero-sentence IDs, "
+            "and its last outcome (status, mode, window, counts, error). "
+            "Read-only; --json returns the stored state for the Agent Box "
+            "bridge and watch."
         ),
     )
     status_p.add_argument("--account", required=True, help="Credential suffix.")
@@ -104,6 +105,7 @@ def run_status(args) -> tuple[dict, int]:
         raise LexiconError("invalid_account", f"invalid account: {args.account!r}")
     vault = resolve_root(explicit=args.root)
     state = checkpoint.load(vault, account)
+    pending = list(state.get(checkpoint.PENDING_KEY, []))
     return {
         "ok": True,
         "command": "status",
@@ -112,6 +114,7 @@ def run_status(args) -> tuple[dict, int]:
         "checkpoint": state.get("checkpoint"),
         "credential_failure": bool(state.get("credential_failure")),
         "consecutive_failures": int(state.get("consecutive_failures") or 0),
+        "pending_empty": pending,
         "last_success_at": state.get("last_success_at"),
         "last_outcome": state.get("last_outcome"),
     }, 0
@@ -145,11 +148,14 @@ def render(result: dict) -> str:
     if result.get("command") == "status":
         from lexicon.commands.fetch import format_outcome
 
+        pending = result.get("pending_empty") or []
         lines = [
             f"account: {result['account']}",
             f"checkpoint: {result['checkpoint'] or '- (none; next scan backfills)'}",
             f"credential_failure: {str(result['credential_failure']).lower()}",
             f"consecutive_failures: {result['consecutive_failures']}",
+            f"pending_empty: {len(pending)}"
+            + (f" ({', '.join(pending)})" if pending else ""),
             f"state: {result['state_path']}",
         ]
         if result["last_outcome"]:

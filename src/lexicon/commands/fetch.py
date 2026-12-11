@@ -31,8 +31,10 @@ credentials:
 
 window:
   default       scheduled scan: from the account's last fully successful
-                scan (minus 48 h overlap) through now; the checkpoint
-                advances only when listing and capture both succeed
+                scan (minus 48 h overlap) through now; zero-sentence
+                listings are saved as pending and retried by ID, and the
+                checkpoint advances unless a credential, detail-fetch,
+                write, or pending-state error occurred
   --day DATE    that calendar day in the vault timezone (UTC by default)
   --since DATE  DATE 00:00 UTC through now
 
@@ -141,7 +143,7 @@ def run_fireflies(args) -> tuple[dict, int]:
 
 
 def _scheduled(args, config: dict, vault, days: int) -> tuple[dict, int]:
-    """Checkpointed scan: record every outcome, advance only on full success."""
+    """Checkpointed scan: record every outcome, advance on success."""
     account = config["name"]
     with checkpoint.scan_lock(vault, account):
         return _locked_scheduled(args, config, vault, days, account)
@@ -151,11 +153,13 @@ def _locked_scheduled(args, config: dict, vault, days: int, account: str) -> tup
     state = checkpoint.load(vault, account)
     now = _now()
     plan = checkpoint.plan_scan(state, now, days=days)
+    pending_ids = list(state.get(checkpoint.PENDING_KEY, []))
     stats: dict = {}
     try:
         plugin.validate_config(config, args.account)
         code = plugin.fetch_window_command(
-            plan["start"], plan["end"], config, emit_only=False, vault=vault, stats=stats
+            plan["start"], plan["end"], config, emit_only=False, vault=vault,
+            stats=stats, pending_ids=pending_ids,
         )
     except LexiconError as exc:
         code = 2
@@ -200,7 +204,8 @@ def format_outcome(outcome: dict) -> str:
         parts.append(f"reason={outcome['reason']}")
     parts += [f"from={outcome['from']}", f"to={outcome['to']}"]
     for key in ("listed", "created", "updated", "exists", "capture_failures",
-                "missing_details", "empty_transcripts"):
+                "missing_details", "empty_transcripts", "pending_retried",
+                "pending_captured", "pending_empty"):
         if key in outcome:
             parts.append(f"{key}={outcome[key]}")
     parts.append(
