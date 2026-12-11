@@ -36,8 +36,10 @@ Fetch rules:
     so both store the same meeting at the same canonical path.
   * Without ``--since``/``--day``, ``lexicon fetch fireflies`` is the
     scheduled scan: it starts from the account's stored checkpoint (with
-    overlap), backfills on first enablement and credential recovery, and
-    advances the checkpoint only when the whole scan was captured (see
+    overlap), backfills on first enablement and credential recovery, saves
+    zero-sentence listings as pending (retried by ID even outside the
+    overlap), and advances the checkpoint when no credential, detail-fetch,
+    write, or pending-state error occurred (see
     ``lexicon.plugins.fireflies_checkpoint``).
   * Sparse transcripts are captured but flagged: when the sentence
     timestamps cover less than ``SPARSE_COVERAGE_THRESHOLD`` (1%) of the
@@ -607,6 +609,7 @@ def fetch_window_command(
     emit_only: bool,
     vault: Vault | None,
     stats: dict | None = None,
+    pending_ids: list[str] | None = None,
 ) -> int:
     """Fetch every transcript in a UTC window and emit or capture records.
 
@@ -617,18 +620,35 @@ def fetch_window_command(
     ``listed``, ``chosen``, ``missing_details``, ``empty_transcripts``
     (listed but no sentences yet, so not captured) and the capture counts, so
     the scheduled fetch can tell whether the whole scan was captured.
+
+    The scheduled scan also passes ``pending_ids``: Fireflies IDs that had
+    zero sentences on earlier runs. Those outside the window are retried by
+    ID so they are captured even after they fall outside the overlap; IDs
+    already listed in this window are not fetched twice. ``stats`` then also
+    receives ``empty_ids``, ``pending_retried``, ``pending_captured``, and
+    ``pending_captured_ids`` for the checkpoint to persist and clear.
+    ``--emit-only`` and on-demand windows never retry pending.
     """
     stats = stats if stats is not None else {}
     transcripts = list_between(start, end, config)
     chosen, ignored_short = dedup_transcripts(transcripts)
     stats.update(listed=len(transcripts), chosen=len(chosen), missing_details=0,
-                 empty_transcripts=0)
+                 empty_transcripts=0, pending_retried=0, pending_captured=0,
+                 empty_ids=[], pending_captured_ids=[])
     records: list[dict] = []
     skipped_empty = 0
+    empty_ids: list[str] = []
+    missing_ids: set[str] = set()
+    chosen_ids: set[str] = set()
     for target in chosen:
+        ident = target.get("id")
+        if ident:
+            chosen_ids.add(ident)
         detail = fetch_detail(target["id"], config)
         if detail is None:
             stats["missing_details"] += 1
+            if ident:
+                missing_ids.add(ident)
             print(
                 f"warning: transcript {target['id']} not found; skipping",
                 file=sys.stderr,
@@ -641,8 +661,42 @@ def fetch_window_command(
         if record is None:
             skipped_empty += 1
             stats["empty_transcripts"] = skipped_empty
+            if ident:
+                empty_ids.append(ident)
             continue
         records.append(record)
+    pending_captured_ids: list[str] = []
+    if pending_ids and not emit_only and vault is not None:
+        pending_before = sorted({pid for pid in pending_ids if isinstance(pid, str) and pid})
+        window_captured = chosen_ids - set(empty_ids) - missing_ids
+        for pid in pending_before:
+            if pid in chosen_ids:
+                if pid in window_captured:
+                    pending_captured_ids.append(pid)
+                continue
+            stats["pending_retried"] += 1
+            detail = fetch_detail(pid, config)
+            if detail is None:
+                stats["missing_details"] += 1
+                print(
+                    f"warning: pending transcript {pid} not found; skipping",
+                    file=sys.stderr,
+                )
+                continue
+            record = build_record(detail, config["area"], config["name"])
+            if record is None:
+                continue
+            records.append(record)
+            pending_captured_ids.append(pid)
+        stats["pending_captured"] = len(pending_captured_ids)
+        if stats["pending_retried"]:
+            print(
+                f"Retried {stats['pending_retried']} pending transcript(s) "
+                "outside the window.",
+                file=sys.stderr,
+            )
+    stats["empty_ids"] = sorted(set(empty_ids))
+    stats["pending_captured_ids"] = sorted(set(pending_captured_ids))
     if ignored_short:
         print(
             f"Ignored {len(ignored_short)} short meeting(s): "

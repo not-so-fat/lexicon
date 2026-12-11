@@ -6,8 +6,10 @@ A scheduled ``lexicon fetch fireflies --account A`` (no ``--since`` or
 restarts leave no gap:
 
 * **checkpoint** — the UTC instant the last fully successful scan ran up
-  to. It advances to the scan's end only after listing *and* capture of
-  every listed transcript succeed; any failure leaves it unchanged.
+  to. It advances to the scan's end when listing and capture complete
+  with no credential, detail-fetch, write, or pending-state error; listed
+  transcripts that have no sentences yet are saved as pending and retried
+  by ID, so they no longer block advancement.
 * **incremental scan** — from ``checkpoint - overlap`` through now
   (``DEFAULT_OVERLAP_HOURS``, 48 h), so transcripts Fireflies finishes
   processing late are listed again.
@@ -16,6 +18,10 @@ restarts leave no gap:
   ``min(now - backfill_days, checkpoint - overlap)``: the backfill bound
   (``DEFAULT_BACKFILL_DAYS``, 60) never truncates an older checkpoint's
   unscanned interval.
+* **pending_empty** — Fireflies IDs of listed transcripts that had zero
+  sentences. They are stored in the state file and retried by ID on later
+  scheduled runs even after they fall outside the overlap window. A pending
+  ID is cleared once its detail yields sentences and captures.
 
 State lives outside the vault and survives restarts, one JSON file per
 vault and account::
@@ -42,6 +48,7 @@ STATE_VERSION = 1
 DEFAULT_BACKFILL_DAYS = 60
 DEFAULT_OVERLAP_HOURS = 48
 BACKFILL_ENV = "FIREFLIES_BACKFILL_DAYS"
+PENDING_KEY = "pending_empty"
 
 
 def state_base() -> Path:
@@ -84,6 +91,13 @@ def _parse(value: object) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _is_pending_list(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) and item for item in value)
+    )
+
+
 def load(vault, account: str) -> dict:
     """The stored state, or ``{}`` before the first scheduled run.
 
@@ -102,6 +116,9 @@ def load(vault, account: str) -> dict:
     if not isinstance(data, dict) or (
         data.get("checkpoint") is not None and _parse(data["checkpoint"]) is None
     ):
+        raise LexiconError("checkpoint_corrupt", f"Invalid Fireflies checkpoint {path}.")
+    pending = data.get(PENDING_KEY, [])
+    if PENDING_KEY in data and not _is_pending_list(pending):
         raise LexiconError("checkpoint_corrupt", f"Invalid Fireflies checkpoint {path}.")
     return data
 
@@ -168,24 +185,45 @@ def is_credential_error(exc: BaseException) -> bool:
     return exc.code == "fireflies_api_error" and getattr(exc, "status", None) in (401, 403)
 
 
+def _clean_ids(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return sorted({item for item in value if isinstance(item, str) and item})
+
+
 def record(
     vault, account: str, state: dict, plan: dict | None, *,
     now: datetime, stats: dict | None = None, error: BaseException | None = None,
     exit_code: int = 0,
 ) -> dict:
-    """Persist the run's outcome; advance the checkpoint only on full success.
+    """Persist the run's outcome; advance the checkpoint on success.
 
     Success means no ``error``, a zero fetch ``exit_code`` (migration
     conflicts and sync errors return nonzero) and, in ``stats``, zero
-    capture failures, zero listed transcripts whose detail could not be
-    fetched, and zero listed transcripts that had no sentences yet.
+    capture failures and zero listed transcripts whose detail could not be
+    fetched. Listed transcripts with zero sentences are tolerated: their IDs
+    are stored under ``pending_empty`` and retried by ID on later scheduled
+    runs, so the checkpoint still advances. Credential, detail-fetch, write,
+    and pending-state errors fail and leave the checkpoint unchanged.
     Returns the account-specific outcome (also stored as ``last_outcome``).
     """
     stats = dict(stats or {})
     before = state.get("checkpoint")
-    failed_items = (stats.get("capture_failures", 0) + stats.get("missing_details", 0)
-                    + stats.get("empty_transcripts", 0))
+    pending_before = state.get(PENDING_KEY, [])
+    if PENDING_KEY in state and not _is_pending_list(pending_before):
+        raise LexiconError(
+            "checkpoint_corrupt",
+            f"Invalid Fireflies checkpoint {state_path(vault, account)}.",
+        )
+    pending_before_ids = _clean_ids(pending_before)
+    empty_ids = _clean_ids(stats.get("empty_ids"))
+    captured_ids = _clean_ids(stats.get("pending_captured_ids"))
+    failed_items = (stats.get("capture_failures", 0) + stats.get("missing_details", 0))
     ok = error is None and not failed_items and exit_code == 0
+    if ok:
+        new_pending = sorted((set(pending_before_ids) - set(captured_ids)) | set(empty_ids))
+    else:
+        new_pending = sorted(set(pending_before_ids) | set(empty_ids))
     outcome: dict = {
         "account": account,
         "status": "ok" if ok else "failed",
@@ -202,9 +240,11 @@ def record(
         **{key: stats[key] for key in (
             "listed", "chosen", "created", "updated", "exists",
             "capture_failures", "missing_details", "empty_transcripts",
+            "pending_retried", "pending_captured",
         ) if key in stats},
+        PENDING_KEY: len(new_pending),
     }
-    new = {**state, "version": STATE_VERSION, "account": account}
+    new = {**state, "version": STATE_VERSION, "account": account, PENDING_KEY: new_pending}
     if ok:
         assert plan is not None
         outcome["checkpoint_after"] = _iso(plan["end"])

@@ -71,12 +71,21 @@ ${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/<account>.json
   missed timer day, an outage, or a restart never leaves a gap, and
   transcripts that Fireflies finishes processing late are listed again.
   The previous UTC midnight no longer decides what a scheduled run covers.
-- The checkpoint advances to the scan's end **only** when listing and the
-  capture of every listed transcript both succeed. An API error (including
-  a GraphQL `errors` payload returned with HTTP 200), a missing or rejected
-  key, a capture error, a listed transcript whose detail cannot be fetched
-  or that has no sentences yet, or a non-zero fetch result (migration
-  conflict or sync error) leaves it unchanged; the run exits non-zero.
+- The checkpoint advances to the scan's end when listing and capture
+  complete with no credential, detail-fetch, write, or pending-state error.
+  An API error (including a GraphQL `errors` payload returned with HTTP 200),
+  a missing or rejected key, a capture error, a listed transcript whose detail
+  cannot be fetched, or a non-zero fetch result (migration conflict or sync
+  error) leaves it unchanged; the run exits non-zero. Listed transcripts with
+  zero sentences do not block advancement: their IDs are saved as pending (see
+  below) and the run succeeds with the pending count visible.
+- **Pending empty transcripts:** listed transcripts with zero sentences are
+  stored as `pending_empty` IDs in the checkpoint file and retried by ID on
+  later scheduled runs, even after they fall outside the 48-hour overlap. A
+  pending ID is retried once per scheduled run (never twice in one run when it
+  is also listed in the window) and is cleared once its detail yields sentences
+  and captures. No note is written while an ID stays pending, so the delivery
+  watch keeps reporting it as a missing note until it captures.
 - **Backfill** runs on first enablement (no checkpoint yet) and on the
   first run after a credential failure (missing key, HTTP 401/403, or a
   GraphQL authentication error). It
@@ -89,24 +98,26 @@ ${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/<account>.json
   lexicon fetch fireflies --account personal --backfill-days 14
   ```
 
-- `--day`, `--since`, and `--emit-only` never move the checkpoint
-  (`--emit-only` without a window previews the scheduled window).
-- An unreadable checkpoint file stops the run with `checkpoint_corrupt`;
-  delete the file to backfill again.
+- `--day`, `--since`, and `--emit-only` never move the checkpoint and never
+  read or write pending IDs (`--emit-only` without a window previews the
+  scheduled window).
+- An unreadable checkpoint file (including an invalid `pending_empty` list)
+  stops the run with `checkpoint_corrupt`; delete the file to backfill again.
 
 Every scheduled run prints one account-level summary line, for example:
 
 ```text
-scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 empty_transcripts=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
+scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 empty_transcripts=0 pending_retried=0 pending_captured=0 pending_empty=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
 ```
 
 **Outcome contract for the Agent Box bridge and watch:** the checkpoint
 file stores the latest run's `last_outcome` (`status` `ok`/`failed`,
 `mode` `incremental`/`backfill`, `reason` `first_enablement`/
 `credential_recovery`, `from`, `to`, `checkpoint_before`,
-`checkpoint_after`, `advanced`, `credential_error`, `error`, and counts),
-plus `checkpoint`, `credential_failure`, and `consecutive_failures`. Read
-it with:
+`checkpoint_after`, `advanced`, `credential_error`, `error`, and counts
+including `pending_retried`, `pending_captured`, and `pending_empty`),
+plus `checkpoint`, `pending_empty` (the stored ID list), `credential_failure`,
+and `consecutive_failures`. Read it with:
 
 ```bash
 lexicon fireflies status --account personal
@@ -114,8 +125,8 @@ lexicon --json fireflies status --account personal
 ```
 
 `lexicon --json fetch fireflies --account <account>` also returns the
-run's `outcome`. A failed run exits non-zero (2 for configuration and API
-errors, 1 when some listed transcript was not captured).
+run's `outcome`. A failed run exits non-zero (2 for configuration, API, and
+pending-state errors, 1 when some listed transcript was not captured).
 
 The scheduled per-date fetch and single-transcript fetch stay available:
 

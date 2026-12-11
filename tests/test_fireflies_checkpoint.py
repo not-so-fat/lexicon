@@ -299,27 +299,253 @@ def test_partial_capture_failure_is_visible_and_not_advanced(vault, api, clock, 
     assert state(vault)["checkpoint"] == original
 
 
-def test_listed_transcript_without_sentences_keeps_checkpoint(vault, api, clock, capsys):
+def test_empty_transcript_advances_with_pending_and_retries_outside_overlap(
+    vault, api, clock, capsys,
+):
     assert run(vault) == 0
-    original = state(vault)["checkpoint"]
     first = clock["now"]
-    # Listed, but Fireflies has not produced sentences yet: not captured.
+    # Listed, but Fireflies has not produced sentences yet: saved as pending,
+    # checkpoint still advances.
     api.add("ff-pending", "Pending", iso(first + timedelta(hours=2)), lines=0)
     clock["now"] = first + timedelta(days=1)
-    assert run(vault) == 1
+    assert run(vault) == 0
     out = capsys.readouterr().out
-    assert "status=failed" in out and "empty_transcripts=1" in out
+    assert "status=ok" in out and "empty_transcripts=1" in out
+    assert "pending_empty=1" in out
     saved = state(vault)
-    assert saved["checkpoint"] == original
-    assert saved["last_outcome"]["error"]["code"] == "capture_incomplete"
+    assert saved["checkpoint"] == iso(clock["now"])
+    assert saved["pending_empty"] == ["ff-pending"]
+    assert saved["last_outcome"]["status"] == "ok"
+    assert saved["last_outcome"]["pending_empty"] == 1
+    assert saved["last_outcome"]["advanced"] is True
     assert notes(vault) == []
-    # Days later (well past the 48 h overlap) the body arrives; the preserved
-    # checkpoint still covers it, so it is captured and only then advanced.
+    # Still empty days later: still pending, still advancing.
+    clock["now"] = first + timedelta(days=5)
+    api.lists.clear()
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-pending"]
+    assert state(vault)["checkpoint"] == iso(clock["now"])
+    assert notes(vault) == []
+    # Body arrives well past the 48 h overlap: retried by ID, captured once,
+    # cleared.
     api.add("ff-pending", "Pending", iso(first + timedelta(hours=2)), lines=5)
+    clock["now"] = first + timedelta(days=9)
+    api.lists.clear()
+    assert run(vault) == 0
+    out = capsys.readouterr().out
+    assert "pending_empty=0" in out
+    assert [n for n in notes(vault) if "ff-pending" in n]
+    assert len([n for n in notes(vault) if "ff-pending" in n]) == 1
+    saved = state(vault)
+    assert saved["pending_empty"] == []
+    assert saved["checkpoint"] == iso(clock["now"])
+    assert saved["last_outcome"]["pending_captured"] == 1
+    # The retry happened outside the listing window.
+    window_start = utc(api.lists[0]["fromDate"])
+    assert window_start > utc(iso(first + timedelta(hours=2)))
+    # Next run is a no-op: still cleared, no duplicate.
+    clock["now"] += timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == []
+    assert len([n for n in notes(vault) if "ff-pending" in n]) == 1
+
+
+def test_empty_alongside_many_exists_succeeds_and_records_pending(
+    vault, api, clock, capsys,
+):
+    """VPS journal shape: 137 chosen, 136 already present, one empty."""
+    assert run(vault) == 0
+    first = clock["now"]
+    for i in range(136):
+        api.add(f"ff-many-{i:03d}", f"Many {i}",
+                iso(first + timedelta(hours=2, minutes=i)), lines=3)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert len(notes(vault)) == 136
+    capsys.readouterr()
+    api.add("ff-empty-136", "Empty one",
+            iso(first + timedelta(days=1, hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=2)
+    assert run(vault) == 0
+    out = capsys.readouterr().out
+    assert "status=ok" in out
+    assert "empty_transcripts=1" in out and "pending_empty=1" in out
+    saved = state(vault)
+    assert saved["pending_empty"] == ["ff-empty-136"]
+    assert saved["checkpoint"] == iso(clock["now"])
+    assert saved["last_outcome"]["exists"] == 136
+    assert len(notes(vault)) == 136
+    # Body arrives: next run captures it exactly once and clears it.
+    api.add("ff-empty-136", "Empty one",
+            iso(first + timedelta(days=1, hours=2)), lines=4)
+    clock["now"] = first + timedelta(days=3)
+    assert run(vault) == 0
+    assert len(notes(vault)) == 137
+    assert len([n for n in notes(vault) if "ff-empty-136" in n]) == 1
+    assert state(vault)["pending_empty"] == []
+
+
+def test_pending_in_window_is_fetched_once(vault, api, clock, monkeypatch):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-once", "Once", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-once"]
+    api.add("ff-once", "Once", iso(first + timedelta(hours=2)), lines=5)
+    calls: list[str] = []
+    real_detail = ff.fetch_detail
+
+    def counting_detail(mid: str, config: dict):
+        calls.append(mid)
+        return real_detail(mid, config)
+
+    monkeypatch.setattr(ff, "fetch_detail", counting_detail)
+    # Still inside the 48 h overlap: listed in the window and pending.
+    clock["now"] = first + timedelta(days=1, hours=12)
+    assert run(vault) == 0
+    assert calls.count("ff-once") == 1
+    assert state(vault)["pending_empty"] == []
+    assert len([n for n in notes(vault) if "ff-once" in n]) == 1
+
+
+def test_pending_retry_missing_detail_still_fails(vault, api, clock):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-vanish", "Vanish", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-vanish"]
+    # Advance past the overlap with the ID still empty.
     clock["now"] = first + timedelta(days=5)
     assert run(vault) == 0
-    assert [n for n in notes(vault) if "ff-pending" in n]
-    assert state(vault)["checkpoint"] == iso(clock["now"])
+    assert state(vault)["pending_empty"] == ["ff-vanish"]
+    before = state(vault)["checkpoint"]
+    # The pending transcript disappears from the API outside the overlap.
+    api.missing = {"ff-vanish"}
+    clock["now"] = first + timedelta(days=9)
+    api.lists.clear()
+    assert run(vault) == 1
+    saved = state(vault)
+    assert saved["checkpoint"] == before
+    assert saved["pending_empty"] == ["ff-vanish"]
+    assert saved["last_outcome"]["status"] == "failed"
+    assert saved["last_outcome"]["missing_details"] == 1
+    window_start = utc(api.lists[0]["fromDate"])
+    assert window_start > utc(iso(first + timedelta(hours=2)))
+
+
+def test_pending_capture_failure_keeps_pending(vault, api, clock, monkeypatch):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-write", "Write", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-write"]
+    before = state(vault)["checkpoint"]
+    api.add("ff-write", "Write", iso(first + timedelta(hours=2)), lines=5)
+    real_capture = ff._capture_one
+
+    def capture_with_sync_error(record, target_vault):
+        result, output = real_capture(record, target_vault)
+        assert result is not None
+        return {**result, "sync": {"status": "error"}}, output
+
+    monkeypatch.setattr(ff, "_capture_one", capture_with_sync_error)
+    clock["now"] = first + timedelta(days=2)
+    assert run(vault) == 1
+    saved = state(vault)
+    assert saved["checkpoint"] == before
+    assert saved["pending_empty"] == ["ff-write"]
+    assert saved["last_outcome"]["capture_failures"] == 1
+    monkeypatch.setattr(ff, "_capture_one", real_capture)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == []
+    assert len([n for n in notes(vault) if "ff-write" in n]) == 1
+
+
+def test_credential_failure_preserves_pending(vault, api, clock, monkeypatch):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-cred", "Cred", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-cred"]
+    before = state(vault)["checkpoint"]
+    monkeypatch.delenv(f"FIREFLIES_API_KEY_{ACCOUNT}")
+    clock["now"] = first + timedelta(days=2)
+    assert run(vault) == 2
+    saved = state(vault)
+    assert saved["checkpoint"] == before
+    assert saved["pending_empty"] == ["ff-cred"]
+    assert saved["credential_failure"] is True
+
+
+def test_corrupt_pending_list_fails_loudly(vault, api, clock):
+    assert run(vault) == 0
+    path = checkpoint.state_path(Vault(vault), ACCOUNT)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data[checkpoint.PENDING_KEY] = ["ok-id", 123]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    clock["now"] += timedelta(days=1)
+    api.lists.clear()
+    assert run(vault) == 2
+    assert api.lists == []
+
+
+def test_pending_save_failure_fails(vault, api, clock, monkeypatch):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-save", "Save", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    before = state(vault)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(checkpoint, "save", boom)
+    with pytest.raises(OSError):
+        run(vault)
+    assert state(vault) == before
+
+
+def test_explicit_windows_leave_pending_untouched(vault, api, clock, capsys):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-manual", "Manual", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == ["ff-manual"]
+    before = state(vault)
+    api.add("ff-manual", "Manual", iso(first + timedelta(hours=2)), lines=5)
+    # On-demand capture writes the note but never reads or clears pending.
+    assert run(vault, "--day", "2026-12-01") == 0
+    capsys.readouterr()
+    assert state(vault) == before
+    assert [n for n in notes(vault) if "ff-manual" in n]
+    # The next scheduled run sees the note already exists and clears pending.
+    assert run(vault) == 0
+    assert state(vault)["pending_empty"] == []
+    assert len([n for n in notes(vault) if "ff-manual" in n]) == 1
+
+
+def test_status_reports_pending_empty(vault, api, clock, capsys):
+    assert run(vault) == 0
+    first = clock["now"]
+    api.add("ff-status", "Status", iso(first + timedelta(hours=2)), lines=0)
+    clock["now"] = first + timedelta(days=1)
+    assert run(vault) == 0
+    capsys.readouterr()
+    assert main(["--root", str(vault), "fireflies", "status",
+                 "--account", ACCOUNT]) == 0
+    out = capsys.readouterr().out
+    assert "pending_empty: 1 (ff-status)" in out
+    assert "pending_empty=1" in out
+    capsys.readouterr()
+    assert main(["--root", str(vault), "--json", "fireflies", "status",
+                 "--account", ACCOUNT]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pending_empty"] == ["ff-status"]
 
 
 def test_nonzero_fetch_exit_never_advances_checkpoint(vault, api, clock, monkeypatch, capsys):
