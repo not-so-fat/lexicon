@@ -688,7 +688,8 @@ def check_deny_rules(
     if not outcome.get("changed"):
         return _step(
             "deny_rules", "ok",
-            "triage approve and reject already denied"
+            "unattested triage approve and reject already denied; "
+            "signed owner-chat exceptions are verified by Lexicon"
             f" ({claude.get('path')}, {codex.get('path')})",
         )
     if dry_run:
@@ -703,7 +704,8 @@ def check_deny_rules(
         ) if part
     )
     detail = (
-        f"installed triage deny rules"
+        f"installed unattested triage deny rules; signed owner-chat "
+        f"exceptions are verified by Lexicon"
         f" ({claude.get('path')}, {codex.get('path')})"
     )
     if backups:

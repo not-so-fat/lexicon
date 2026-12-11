@@ -480,7 +480,8 @@ def check_approval_deny() -> dict:
     if not missing:
         return _check(
             "approval_deny", "ok",
-            "deny rules cover triage approve and reject"
+            "deny rules cover unattested triage approve and reject; "
+            "signed owner-chat exceptions are verified by Lexicon"
             f" ({len(patterns)} Bash rule(s))",
         )
     names = ", ".join(f"lexicon triage {verb}" for verb in missing)

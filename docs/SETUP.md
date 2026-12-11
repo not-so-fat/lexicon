@@ -100,7 +100,7 @@ See [Updating](UPDATING.md) for the full upgrade notes, including the pre-rename
 
 ## Register the MCP server
 
-`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, triage, and guide tools plus the workflow prompts; approval stays on the owner-only CLI, so there are no approve or reject tools.
+`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, triage, and guide tools plus the workflow prompts; the approval boundary stays on the owner-only CLI (interactive or signed owner-chat evidence), so there are no approve or reject MCP tools.
 
 Register from setup (repeatable, idempotent, backs up before changing):
 
@@ -138,7 +138,7 @@ Any authorized agent can drive the same operations through the CLI without any o
 
 ## Workflow guides
 
-Packaged workflows for agents ship inside the engine and are never copied into the vault. List them with `lexicon guide --list`; print one with `lexicon guide process_meeting` (also `triage_area` and `weekly_review`). The same texts are the MCP prompts and the `lexicon_guide` tool, so CLI and MCP agents follow the same steps: Fireflies/HiDock/manual meeting processing, per-area triage through submit and pending, and the weekly review over `Synthesis/Direction/` plus `Synthesis/Objectives.md`. Owner approval stays on the CLI — guides never approve or reject.
+Packaged workflows for agents ship inside the engine and are never copied into the vault. List them with `lexicon guide --list`; print one with `lexicon guide process_meeting` (also `triage_area` and `weekly_review`). The same texts are the MCP prompts and the `lexicon_guide` tool, so CLI and MCP agents follow the same steps: Fireflies/HiDock/manual meeting processing, per-area triage through submit and pending, and the weekly review over `Synthesis/Direction/` plus `Synthesis/Objectives.md`. Owner approval stays at the CLI boundary: agents never decide it, and can only relay a signed reply from an authenticated owner channel.
 
 ```bash
 lexicon guide --list
@@ -266,7 +266,9 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents `lexicon triage approve|reject` so only you can decide (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, and pending IDs.
+Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An authenticated `leader-chat` or `huddo` bridge can instead sign a short-lived, one-time statement binding the vault, item, action, channel, timestamp, and verbatim owner reply. It passes that envelope in `LEXICON_OWNER_ATTESTATION`; Lexicon verifies it against the owner-controlled `~/.config/lexicon/owner-attestation-keys.json` keyring before accepting `--owner-quote` and `--channel`. With the installed static denial, agents use `lexicon triage --owner-quote "<verbatim>" --channel <channel> approve <id>` (or `reject`), which deliberately keeps the attestation flags between `triage` and the denied verb. The equivalent owner-terminal spelling `lexicon triage approve <id> --owner-quote "<verbatim>" --channel <channel>` is also accepted. A quote without valid evidence is rejected. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, pending IDs, and the complete approval audit when present.
+
+The keyring is JSON with `version: 1` and a `keys` list. Each key has a unique `key_id`, its `channel` (`leader-chat` or `huddo`), the verified `approver` identity, and an OpenSSH `public_key`. Keep this trust store outside agent write permissions and not group/world writable. The bridge signs the canonical JSON payload using the SSH signature namespace `lexicon-owner-attestation-v1`; private signing keys never enter the agent environment. Consumed evidence IDs are stored with the decision so replay is rejected. The approval log and Git commit message retain the verified approver, channel, owner timestamp, and verbatim quote.
 
 Lint a note or the whole vault after a pass:
 

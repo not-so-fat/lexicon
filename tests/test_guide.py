@@ -152,7 +152,9 @@ def test_triage_area_keeps_submit_pending_and_review_boundary():
         "lexicon triage reject",
     ):
         assert needle in text, needle
-    assert "never run `lexicon triage approve`" in text
+    assert "never decide approval" in text
+    assert "--owner-quote" in text
+    assert "signed one-time evidence" in text
 
 
 def test_weekly_review_keeps_review_schema_and_kind_review():

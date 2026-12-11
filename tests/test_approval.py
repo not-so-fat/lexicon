@@ -6,6 +6,7 @@ generic fixture data; no person is ever named.
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import json
 import os
@@ -13,15 +14,17 @@ import select
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 import lexicon
+from lexicon import deny_rules
 from lexicon.cli import main
 from lexicon.errors import LexiconError
 from lexicon.triage.approval import approve, list_pending, reject
+from lexicon.triage import attestation as attestation_mod
 from lexicon.triage.records import record_rel
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import Vault
@@ -495,11 +498,196 @@ def test_approve_help_names_harness_denial(capsys):
         main(["triage", "approve", "--help"])
     assert excinfo.value.code == 0
     out = " ".join(capsys.readouterr().out.split())
-    assert "harness permissions should deny agents" in out
+    assert "harness permissions should deny unattested agents" in out
     assert "lexicon triage approve|reject" in out
     with pytest.raises(SystemExit) as excinfo:
         main(["triage", "reject", "--help"])
     assert excinfo.value.code == 0
     out = " ".join(capsys.readouterr().out.split())
-    assert "harness permissions should deny agents" in out
+    assert "harness permissions should deny unattested agents" in out
     assert "lexicon triage approve|reject" in out
+
+
+# ------------------------------------------ authenticated owner chat path ---
+
+
+def _attestation_signer(tmp_path: Path, monkeypatch):
+    private = tmp_path / "owner-key"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private)],
+        check=True,
+    )
+    public = private.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    keyring = tmp_path / "owner-attestation-keys.json"
+    keyring.write_text(json.dumps({
+        "version": 1,
+        "keys": [{
+            "key_id": "leader-key-1",
+            "channel": "leader-chat",
+            "approver": "verified-owner",
+            "public_key": public,
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setattr(attestation_mod, "keyring_path", lambda: keyring)
+
+    def sign(vault: Vault, item_id: str, action: str, quote: str, evidence_id: str):
+        issued = datetime.now(timezone.utc)
+        payload = {
+            "version": 1,
+            "evidence_id": evidence_id,
+            "vault_id": vault.config.vault_id,
+            "item_id": item_id,
+            "action": action,
+            "quote": quote,
+            "channel": "leader-chat",
+            "issued_at": issued.isoformat(),
+            "expires_at": (issued + timedelta(minutes=5)).isoformat(),
+            "key_id": "leader-key-1",
+        }
+        statement = tmp_path / f"{evidence_id}.json"
+        statement.write_bytes(attestation_mod._canonical(payload))
+        subprocess.run(
+            [
+                "ssh-keygen", "-Y", "sign", "-q", "-f", str(private),
+                "-n", attestation_mod.NAMESPACE, str(statement),
+            ],
+            check=True,
+        )
+        signature = statement.with_suffix(".json.sig").read_text(encoding="utf-8")
+        return json.dumps({"payload": payload, "signature": signature})
+
+    return sign
+
+
+def _attested_cli_args(action: str, item_id: str, quote: str) -> list[str]:
+    return [
+        "triage", action, item_id,
+        "--owner-quote", quote,
+        "--channel", "leader-chat",
+    ]
+
+
+def _harness_attested_cli_args(action: str, item_id: str, quote: str) -> list[str]:
+    return [
+        "triage", "--owner-quote", quote, "--channel", "leader-chat",
+        action, item_id,
+    ]
+
+
+def test_attested_approve_records_audit_and_commit_message(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    from lexicon import sync as sync_hooks
+
+    root = _submit_pair(open_vault)
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    quote = "Approve this exact revision.\nShip it."
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, "op-syn-s", "approve", quote, "chat-message-101"),
+    )
+    messages = []
+    monkeypatch.setattr(
+        sync_hooks, "post_write",
+        lambda vault, changed, message: messages.append(message) or {"status": "test"},
+    )
+    assert main(["--root", str(root), *_attested_cli_args("approve", "op-syn-s", quote)]) == 0
+    record = _record(root, "op-syn-s")
+    audit = record["decision"]["attestation"]
+    assert audit["owner_quote"] == quote
+    assert audit["approver"] == "verified-owner"
+    assert audit["channel"] == "leader-chat"
+    assert audit["owner_time"]
+    recap = (root / "Metadata/recap/acme/2026-12.md").read_text(encoding="utf-8")
+    assert "    Approve this exact revision.\n    Ship it." in recap
+    for value in ("verified-owner", "leader-chat", audit["owner_time"]):
+        assert value in recap
+        assert value in messages[0]
+    assert quote in messages[0]
+
+
+@pytest.mark.parametrize("mismatch", ["item_id", "action", "quote"])
+def test_attested_approve_rejects_wrong_binding(
+    open_vault: Vault, tmp_path: Path, monkeypatch, mismatch: str
+):
+    root = _submit_pair(open_vault)
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    quote = "I approve."
+    signed_item = "op-other" if mismatch == "item_id" else "op-syn-s"
+    signed_action = "reject" if mismatch == "action" else "approve"
+    signed_quote = "Different words" if mismatch == "quote" else quote
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, signed_item, signed_action, signed_quote, f"wrong-{mismatch}"),
+    )
+    assert main(["--root", str(root), *_attested_cli_args("approve", "op-syn-s", quote)]) == 2
+    assert _record(root, "op-syn-s")["status"] == "pending"
+
+
+def test_attested_approve_rejects_missing_blank_fabricated_and_replay(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    root = _submit_pair(open_vault)
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    assert main([
+        "--root", str(root), "triage", "approve", "op-syn-s",
+        "--owner-quote", " ", "--channel", "leader-chat",
+    ]) == 2
+    assert main(["--root", str(root), *_attested_cli_args("approve", "op-syn-s", "yes")]) == 2
+    token = json.loads(sign(vault, "op-syn-s", "approve", "yes", "one-use"))
+    token["payload"]["quote"] = "fabricated"
+    monkeypatch.setenv(attestation_mod.ATTESTATION_ENV, json.dumps(token))
+    assert main([
+        "--root", str(root), *_attested_cli_args("approve", "op-syn-s", "fabricated")
+    ]) == 2
+    valid = sign(vault, "op-syn-s", "approve", "yes", "one-use-valid")
+    monkeypatch.setenv(attestation_mod.ATTESTATION_ENV, valid)
+    assert main(["--root", str(root), *_attested_cli_args("approve", "op-syn-s", "yes")]) == 0
+    monkeypatch.setenv(attestation_mod.ATTESTATION_ENV, valid)
+    assert main(["--root", str(root), *_attested_cli_args("approve", "op-syn-s", "yes")]) == 2
+
+
+def test_attested_reject_requires_authentication_and_records_quote(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    root = _submit_pair(open_vault)
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    quote = "Reject this proposal."
+    assert main(["--root", str(root), *_attested_cli_args("reject", "op-syn-s", quote)]) == 2
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, "op-syn-s", "reject", quote, "chat-reject-1"),
+    )
+    assert main([
+        "--root", str(root), *_harness_attested_cli_args("reject", "op-syn-s", quote)
+    ]) == 0
+    record = _record(root, "op-syn-s")
+    assert record["status"] == "rejected"
+    assert record["decision"]["attestation"]["owner_quote"] == quote
+
+
+def test_installed_denials_keep_plain_calls_out_and_route_attested_calls_in():
+    plain = "lexicon triage approve op-syn-s"
+    attested = (
+        'lexicon triage --owner-quote "yes" --channel leader-chat '
+        "approve op-syn-s"
+    )
+    claude_patterns = [
+        rule.removeprefix("Bash(").removesuffix(")")
+        for rule in deny_rules.CLAUDE_DENY_RULES
+    ]
+    assert any(fnmatch.fnmatchcase(plain, pattern) for pattern in claude_patterns)
+    assert not any(fnmatch.fnmatchcase(attested, pattern) for pattern in claude_patterns)
+
+    plain_tokens = plain.split()
+    attested_tokens = [
+        "lexicon", "triage", "--owner-quote", "yes", "--channel",
+        "leader-chat", "approve", "op-syn-s",
+    ]
+    codex_patterns = deny_rules.desired_codex_patterns()
+    assert any(plain_tokens[:len(pattern)] == pattern for pattern in codex_patterns)
+    assert not any(attested_tokens[:len(pattern)] == pattern for pattern in codex_patterns)
