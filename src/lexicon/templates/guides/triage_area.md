@@ -130,10 +130,17 @@ IDs awaiting the owner, and the suggested next kick.
   default to `require_approval`). Approval revalidates the proposed
   revision before writing; a stale proposal returns to the agent for
   revision and fresh approval.
-- Agents never run `lexicon triage approve` or
-  `lexicon triage reject`, on the CLI or through MCP (there are no
-  approve or reject tools). Surface waiting items with IDs, summaries,
-  and diffs and wait for the owner.
+- Agents never decide approval. Surface waiting items with IDs, summaries,
+  and diffs and wait for the owner. A direct owner CLI decision remains
+  interactive through `lexicon triage approve` or `lexicon triage reject`.
+  When the owner replies in an authenticated `leader-chat` or
+  `huddo` channel, the chat bridge may supply signed one-time evidence and the
+  agent may relay that exact decision through the installed harness denial with
+  `lexicon triage --owner-quote "<verbatim owner words>" --channel <channel>
+  approve <id>` (or `reject`). The equivalent owner-terminal spelling places
+  the two options after the item ID.
+  Lexicon rejects plain quote text, wrong/replayed evidence, or evidence bound
+  to another item or action. There are no approve or reject MCP tools.
 - In harness permissions, deny agents
   `lexicon triage approve|reject` (`lexicon setup --fix-deny` or
   `lexicon doctor --fix` installs those rules).

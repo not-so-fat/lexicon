@@ -4,9 +4,9 @@ The agent submits plans through :mod:`lexicon.triage.submit`; the owner
 decides them here. :func:`list_pending` shows each waiting item with its
 diff and sources. :func:`approve` revalidates and applies exactly the
 submitted revision, then releases dependents. :func:`reject` records the
-decision and cancels dependents. Approval never runs over MCP and the CLI
-requires an interactive owner confirmation on a TTY (see
-:mod:`lexicon.commands.triage`).
+decision and cancels dependents. Approval never runs over MCP. The CLI
+requires either interactive owner confirmation on a TTY or a signed,
+one-time owner-chat attestation (see :mod:`lexicon.commands.triage`).
 
 A pending change never alters the vault before approval, and retries never
 duplicate: approving an applied record (or rejecting a rejected one) is a
@@ -42,6 +42,61 @@ def _skipped() -> tuple[dict, dict]:
 def _one_line(value: object) -> str:
     """Collapse ``value`` to a single whitespace-separated line."""
     return " ".join(str(value or "").split())
+
+
+def _decision_record(
+    decision: str,
+    decided_by: str,
+    stamped: str,
+    note: str | None,
+    attestation: dict | None,
+) -> dict:
+    value = {"decision": decision, "by": decided_by, "at": stamped, "note": note}
+    if attestation is not None:
+        value["attestation"] = dict(attestation)
+    return value
+
+
+def _audit_log_suffix(attestation: dict | None) -> str:
+    if attestation is None:
+        return ""
+    quote = str(attestation["owner_quote"])
+    indented = "\n".join(f"    {line}" for line in quote.split("\n"))
+    return (
+        f"\n  - owner attestation: {attestation['evidence_id']}"
+        f"\n  - verified approver: {attestation['approver']}"
+        f"\n  - channel: {attestation['channel']}"
+        f"\n  - owner time: {attestation['owner_time']}"
+        f"\n  - verbatim owner quote:\n{indented}"
+    )
+
+
+def _commit_message(action: str, op_id: str, attestation: dict | None, detail: str = "") -> str:
+    subject = f"{action} {op_id}{detail}"
+    if attestation is None:
+        return subject
+    return (
+        f"{subject}\n\n"
+        f"Owner-attestation: {attestation['evidence_id']}\n"
+        f"Owner-approver: {attestation['approver']}\n"
+        f"Owner-channel: {attestation['channel']}\n"
+        f"Owner-time: {attestation['owner_time']}\n"
+        f"Owner-quote:\n{attestation['owner_quote']}"
+    )
+
+
+def _ensure_attestation_unused(by_id: dict[str, dict], attestation: dict | None) -> None:
+    """Recheck one-time evidence while holding the vault write lock."""
+    if attestation is None:
+        return
+    evidence_id = attestation.get("evidence_id")
+    for prior in by_id.values():
+        used = ((prior.get("decision") or {}).get("attestation") or {}).get("evidence_id")
+        if used == evidence_id:
+            raise LexiconError(
+                "owner_attestation_replayed",
+                "owner attestation evidence has already been used",
+            )
 
 
 def list_pending(vault: Vault, area: str | None = None, include_all: bool = False) -> dict:
@@ -209,6 +264,7 @@ def approve(
     decided_by: str,
     note: str | None = None,
     now: datetime | None = None,
+    attestation: dict | None = None,
 ) -> tuple[dict, int]:
     """Approve one pending item: revalidate and apply exactly that revision.
 
@@ -224,6 +280,7 @@ def approve(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        _ensure_attestation_unused(by_id, attestation)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
@@ -249,7 +306,7 @@ def approve(
 
         errors = _revalidate(vault, record, by_id)
         stamped = datetime.now(timezone.utc).isoformat()
-        decision = {"decision": "approved", "by": decided_by, "at": stamped, "note": note}
+        decision = _decision_record("approved", decided_by, stamped, note, attestation)
         if errors:
             reason = str(errors[0]["code"])
             record["status"] = "stale"
@@ -261,7 +318,9 @@ def approve(
             line = f"- {stamp} stale {op_id} by {decided_by}: {detail}"
             if note:
                 line += f" — note: {_one_line(note)}"
-            with write_session(vault, f"approve {op_id} (stale)") as session:
+            line += _audit_log_suffix(attestation)
+            message = _commit_message("approve", op_id, attestation, " (stale)")
+            with write_session(vault, message) as session:
                 session.write_text(record_rel(op_id), dump_record(record))
                 log_path = _append_log_line(session, vault, record, moment, line)
             assert session.result is not None
@@ -282,7 +341,7 @@ def approve(
                 "index": session.result["index"],
             }, 1
 
-        with write_session(vault, f"approve {op_id}") as session:
+        with write_session(vault, _commit_message("approve", op_id, attestation)) as session:
             applied = apply_record(vault, session, record)
             record["status"] = "applied"
             record["decision"] = decision
@@ -339,6 +398,7 @@ def approve(
                 line += f" — note: {_one_line(note)}"
             if released:
                 line += f" — released: {', '.join(released)}"
+            line += _audit_log_suffix(attestation)
             log_path = _append_log_line(session, vault, record, moment, line)
         assert session.result is not None
         return {
@@ -379,6 +439,7 @@ def reject(
     decided_by: str,
     note: str | None = None,
     now: datetime | None = None,
+    attestation: dict | None = None,
 ) -> tuple[dict, int]:
     """Reject one pending item and cancel its dependents transitively.
 
@@ -390,6 +451,7 @@ def reject(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        _ensure_attestation_unused(by_id, attestation)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
@@ -412,7 +474,7 @@ def reject(
             return _not_pending("reject", record)
 
         stamped = datetime.now(timezone.utc).isoformat()
-        decision = {"decision": "rejected", "by": decided_by, "at": stamped, "note": note}
+        decision = _decision_record("rejected", decided_by, stamped, note, attestation)
         record["status"] = "rejected"
         record["decision"] = decision
         record["updated_at"] = stamped
@@ -439,7 +501,8 @@ def reject(
             line += f" — note: {_one_line(note)}"
         if cancelled:
             line += f" — cancelled: {', '.join(cancelled)}"
-        with write_session(vault, f"reject {op_id}") as session:
+        line += _audit_log_suffix(attestation)
+        with write_session(vault, _commit_message("reject", op_id, attestation)) as session:
             session.write_text(record_rel(op_id), dump_record(record))
             for dependent_id in cancelled:
                 session.write_text(record_rel(dependent_id), dump_record(by_id[dependent_id]))

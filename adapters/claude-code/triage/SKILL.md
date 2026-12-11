@@ -6,7 +6,7 @@ description: Process new vault sources or run the objectives review via triage
 # Lexicon triage
 
 Use when asked to triage, process new sources, or run the objectives review.
-Run commands from the vault root. Never approve or reject as the agent.
+Run commands from the vault root. Never decide approval or rejection as the agent.
 
 List what awaits triage:
 
@@ -28,8 +28,13 @@ Surface waiting items with their IDs, summaries, and diffs for the owner:
 lexicon triage pending
 ```
 
-Approval is owner-only on the CLI (`lexicon triage approve <id>` and
-`lexicon triage reject <id>`); deny both to agents in harness permissions.
+Approval is owner-only. Direct CLI use (`lexicon triage approve <id>` and
+`lexicon triage reject <id>`) stays interactive and denied to agents. After an
+explicit reply in authenticated `leader-chat` or `huddo`, relay only the signed
+one-time attestation supplied by that channel, with the owner's exact words in
+`lexicon triage --owner-quote "<verbatim>" --channel <channel> approve <id>`
+(or `reject`). This flag-first spelling is the authenticated exception to the
+installed static denial. Never invent or paraphrase a quote.
 The objectives review is the same flow with `"kind": "review"` and its log
 under `Metadata/review/`.
 

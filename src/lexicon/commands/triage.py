@@ -7,17 +7,29 @@ import sys
 
 from lexicon.errors import LexiconError
 from lexicon.triage.approval import approve, list_pending, reject
+from lexicon.triage.attestation import CHANNELS, verify_from_environment
 from lexicon.triage.plan import parse_plan
 from lexicon.triage.queue import build_queue
 from lexicon.triage.records import read_record
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import resolve_root
 
-OWNER_ONLY = "Owner-only: harness permissions should deny agents `lexicon triage approve|reject`."
+OWNER_ONLY = (
+    "Owner-only: harness permissions should deny unattested agents "
+    "`lexicon triage approve|reject`; signed chat evidence is verified by Lexicon."
+)
 
 
 def register(subparsers) -> None:
     parser = subparsers.add_parser("triage", help="Triage queue, plan submit, and approval.")
+    parser.add_argument(
+        "--owner-quote", dest="triage_owner_quote", default=None,
+        help="Verbatim owner words for a signed chat-attested decision.",
+    )
+    parser.add_argument(
+        "--channel", dest="triage_channel", choices=CHANNELS, default=None,
+        help="Authenticated owner chat channel for --owner-quote.",
+    )
     nested = parser.add_subparsers(dest="triage_command", metavar="triage-command")
     nested.required = True
     queue_parser = nested.add_parser("queue", help="List source revisions awaiting triage.")
@@ -43,6 +55,14 @@ def register(subparsers) -> None:
     approve_parser.add_argument("id", help="Approval item ID.")
     approve_parser.add_argument("--note", default=None, help="Decision note for the log.")
     approve_parser.add_argument(
+        "--owner-quote", default=None,
+        help="Verbatim owner words (requires authenticated chat attestation).",
+    )
+    approve_parser.add_argument(
+        "--channel", choices=CHANNELS, default=None,
+        help="Authenticated owner chat channel for --owner-quote.",
+    )
+    approve_parser.add_argument(
         "--yes", action="store_true",
         help="Skip the interactive confirmation (still requires a TTY).",
     )
@@ -57,6 +77,14 @@ def register(subparsers) -> None:
     )
     reject_parser.add_argument("id", help="Approval item ID.")
     reject_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    reject_parser.add_argument(
+        "--owner-quote", default=None,
+        help="Verbatim owner words (requires authenticated chat attestation).",
+    )
+    reject_parser.add_argument(
+        "--channel", choices=CHANNELS, default=None,
+        help="Authenticated owner chat channel for --owner-quote.",
+    )
     reject_parser.add_argument(
         "--yes", action="store_true",
         help="Skip the interactive confirmation (still requires a TTY).",
@@ -113,6 +141,40 @@ def _show_proposal(verb: str, record: dict) -> None:
 
 
 def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
+    if (
+        args.owner_quote is not None
+        and args.triage_owner_quote is not None
+        and args.owner_quote != args.triage_owner_quote
+    ):
+        raise LexiconError("invalid_owner_attestation", "conflicting --owner-quote values")
+    if (
+        args.channel is not None
+        and args.triage_channel is not None
+        and args.channel != args.triage_channel
+    ):
+        raise LexiconError("invalid_owner_attestation", "conflicting --channel values")
+    owner_quote = args.owner_quote if args.owner_quote is not None else args.triage_owner_quote
+    channel = args.channel if args.channel is not None else args.triage_channel
+    if owner_quote is not None or channel is not None:
+        if owner_quote is None or not owner_quote.strip():
+            raise LexiconError("owner_quote_required", "--owner-quote must not be blank")
+        if channel is None:
+            raise LexiconError("owner_channel_required", "--channel is required with --owner-quote")
+        vault = resolve_root(explicit=args.root)
+        attestation = verify_from_environment(
+            vault,
+            item_id=args.id,
+            action=verb,
+            owner_quote=owner_quote,
+            channel=channel,
+        )
+        return decide(
+            vault,
+            args.id,
+            attestation.approver,
+            note=args.note,
+            attestation=attestation.as_dict(),
+        )
     _require_owner_tty()
     vault = resolve_root(explicit=args.root)
     record = read_record(vault, args.id)
