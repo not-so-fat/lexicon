@@ -100,6 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.4.0] - 2026-12-11
+
+Owner approves Lexicon triage by replying with a quote (--owner-quote, NOT-842) and the scheduled Fireflies fetch advances past zero-sentence transcripts (NOT-828)
+
+- caa041f Owner approves Lexicon triage by replying to the leader; no CLI typing (#52)
+- c5023be lexicon: Advance scheduled Fireflies fetch past zero-sentence transcripts (#51)
+
 ## [0.3.5] - 2026-12-10
 
 Flag sparse Fireflies transcripts and add per-account Fireflies checkpoint, backfill, and in-place revisions
