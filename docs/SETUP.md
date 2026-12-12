@@ -275,7 +275,18 @@ lexicon triage approve <id> --owner-quote "<verbatim>" \
   --source 'huddo:<room>/<message-id>'
 ```
 
-Claude transcript paths resolve inside `${LEXICON_CLAUDE_TRANSCRIPT_ROOT:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}`. Lexicon selects the exact JSONL entry by its `uuid` and accepts only actual user-role text; assistant content, tool calls, and tool results do not count. Huddo verification fetches `GET $LEXICON_HUDDO_API_URL/rooms/<room>/messages/<message-id>` with `Authorization: Bearer $LEXICON_HUDDO_API_TOKEN`. The response contract is `{"id": ..., "room": ..., "sender_id": ..., "text": ...}`. Configure the server-authenticated owner ID in the vault marker:
+Install the channel trust configuration at `/etc/lexicon/source-evidence.json` as a root-owned regular file that is not writable by group or others:
+
+```json
+{
+  "version": 1,
+  "claude_transcript_root": "/harness/claude/projects",
+  "huddo_api_url": "https://huddo.example/api",
+  "huddo_api_token": "<authenticated API token>"
+}
+```
+
+Only configure the source types this host uses. Claude transcript paths resolve inside the configured absolute harness transcript root. Lexicon selects the exact JSONL entry by its `uuid` and accepts only actual user-role text; assistant content, tool calls, and tool results do not count. Huddo verification fetches `GET <huddo_api_url>/rooms/<room>/messages/<message-id>` with the configured bearer token. The pinned URL must use HTTPS without embedded credentials, a query, or a fragment, and redirects to another origin are rejected. Process environment variables, including `HOME`, `CLAUDE_CONFIG_DIR`, `LEXICON_CLAUDE_TRANSCRIPT_ROOT`, `LEXICON_HUDDO_API_URL`, and `LEXICON_HUDDO_API_TOKEN`, cannot redirect either trust source. The response contract is `{"id": ..., "room": ..., "sender_id": ..., "text": ...}`. Configure the server-authenticated owner ID in the vault marker:
 
 ```toml
 [triage]

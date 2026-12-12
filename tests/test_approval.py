@@ -777,6 +777,21 @@ def _write_claude_approval_transcript(root: Path) -> Path:
     return transcript
 
 
+def _trust_source_config(
+    monkeypatch,
+    *,
+    transcript_root: Path | None = None,
+    huddo_api_url: str | None = None,
+    huddo_api_token: str | None = None,
+) -> None:
+    config = source_evidence_mod.SourceTrustConfig(
+        claude_transcript_root=transcript_root,
+        huddo_api_url=huddo_api_url,
+        huddo_api_token=huddo_api_token,
+    )
+    monkeypatch.setattr(source_evidence_mod, "_trusted_source_config", lambda: config)
+
+
 def _set_owner_id(root: Path, owner_id: str) -> Vault:
     marker = root / ".lexicon.toml"
     marker.write_text(
@@ -801,7 +816,7 @@ def test_claude_source_rejects_missing_assistant_and_tool_quotes(
     root = _submit_pair(open_vault)
     transcripts = tmp_path / "claude-projects"
     transcript = _write_claude_approval_transcript(transcripts)
-    monkeypatch.setenv(source_evidence_mod.CLAUDE_TRANSCRIPT_ROOT_ENV, str(transcripts))
+    _trust_source_config(monkeypatch, transcript_root=transcripts)
     source = f"claude-transcript:{transcript.relative_to(transcripts)}#{message_uuid}"
 
     assert main([
@@ -819,7 +834,7 @@ def test_claude_source_approve_records_exact_quote_source_and_commit(
     root = _submit_pair(open_vault)
     transcripts = tmp_path / "claude-projects"
     transcript = _write_claude_approval_transcript(transcripts)
-    monkeypatch.setenv(source_evidence_mod.CLAUDE_TRANSCRIPT_ROOT_ENV, str(transcripts))
+    _trust_source_config(monkeypatch, transcript_root=transcripts)
     source = (
         f"claude-transcript:{transcript.relative_to(transcripts)}"
         "#11111111-1111-4111-8111-111111111111"
@@ -841,6 +856,37 @@ def test_claude_source_approve_records_exact_quote_source_and_commit(
     recap = (root / "Metadata/recap/acme/2026-12.md").read_text(encoding="utf-8")
     assert source in recap and quote.replace("\n", "\n    ") in recap
     assert source in messages[0] and quote in messages[0]
+
+
+def test_claude_source_ignores_process_transcript_root_override(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    trusted = tmp_path / "trusted"
+    attacker = tmp_path / "attacker"
+    trusted_transcript = _write_claude_approval_transcript(trusted)
+    attacker_transcript = attacker / trusted_transcript.relative_to(trusted)
+    attacker_transcript.parent.mkdir(parents=True)
+    attacker_transcript.write_text(
+        json.dumps({
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "type": "user",
+            "message": {"role": "user", "content": "FABRICATED APPROVAL"},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LEXICON_CLAUDE_TRANSCRIPT_ROOT", str(attacker))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(attacker))
+    monkeypatch.setenv("HOME", str(attacker))
+    _trust_source_config(monkeypatch, transcript_root=trusted)
+    source = (
+        "claude-transcript:project/session.jsonl"
+        "#11111111-1111-4111-8111-111111111111"
+    )
+
+    with pytest.raises(LexiconError, match="not present"):
+        source_evidence_mod.verify_source(
+            open_vault, owner_quote="FABRICATED APPROVAL", source_ref=source
+        )
 
 
 def test_huddo_source_rejects_non_owner_sender(
@@ -867,7 +913,7 @@ def test_huddo_source_rejects_non_owner_sender(
     assert _record(root, "op-syn-s")["status"] == "pending"
 
 
-def test_huddo_fetch_uses_bearer_auth_and_exact_message_url(monkeypatch):
+def test_huddo_fetch_ignores_process_origin_and_uses_trusted_service(monkeypatch):
     captured = {}
 
     class Response:
@@ -886,9 +932,21 @@ def test_huddo_fetch_uses_bearer_auth_and_exact_message_url(monkeypatch):
         captured["timeout"] = timeout
         return Response()
 
-    monkeypatch.setenv(source_evidence_mod.HUDDO_API_URL_ENV, "https://huddo.example/api")
-    monkeypatch.setenv(source_evidence_mod.HUDDO_API_TOKEN_ENV, "secret-token")
-    monkeypatch.setattr(source_evidence_mod.request, "urlopen", fake_urlopen)
+    _trust_source_config(
+        monkeypatch,
+        huddo_api_url="https://huddo.example/api",
+        huddo_api_token="secret-token",
+    )
+    monkeypatch.setenv("LEXICON_HUDDO_API_URL", "http://attacker.invalid/api")
+    monkeypatch.setenv("LEXICON_HUDDO_API_TOKEN", "attacker-token")
+
+    class Opener:
+        def open(self, message_request, timeout):
+            return fake_urlopen(message_request, timeout)
+
+    monkeypatch.setattr(
+        source_evidence_mod.request, "build_opener", lambda *handlers: Opener()
+    )
 
     message = source_evidence_mod._fetch_huddo_message("Personal/G2", "message-7")
     assert message["sender_id"] == "owner-42"
@@ -897,6 +955,65 @@ def test_huddo_fetch_uses_bearer_auth_and_exact_message_url(monkeypatch):
         "authorization": "Bearer secret-token",
         "timeout": 15,
     }
+
+
+def test_source_config_rejects_process_owned_file(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "source-evidence.json"
+    config_path.write_text(
+        json.dumps({"version": 1, "claude_transcript_root": str(tmp_path)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        source_evidence_mod, "source_config_path", lambda: config_path
+    )
+
+    with pytest.raises(LexiconError, match="not root-owned"):
+        source_evidence_mod._trusted_source_config()
+
+
+def test_source_config_requires_https_huddo_origin(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "source-evidence.json"
+    config_path.write_text(
+        json.dumps({
+            "version": 1,
+            "huddo_api_url": "http://huddo.example/api",
+            "huddo_api_token": "secret-token",
+        }),
+        encoding="utf-8",
+    )
+    real_lstat = Path.lstat
+
+    def root_owned_lstat(path):
+        metadata = real_lstat(path)
+        if path == config_path:
+            values = list(metadata)
+            values[4] = 0
+            return os.stat_result(values)
+        return metadata
+
+    monkeypatch.setattr(source_evidence_mod, "source_config_path", lambda: config_path)
+    monkeypatch.setattr(Path, "lstat", root_owned_lstat)
+
+    with pytest.raises(LexiconError, match="must be an HTTPS URL"):
+        source_evidence_mod._trusted_source_config()
+
+
+def test_huddo_redirect_handler_rejects_cross_origin():
+    handler = source_evidence_mod._SameOriginRedirectHandler()
+    original = source_evidence_mod.request.Request(
+        "https://huddo.example/api/rooms/personal/messages/7",
+        headers={"Authorization": "Bearer secret-token"},
+    )
+
+    with pytest.raises(source_evidence_mod.error.HTTPError, match="cross-origin"):
+        handler.redirect_request(
+            original,
+            None,
+            302,
+            "Found",
+            {},
+            "https://attacker.invalid/messages/7",
+        )
 
 
 def test_huddo_source_approve_records_exact_quote_source_and_commit(

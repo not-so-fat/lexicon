@@ -9,7 +9,7 @@ the vault's configured owner ID.
 from __future__ import annotations
 
 import json
-import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from urllib import error, parse, request
@@ -19,9 +19,16 @@ from lexicon.vault import Vault
 
 CLAUDE_SOURCE_PREFIX = "claude-transcript:"
 HUDDO_SOURCE_PREFIX = "huddo:"
-CLAUDE_TRANSCRIPT_ROOT_ENV = "LEXICON_CLAUDE_TRANSCRIPT_ROOT"
-HUDDO_API_URL_ENV = "LEXICON_HUDDO_API_URL"
-HUDDO_API_TOKEN_ENV = "LEXICON_HUDDO_API_TOKEN"
+SYSTEM_SOURCE_CONFIG_PATH = Path("/etc/lexicon/source-evidence.json")
+
+
+@dataclass(frozen=True)
+class SourceTrustConfig:
+    """Administrator-pinned locations and credentials for source evidence."""
+
+    claude_transcript_root: Path | None
+    huddo_api_url: str | None
+    huddo_api_token: str | None
 
 
 @dataclass(frozen=True)
@@ -48,28 +55,97 @@ def _invalid(message: str, code: str = "invalid_owner_source") -> LexiconError:
     return LexiconError(code, message)
 
 
-def claude_transcript_root() -> Path:
-    """Return the harness-owned directory containing Claude JSONL sessions."""
-    explicit = os.environ.get(CLAUDE_TRANSCRIPT_ROOT_ENV, "").strip()
-    if explicit:
-        return Path(explicit).expanduser().resolve()
-    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    base = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
-    return (base / "projects").resolve()
+def source_config_path() -> Path:
+    """Return the environment-independent source-evidence trust anchor."""
+    return SYSTEM_SOURCE_CONFIG_PATH
+
+
+def _trusted_source_config() -> SourceTrustConfig:
+    path = source_config_path()
+    try:
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise _invalid(f"trusted source-evidence config must be a regular file: {path}")
+        if metadata.st_uid != 0:
+            raise _invalid(f"trusted source-evidence config is not root-owned: {path}")
+        if metadata.st_mode & 0o022:
+            raise _invalid(
+                f"trusted source-evidence config is group/world writable: {path}"
+            )
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except LexiconError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise _invalid(f"cannot read trusted source-evidence config: {path}") from exc
+    allowed = {
+        "version",
+        "claude_transcript_root",
+        "huddo_api_url",
+        "huddo_api_token",
+    }
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != 1
+        or not set(raw).issubset(allowed)
+    ):
+        raise _invalid("trusted source-evidence config has an unsupported format")
+
+    transcript_value = raw.get("claude_transcript_root")
+    if transcript_value is not None and (
+        not isinstance(transcript_value, str) or not Path(transcript_value).is_absolute()
+    ):
+        raise _invalid("trusted Claude transcript root must be an absolute path")
+    transcript_root = (
+        Path(transcript_value).resolve() if isinstance(transcript_value, str) else None
+    )
+
+    huddo_api_url = raw.get("huddo_api_url")
+    if huddo_api_url is not None:
+        if not isinstance(huddo_api_url, str):
+            raise _invalid("trusted Huddo API URL must be a string")
+        parsed = parse.urlsplit(huddo_api_url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise _invalid(
+                "trusted Huddo API URL must be an HTTPS URL without credentials, "
+                "query, or fragment"
+            )
+    huddo_api_token = raw.get("huddo_api_token")
+    if huddo_api_token is not None and (
+        not isinstance(huddo_api_token, str) or not huddo_api_token.strip()
+    ):
+        raise _invalid("trusted Huddo API token must be a non-blank string")
+    return SourceTrustConfig(
+        claude_transcript_root=transcript_root,
+        huddo_api_url=huddo_api_url,
+        huddo_api_token=(
+            huddo_api_token.strip() if isinstance(huddo_api_token, str) else None
+        ),
+    )
 
 
 def _resolve_transcript_path(value: str) -> Path:
     if not value:
         raise _invalid("Claude transcript source path must not be blank")
-    root = claude_transcript_root()
-    candidate = Path(value).expanduser()
+    root = _trusted_source_config().claude_transcript_root
+    if root is None:
+        raise _invalid("trusted source-evidence config has no Claude transcript root")
+    candidate = Path(value)
     if not candidate.is_absolute():
         candidate = root / candidate
     try:
         resolved = candidate.resolve(strict=True)
         resolved.relative_to(root)
     except (OSError, ValueError) as exc:
-        raise _invalid("Claude transcript source must be inside the harness transcript root") from exc
+        raise _invalid(
+            "Claude transcript source must be inside the harness transcript root"
+        ) from exc
     if not resolved.is_file():
         raise _invalid("Claude transcript source is not a file")
     return resolved
@@ -77,7 +153,11 @@ def _resolve_transcript_path(value: str) -> Path:
 
 def _user_text(entry: object) -> str | None:
     """Extract real user-authored text, never assistant or tool content."""
-    if not isinstance(entry, dict) or entry.get("type") != "user" or entry.get("isMeta") is True:
+    if (
+        not isinstance(entry, dict)
+        or entry.get("type") != "user"
+        or entry.get("isMeta") is True
+    ):
         return None
     message = entry.get("message")
     if not isinstance(message, dict) or message.get("role") != "user":
@@ -89,7 +169,11 @@ def _user_text(entry: object) -> str | None:
         return None
     blocks = []
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+        if (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ):
             blocks.append(block["text"])
     return "\n".join(blocks) if blocks else None
 
@@ -143,12 +227,31 @@ def _huddo_message_url(base_url: str, room: str, message_id: str) -> str:
     )
 
 
+def _url_origin(value: str) -> tuple[str, str, int]:
+    parsed = parse.urlsplit(value)
+    if parsed.scheme != "https" or parsed.hostname is None:
+        raise _invalid("Huddo redirects must use authenticated HTTPS transport")
+    return parsed.scheme, parsed.hostname.lower(), parsed.port or 443
+
+
+class _SameOriginRedirectHandler(request.HTTPRedirectHandler):
+    """Follow only redirects that preserve the pinned authenticated origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _url_origin(req.full_url) != _url_origin(newurl):
+            raise error.HTTPError(
+                newurl, code, "cross-origin Huddo redirect rejected", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_huddo_message(room: str, message_id: str) -> dict:
-    base_url = os.environ.get(HUDDO_API_URL_ENV, "").strip()
-    token = os.environ.get(HUDDO_API_TOKEN_ENV, "").strip()
+    config = _trusted_source_config()
+    base_url = config.huddo_api_url
+    token = config.huddo_api_token
     if not base_url or not token:
         raise _invalid(
-            f"Huddo verification requires {HUDDO_API_URL_ENV} and {HUDDO_API_TOKEN_ENV}"
+            "trusted source-evidence config requires a Huddo API URL and token"
         )
     message_request = request.Request(
         _huddo_message_url(base_url, room, message_id),
@@ -156,7 +259,8 @@ def _fetch_huddo_message(room: str, message_id: str) -> dict:
         method="GET",
     )
     try:
-        with request.urlopen(message_request, timeout=15) as response:
+        opener = request.build_opener(_SameOriginRedirectHandler())
+        with opener.open(message_request, timeout=15) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError, error.HTTPError) as exc:
         raise _invalid("cannot fetch authenticated Huddo message") from exc
