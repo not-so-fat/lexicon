@@ -944,6 +944,7 @@ def test_huddo_fetch_ignores_process_origin_and_uses_trusted_service(monkeypatch
         def open(self, message_request, timeout):
             return fake_urlopen(message_request, timeout)
 
+    monkeypatch.setattr(source_evidence_mod, "_huddo_ssl_context", object)
     monkeypatch.setattr(
         source_evidence_mod.request, "build_opener", lambda *handlers: Opener()
     )
@@ -955,6 +956,84 @@ def test_huddo_fetch_ignores_process_origin_and_uses_trusted_service(monkeypatch
         "authorization": "Bearer secret-token",
         "timeout": 15,
     }
+
+
+def test_huddo_fetch_ignores_proxy_and_ca_environment(monkeypatch):
+    captured = {}
+
+    class ProtectedContext:
+        def load_verify_locations(self, *, cafile):
+            captured["cafile"] = cafile
+
+    protected_context = ProtectedContext()
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"id":"7","room":"personal","sender_id":"owner","text":"yes"}'
+
+    class Opener:
+        def open(self, message_request, timeout):
+            return Response()
+
+    def fake_ssl_context(protocol):
+        captured["protocol"] = protocol
+        return protected_context
+
+    def fake_build_opener(*handlers):
+        captured["handlers"] = handlers
+        return Opener()
+
+    _trust_source_config(
+        monkeypatch,
+        huddo_api_url="https://huddo.example/api",
+        huddo_api_token="secret-token",
+    )
+    monkeypatch.setenv("HTTPS_PROXY", "https://attacker.invalid:8443")
+    monkeypatch.setenv("ALL_PROXY", "https://attacker.invalid:8443")
+    monkeypatch.setenv("SSL_CERT_FILE", "/attacker/ca.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/attacker/certs")
+    monkeypatch.setenv("SSLKEYLOGFILE", "/attacker/tls.keys")
+    monkeypatch.setattr(
+        source_evidence_mod,
+        "_trusted_ca_bundle_path",
+        lambda: Path("/protected/system-ca.pem"),
+    )
+    monkeypatch.setattr(
+        source_evidence_mod.ssl,
+        "SSLContext",
+        fake_ssl_context,
+    )
+    monkeypatch.setattr(
+        source_evidence_mod.request, "build_opener", fake_build_opener
+    )
+
+    source_evidence_mod._fetch_huddo_message("personal", "7")
+
+    proxy_handler, https_handler, redirect_handler = captured["handlers"]
+    assert isinstance(proxy_handler, source_evidence_mod.request.ProxyHandler)
+    assert proxy_handler.proxies == {}
+    assert isinstance(https_handler, source_evidence_mod.request.HTTPSHandler)
+    assert https_handler._context is protected_context
+    assert isinstance(redirect_handler, source_evidence_mod._SameOriginRedirectHandler)
+    assert captured["protocol"] == source_evidence_mod.ssl.PROTOCOL_TLS_CLIENT
+    assert captured["cafile"] == "/protected/system-ca.pem"
+
+
+def test_huddo_ca_bundle_rejects_process_owned_file(tmp_path: Path, monkeypatch):
+    ca_bundle = tmp_path / "attacker-ca.pem"
+    ca_bundle.write_text("attacker CA", encoding="utf-8")
+    monkeypatch.setattr(
+        source_evidence_mod, "system_ca_bundle_path", lambda: ca_bundle
+    )
+
+    with pytest.raises(LexiconError, match="not root-owned"):
+        source_evidence_mod._huddo_ssl_context()
 
 
 def test_source_config_rejects_process_owned_file(tmp_path: Path, monkeypatch):

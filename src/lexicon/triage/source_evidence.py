@@ -9,6 +9,7 @@ the vault's configured owner ID.
 from __future__ import annotations
 
 import json
+import ssl
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from lexicon.vault import Vault
 CLAUDE_SOURCE_PREFIX = "claude-transcript:"
 HUDDO_SOURCE_PREFIX = "huddo:"
 SYSTEM_SOURCE_CONFIG_PATH = Path("/etc/lexicon/source-evidence.json")
+SYSTEM_CA_BUNDLE_PATH = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,37 @@ def _invalid(message: str, code: str = "invalid_owner_source") -> LexiconError:
 def source_config_path() -> Path:
     """Return the environment-independent source-evidence trust anchor."""
     return SYSTEM_SOURCE_CONFIG_PATH
+
+
+def system_ca_bundle_path() -> Path:
+    """Return the environment-independent CA bundle used for Huddo TLS."""
+    return SYSTEM_CA_BUNDLE_PATH
+
+
+def _trusted_ca_bundle_path() -> Path:
+    path = system_ca_bundle_path()
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise _invalid(f"cannot read trusted system CA bundle: {path}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise _invalid(f"trusted system CA bundle must be a regular file: {path}")
+    if metadata.st_uid != 0:
+        raise _invalid(f"trusted system CA bundle is not root-owned: {path}")
+    if metadata.st_mode & 0o022:
+        raise _invalid(f"trusted system CA bundle is group/world writable: {path}")
+    return path
+
+
+def _huddo_ssl_context() -> ssl.SSLContext:
+    """Build TLS trust without consulting caller-controlled CA environment."""
+    path = _trusted_ca_bundle_path()
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(path))
+    except OSError as exc:
+        raise _invalid(f"cannot load trusted system CA bundle: {path}") from exc
+    return context
 
 
 def _trusted_source_config() -> SourceTrustConfig:
@@ -259,7 +292,11 @@ def _fetch_huddo_message(room: str, message_id: str) -> dict:
         method="GET",
     )
     try:
-        opener = request.build_opener(_SameOriginRedirectHandler())
+        opener = request.build_opener(
+            request.ProxyHandler({}),
+            request.HTTPSHandler(context=_huddo_ssl_context()),
+            _SameOriginRedirectHandler(),
+        )
         with opener.open(message_request, timeout=15) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError, error.HTTPError) as exc:
