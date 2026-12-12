@@ -45,6 +45,7 @@ class Config:
     vault_id: str
     schema_version: int = SCHEMA_VERSION
     approval: dict = field(default_factory=dict)
+    owner_id: str | None = None
     sync_interval_minutes: int = DEFAULT_INTERVAL_MINUTES
     search_mode: str = DEFAULT_SEARCH_MODE
     search_qmd_bin: str | None = None
@@ -98,7 +99,12 @@ def load_config(root: str | Path) -> Config:
     triage = data.get("triage", {})
     if not isinstance(triage, dict):
         raise _invalid("[triage] must be a table")
-    _check_no_unknown(triage, {"approval"}, "[triage]")
+    _check_no_unknown(triage, {"approval", "owner_id"}, "[triage]")
+    owner_id = triage.get("owner_id")
+    if owner_id is not None and (
+        not isinstance(owner_id, str) or not owner_id.strip()
+    ):
+        raise _invalid("[triage] owner_id must be a non-blank string")
     approval_raw = triage.get("approval", {})
     if not isinstance(approval_raw, dict):
         raise _invalid("[triage.approval] must be a table")
@@ -153,6 +159,7 @@ def load_config(root: str | Path) -> Config:
         vault_id=vault_id,
         schema_version=schema_version,
         approval=approval,
+        owner_id=owner_id.strip() if isinstance(owner_id, str) else None,
         sync_interval_minutes=interval_minutes,
         search_mode=search_mode,
         search_qmd_bin=search_qmd_bin,

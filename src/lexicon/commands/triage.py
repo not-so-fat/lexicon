@@ -8,6 +8,7 @@ import sys
 from lexicon.errors import LexiconError
 from lexicon.triage.approval import approve, list_pending, reject
 from lexicon.triage.attestation import CHANNELS, verify_from_environment
+from lexicon.triage.source_evidence import verify_source
 from lexicon.triage.plan import parse_plan
 from lexicon.triage.queue import build_queue
 from lexicon.triage.records import read_record
@@ -16,7 +17,7 @@ from lexicon.vault import resolve_root
 
 OWNER_ONLY = (
     "Owner-only: harness permissions should deny unattested agents "
-    "`lexicon triage approve|reject`; signed chat evidence is verified by Lexicon."
+    "`lexicon triage approve|reject`; chat evidence is verified by Lexicon."
 )
 
 
@@ -29,6 +30,10 @@ def register(subparsers) -> None:
     parser.add_argument(
         "--channel", dest="triage_channel", choices=CHANNELS, default=None,
         help="Authenticated owner chat channel for --owner-quote.",
+    )
+    parser.add_argument(
+        "--source", dest="triage_source", default=None,
+        help="Verified owner message source for --owner-quote.",
     )
     nested = parser.add_subparsers(dest="triage_command", metavar="triage-command")
     nested.required = True
@@ -56,11 +61,15 @@ def register(subparsers) -> None:
     approve_parser.add_argument("--note", default=None, help="Decision note for the log.")
     approve_parser.add_argument(
         "--owner-quote", default=None,
-        help="Verbatim owner words (requires authenticated chat attestation).",
+        help="Verbatim owner words (requires --source or signed --channel evidence).",
     )
     approve_parser.add_argument(
         "--channel", choices=CHANNELS, default=None,
         help="Authenticated owner chat channel for --owner-quote.",
+    )
+    approve_parser.add_argument(
+        "--source", default=None,
+        help="claude-transcript:<path>#<uuid> or huddo:<room>/<message-id>.",
     )
     approve_parser.add_argument(
         "--yes", action="store_true",
@@ -85,6 +94,7 @@ def register(subparsers) -> None:
         "--channel", choices=CHANNELS, default=None,
         help="Authenticated owner chat channel for --owner-quote.",
     )
+    reject_parser.set_defaults(source=None)
     reject_parser.add_argument(
         "--yes", action="store_true",
         help="Skip the interactive confirmation (still requires a TTY).",
@@ -155,25 +165,44 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
         raise LexiconError("invalid_owner_attestation", "conflicting --channel values")
     owner_quote = args.owner_quote if args.owner_quote is not None else args.triage_owner_quote
     channel = args.channel if args.channel is not None else args.triage_channel
-    if owner_quote is not None or channel is not None:
+    if (
+        args.source is not None
+        and args.triage_source is not None
+        and args.source != args.triage_source
+    ):
+        raise LexiconError("invalid_owner_source", "conflicting --source values")
+    source = args.source if args.source is not None else args.triage_source
+    if source is not None and verb != "approve":
+        raise LexiconError("invalid_owner_source", "--source only supports approve")
+    if source is not None and channel is not None:
+        raise LexiconError(
+            "invalid_owner_evidence", "use --source or --channel, not both"
+        )
+    if owner_quote is not None or channel is not None or source is not None:
         if owner_quote is None or not owner_quote.strip():
             raise LexiconError("owner_quote_required", "--owner-quote must not be blank")
-        if channel is None:
-            raise LexiconError("owner_channel_required", "--channel is required with --owner-quote")
         vault = resolve_root(explicit=args.root)
-        attestation = verify_from_environment(
-            vault,
-            item_id=args.id,
-            action=verb,
-            owner_quote=owner_quote,
-            channel=channel,
-        )
+        if source is not None:
+            evidence = verify_source(vault, owner_quote=owner_quote, source_ref=source)
+        else:
+            if channel is None:
+                raise LexiconError(
+                    "owner_channel_required",
+                    "--channel or --source is required with --owner-quote",
+                )
+            evidence = verify_from_environment(
+                vault,
+                item_id=args.id,
+                action=verb,
+                owner_quote=owner_quote,
+                channel=channel,
+            )
         return decide(
             vault,
             args.id,
-            attestation.approver,
+            evidence.approver,
             note=args.note,
-            attestation=attestation.as_dict(),
+            attestation=evidence.as_dict(),
         )
     _require_owner_tty()
     vault = resolve_root(explicit=args.root)
