@@ -99,6 +99,26 @@ def test_missing_triage_block_defaults_all_to_require_approval(tmp_path):
     assert set(config.approval.values()) == {"require_approval"}
 
 
+def test_triage_owner_id_loads_for_authenticated_message_checks(tmp_path):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        'vault_id = "v1"\nschema_version = 1\n[triage]\nowner_id = "owner-42"\n',
+    )
+    assert load_config(tmp_path).owner_id == "owner-42"
+
+
+@pytest.mark.parametrize("owner_id", ["", "   ", 42, True])
+def test_bad_triage_owner_id_raises_invalid_marker(tmp_path, owner_id):
+    encoded = f'"{owner_id}"' if isinstance(owner_id, str) else str(owner_id).lower()
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        f'vault_id = "v1"\nschema_version = 1\n[triage]\nowner_id = {encoded}\n',
+    )
+    with pytest.raises(LexiconError) as excinfo:
+        load_config(tmp_path)
+    assert excinfo.value.code == "invalid_marker"
+
+
 def test_unknown_top_level_key_raises_invalid_marker(tmp_path):
     _write_marker(
         tmp_path / ".lexicon.toml",

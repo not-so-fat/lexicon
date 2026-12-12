@@ -53,8 +53,8 @@ _NEW_FILE_HEADER = (
 
 _MANAGED_COMMENT = (
     "# Lexicon owner-only triage deny rules (managed).",
-    "# Authenticated chat exceptions must carry --owner-quote and --channel;",
-    "# Lexicon still verifies signed, one-time evidence before changing state.",
+    "# Authenticated exceptions put --owner-quote plus --source or --channel",
+    "# before the verb; Lexicon verifies the evidence before changing state.",
     "# --root variants embed the configured vault path.",
 )
 

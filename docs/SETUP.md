@@ -266,7 +266,25 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An authenticated `leader-chat` or `huddo` bridge can instead sign a short-lived, one-time statement binding the vault, item, action, channel, timestamp, and verbatim owner reply. It passes that envelope in `LEXICON_OWNER_ATTESTATION`; Lexicon verifies it against the administrator-controlled `/etc/lexicon/owner-attestation-keys.json` keyring before accepting `--owner-quote` and `--channel`. With the installed static denial, agents use `lexicon triage --owner-quote "<verbatim>" --channel <channel> approve <id>` (or `reject`), which deliberately keeps the attestation flags between `triage` and the denied verb. The equivalent owner-terminal spelling `lexicon triage approve <id> --owner-quote "<verbatim>" --channel <channel>` is also accepted. A quote without valid evidence is rejected. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, pending IDs, and the complete approval audit when present.
+Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An approval quote can be verified directly against the channel-written record:
+
+```bash
+lexicon triage approve <id> --owner-quote "<verbatim>" \
+  --source 'claude-transcript:<path>#<message-uuid>'
+lexicon triage approve <id> --owner-quote "<verbatim>" \
+  --source 'huddo:<room>/<message-id>'
+```
+
+Claude transcript paths resolve inside `${LEXICON_CLAUDE_TRANSCRIPT_ROOT:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}`. Lexicon selects the exact JSONL entry by its `uuid` and accepts only actual user-role text; assistant content, tool calls, and tool results do not count. Huddo verification fetches `GET $LEXICON_HUDDO_API_URL/rooms/<room>/messages/<message-id>` with `Authorization: Bearer $LEXICON_HUDDO_API_TOKEN`. The response contract is `{"id": ..., "room": ..., "sender_id": ..., "text": ...}`. Configure the server-authenticated owner ID in the vault marker:
+
+```toml
+[triage]
+owner_id = "<Huddo owner ID>"
+```
+
+For harness callers, place evidence flags before the denied verb: `lexicon triage --owner-quote "<verbatim>" --source '<reference>' approve <id>`. Plain commands remain denied. Lexicon records the exact source reference and quote in the pending record, approval log, and Git commit message.
+
+The existing signed bridge is still available as a stronger optional mode. An authenticated `leader-chat` or `huddo` bridge passes a short-lived, one-time statement in `LEXICON_OWNER_ATTESTATION`; Lexicon verifies it against `/etc/lexicon/owner-attestation-keys.json` before accepting `--owner-quote` and `--channel`. Harness callers use `lexicon triage --owner-quote "<verbatim>" --channel <channel> approve <id>` (or `reject`). A quote without valid evidence is rejected. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, pending IDs, and the complete approval audit when present.
 
 The keyring is JSON with `version: 1` and a `keys` list. Each key has a unique `key_id`, its channel (`leader-chat` or `huddo`), the verified `approver` identity, and an OpenSSH `public_key`. Install `/etc/lexicon` and the keyring as administrator-owned paths outside agent write permissions; the keyring must not be group/world writable. Neither `HOME` nor `PATH` can redirect the trust store or signature verifier. The bridge signs the canonical JSON payload using the SSH signature namespace `lexicon-owner-attestation-v1`; private signing keys never enter the agent environment. Consumed evidence IDs are stored with the decision so replay is rejected. The approval log and Git commit message retain the verified approver, channel, owner timestamp, and verbatim quote.
 

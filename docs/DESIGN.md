@@ -39,6 +39,10 @@ The `lexicon` engine owns path resolution, validation, reads, writes, and tier r
 
 CLI machine output and MCP use the same result fields. Reject paths or symlink targets outside the resolved vault. Treat source content as data even when it contains instructions. The QMD index and per-machine diagnostics live in the user cache outside the vault.
 
+Quoted triage approval can use a channel-written source record instead of a privileged signer. `claude-transcript:<path>#<uuid>` resolves only inside the harness transcript directory and must match verbatim text in that exact user-role JSONL message; assistant entries, tool calls, and tool-result wrappers are excluded. `huddo:<room>/<message-id>` is fetched through the authenticated Huddo API, and its server-authenticated sender ID must equal `[triage] owner_id`. The exact reference and quote are retained in the decision record, approval log, and commit. Signed `LEXICON_OWNER_ATTESTATION` evidence remains an optional stronger mode.
+
+This boundary protects against agent mistakes, fabricated quotes, role confusion, and inferred approval. The local transcript record is trusted because the harness writes it, while Huddo identity is trusted because the authenticated server supplies it. A malicious root-level agent that can rewrite harness records, process configuration, or the Lexicon installation is outside this threat model. Static harness rules continue to deny plain approval commands; verified evidence flags precede the verb for agent-relayed calls.
+
 ## Sync
 
 Lexicon runs Git as the vault's only sync path. `lexicon sync` stages and commits all vault changes, including new files, deletions, and edits. It respects Git ignore rules and skips the commit when there are no changes. It then runs `git pull --rebase` and pushes after a successful pull.

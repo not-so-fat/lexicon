@@ -133,14 +133,17 @@ IDs awaiting the owner, and the suggested next kick.
 - Agents never decide approval. Surface waiting items with IDs, summaries,
   and diffs and wait for the owner. A direct owner CLI decision remains
   interactive through `lexicon triage approve` or `lexicon triage reject`.
-  When the owner replies in an authenticated `leader-chat` or
-  `huddo` channel, the chat bridge may supply signed one-time evidence and the
-  agent may relay that exact decision through the installed harness denial with
-  `lexicon triage --owner-quote "<verbatim owner words>" --channel <channel>
-  approve <id>` (or `reject`). The equivalent owner-terminal spelling places
-  the two options after the item ID.
-  Lexicon rejects plain quote text, wrong/replayed evidence, or evidence bound
-  to another item or action. There are no approve or reject MCP tools.
+  When the owner replies in chat, the agent may relay the exact quote with a
+  channel-written record: `lexicon triage --owner-quote "<verbatim owner
+  words>" --source 'claude-transcript:<path>#<uuid>' approve <id>` or the
+  equivalent `huddo:<room>/<message-id>` source. Lexicon accepts only user-role
+  transcript text and requires the authenticated Huddo sender to match the
+  configured owner. The signed one-time evidence supplied via a `--channel`
+  attestation remains an optional stronger mode (and also supports rejection).
+  Lexicon rejects plain
+  quote text, assistant/tool content, non-owner Huddo senders, wrong/replayed
+  evidence, or evidence bound to another item or action. There are no approve
+  or reject MCP tools.
 - In harness permissions, deny agents
   `lexicon triage approve|reject` (`lexicon setup --fix-deny` or
   `lexicon doctor --fix` installs those rules).

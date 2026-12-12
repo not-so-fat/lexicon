@@ -62,6 +62,13 @@ def _audit_log_suffix(attestation: dict | None) -> str:
         return ""
     quote = str(attestation["owner_quote"])
     indented = "\n".join(f"    {line}" for line in quote.split("\n"))
+    if attestation.get("mode") == "source":
+        return (
+            f"\n  - owner source: {attestation['source_ref']}"
+            f"\n  - verified approver: {attestation['approver']}"
+            f"\n  - channel: {attestation['channel']}"
+            f"\n  - verbatim owner quote:\n{indented}"
+        )
     return (
         f"\n  - owner attestation: {attestation['evidence_id']}"
         f"\n  - verified approver: {attestation['approver']}"
@@ -75,6 +82,14 @@ def _commit_message(action: str, op_id: str, attestation: dict | None, detail: s
     subject = f"{action} {op_id}{detail}"
     if attestation is None:
         return subject
+    if attestation.get("mode") == "source":
+        return (
+            f"{subject}\n\n"
+            f"Owner-source: {attestation['source_ref']}\n"
+            f"Owner-approver: {attestation['approver']}\n"
+            f"Owner-channel: {attestation['channel']}\n"
+            f"Owner-quote:\n{attestation['owner_quote']}"
+        )
     return (
         f"{subject}\n\n"
         f"Owner-attestation: {attestation['evidence_id']}\n"
