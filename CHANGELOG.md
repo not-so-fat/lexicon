@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.4.1] - 2026-12-11
+
+Approve Lexicon triage by verifying the owner quote against the owner's chat message (--source: Claude transcript or Huddo), no root keyring needed (NOT-851)
+
+- 41819cd NOT-851: Verify Lexicon triage approval against the owner’s chat message (#54)
+
 ## [0.4.0] - 2026-12-11
 
 Owner approves Lexicon triage by replying with a quote (--owner-quote, NOT-842) and the scheduled Fireflies fetch advances past zero-sentence transcripts (NOT-828)
