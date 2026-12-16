@@ -1436,3 +1436,114 @@ def test_cli_dedupe_dry_run_then_apply(open_vault: Vault, capsys):
     assert _record(root, "op-d1")["status"] == "superseded"
     assert _record(root, "op-d1")["superseded_by"] == "op-d2"
     assert _pending_ids(open_vault) == ["op-d2"]
+
+
+def test_submit_via_symlink_alias_supersedes_real_target(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    submit_plan(
+        open_vault, _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")]), now=NOW
+    )
+
+    # An in-vault symlink alias for the same file: proposals recorded
+    # against either spelling target one physical file.
+    (root / "Synthesis/alias.md").symlink_to("acme.md")
+    assert open_vault.canonical_rel("Synthesis/alias.md") == SYNTHESIS_PATH
+
+    plan_b = _plan(
+        open_vault,
+        [_synthesis_op(
+            open_vault, op_id="op-syn-b", target="Synthesis/alias.md",
+            expected_revision=open_vault.revision("Synthesis/alias.md"),
+            content=SYNTHESIS_NEW_2,
+        )],
+        plan_id="plan-2",
+    )
+    result_b, code_b = submit_plan(open_vault, plan_b, now=NOW)
+    assert code_b == 0
+    assert [op["id"] for op in result_b["pending"]] == ["op-syn-b"]
+    assert [(op["id"], op["superseded_by"]) for op in result_b["superseded"]] == [
+        ("op-syn-a", "op-syn-b")
+    ]
+    # Audit output and records keep each proposal's original target.
+    assert result_b["superseded"][0]["target"] == SYNTHESIS_PATH
+    record_a = _record(root, "op-syn-a")
+    assert record_a["status"] == "superseded"
+    assert record_a["superseded_by"] == "op-syn-b"
+    assert record_a["target"] == SYNTHESIS_PATH
+    assert _record(root, "op-syn-b")["target"] == "Synthesis/alias.md"
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+    recap = (root / "Metadata/recap/acme/2026-11.md").read_text(encoding="utf-8")
+    assert f"`{SYNTHESIS_PATH}`" in recap
+    assert "`Synthesis/alias.md`" in recap
+
+    decided, code = approve(open_vault, "op-syn-a", decided_by="owner")
+    assert code == 1
+    assert decided["error"]["code"] == "not_pending"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+
+    decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
+    assert code == 0
+    assert decided["status"] == "applied"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+    assert (root / "Synthesis/alias.md").is_symlink()
+
+
+def test_dedupe_groups_in_vault_symlink_alias(open_vault: Vault, capsys):
+    from lexicon.triage.dedupe import canonical_target
+
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, SUB_SYNTHESIS_PATH, SUB_SYNTHESIS)
+    # ``Alias/`` is a symlink to ``Synthesis/`` inside the vault, so
+    # ``Alias/acme.md`` and ``Synthesis/acme.md`` are the same file.
+    (root / "Alias").symlink_to(root / "Synthesis", target_is_directory=True)
+    assert canonical_target({"target": "Alias/acme.md"}, open_vault) == SYNTHESIS_PATH
+    assert canonical_target({"target": "Alias/acme.md"}) == "Alias/acme.md"
+
+    _craft_record(
+        root, "op-alias-old", target="Alias/acme.md",
+        created_at="2026-11-01T10:00:00+00:00",
+    )
+    _craft_record(root, "op-real-new", created_at="2026-11-02T10:00:00+00:00")
+    sub = _craft_record(
+        root, "op-sub-1", target=SUB_SYNTHESIS_PATH,
+        created_at="2026-11-03T10:00:00+00:00",
+    )
+
+    before = _snapshot(root)
+    preview, code = dedupe_pending(open_vault, now=NOW)
+    assert code == 0
+    assert preview["pending_before"] == 3
+    assert preview["superseded_count"] == 1
+    assert preview["duplicate_groups_before"] == 1
+    group = preview["groups"][0]
+    assert group["target"] == SYNTHESIS_PATH
+    assert group["targets"] == ["Alias/acme.md", SYNTHESIS_PATH]
+    assert group["keep"] == "op-real-new"
+    assert group["supersede"] == ["op-alias-old"]
+    assert _snapshot(root) == before
+
+    assert main(["--root", str(root), "triage", "dedupe"]) == 0
+    out = capsys.readouterr().out
+    assert "(also as Alias/acme.md)" in out
+    assert _snapshot(root) == before
+
+    applied_result, code = dedupe_pending(open_vault, apply=True, now=NOW)
+    assert code == 0
+    assert applied_result["superseded_ids"] == ["op-alias-old"]
+    record_old = _record(root, "op-alias-old")
+    assert record_old["status"] == "superseded"
+    assert record_old["superseded_by"] == "op-real-new"
+    assert record_old["target"] == "Alias/acme.md"
+    assert _record(root, "op-real-new")["status"] == "pending"
+    assert _record(root, "op-sub-1") == sub
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+    assert set(_pending_ids(open_vault)) == {"op-real-new", "op-sub-1"}
+
+    after = _snapshot(root)
+    second, code = dedupe_pending(open_vault, apply=True, now=NOW)
+    assert code == 0
+    assert second["superseded_count"] == 0
+    assert _snapshot(root) == after
