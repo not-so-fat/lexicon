@@ -23,7 +23,6 @@ from lexicon.triage import policy as policy_mod
 from lexicon.triage.apply import apply_record, compute_proposal
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
-from lexicon.triage.source_evidence import CLAUDE_SOURCE_PREFIX, HUDDO_SOURCE_PREFIX
 from lexicon.vault import Vault
 from lexicon.writes import vault_lock, write_session
 
@@ -107,10 +106,12 @@ def _source_key(attestation: dict) -> str | None:
 
 
 def _is_source_attestation(attestation: dict) -> bool:
-    if attestation.get("mode") == "source" or attestation.get("source_ref"):
-        return True
-    evidence_id = attestation.get("evidence_id") or ""
-    return str(evidence_id).startswith((CLAUDE_SOURCE_PREFIX, HUDDO_SOURCE_PREFIX))
+    # Only the explicit source schema counts: verified source evidence
+    # carries mode/source_ref, while a signed attestation carries neither
+    # and may use any nonblank evidence_id, even one that starts with a
+    # source prefix. Classifying by evidence_id prefix would let reused
+    # signed evidence skip the global one-time check below.
+    return attestation.get("mode") == "source" or bool(attestation.get("source_ref"))
 
 
 def _ensure_attestation_unused(

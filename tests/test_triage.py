@@ -1096,3 +1096,62 @@ def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypat
     assert "owner_attestation_replayed" in (captured.out + captured.err)
     assert _snapshot(root) == before
     assert _record(root, "op-multi-b")["decision"]["note"] == MULTI_NOTE
+
+
+# Signed evidence stays one-time globally, even when a signed evidence_id
+# happens to carry a source prefix. Signed payloads permit any nonblank
+# evidence_id, so classification must use the explicit source schema
+# (mode/source_ref), never the evidence_id prefix: two concurrent signed
+# approvals that both pass the pre-lock check must still fail the
+# lock-protected recheck on the second, distinct proposal.
+
+
+@pytest.mark.parametrize(
+    "evidence_id",
+    [
+        "claude-transcript:project/session.jsonl#22222222-2222-4222-8222-222222222222",
+        "huddo:room-1/message-1",
+    ],
+)
+def test_owner_attestation_signed_prefix_global_replay(
+    open_vault: Vault, evidence_id: str
+):
+    from lexicon.triage.approval import approve as approve_record
+
+    root = open_vault.root
+    _build_vault(root)
+    vault = _set_policy(root, None)
+    ops = [
+        _idea_op(
+            f"op-signed-{suffix}",
+            target=f"Sources/Ideas/acme/signed-hunch-{suffix}.md",
+            summary=f"capture signed hunch {suffix}",
+            content=IDEA_NEW.replace("Pilot hunch", f"Signed hunch {suffix}"),
+        )
+        for suffix in ("a", "b")
+    ]
+    result, code = submit_plan(vault, _plan(vault, ops), now=NOW)
+    assert code == 0
+    assert [op["id"] for op in result["pending"]] == [op["id"] for op in ops]
+
+    signed = {
+        "evidence_id": evidence_id,
+        "approver": "verified-owner",
+        "channel": "leader-chat",
+        "owner_quote": MULTI_QUOTE,
+        "owner_time": "2026-12-11T10:00:00+00:00",
+        "key_id": "leader-key-1",
+    }
+    _result, code = approve_record(
+        vault, "op-signed-a", "verified-owner", attestation=dict(signed)
+    )
+    assert code == 0
+    assert _record(root, "op-signed-a")["status"] == "applied"
+
+    before = _snapshot(root)
+    with pytest.raises(LexiconError) as excinfo:
+        approve_record(vault, "op-signed-b", "verified-owner", attestation=dict(signed))
+    assert excinfo.value.code == "owner_attestation_replayed"
+    assert _snapshot(root) == before
+    assert _record(root, "op-signed-b")["status"] == "pending"
+    assert _record(root, "op-signed-b")["decision"] is None
