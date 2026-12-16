@@ -4,7 +4,9 @@ The agent submits plans through :mod:`lexicon.triage.submit`; the owner
 decides them here. :func:`list_pending` shows each waiting item with its
 diff and sources. :func:`approve` revalidates and applies exactly the
 submitted revision, then releases dependents. :func:`reject` records the
-decision and cancels dependents. Approval never runs over MCP. The CLI
+decision and cancels dependents. :func:`supersede` marks one pending
+duplicate superseded by a verified applied replacement, even when their
+targets differ. Approval never runs over MCP. The CLI
 requires either interactive owner confirmation on a TTY or a signed,
 one-time owner-chat attestation (see :mod:`lexicon.commands.triage`).
 
@@ -24,6 +26,7 @@ from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import apply_record, compute_proposal
+from lexicon.triage.dedupe import is_pending_triage, mark_superseded
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
 from lexicon.vault import Vault
@@ -238,6 +241,7 @@ def list_pending(vault: Vault, area: str | None = None, include_all: bool = Fals
                 "created_at": record.get("created_at"),
                 "superseded_by": record.get("superseded_by"),
                 "superseded_at": record.get("superseded_at"),
+                "superseded_reason": record.get("superseded_reason"),
             }
         )
     items.sort(key=lambda item: str(item["id"]))
@@ -629,6 +633,115 @@ def reject(
             "decision": decision,
             "applied_paths": [],
             "cancelled": cancelled,
+            "released": [],
+            "log_path": log_path,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }, 0
+
+
+def supersede(
+    vault: Vault,
+    op_id: str,
+    decided_by: str,
+    replacement_id: str,
+    note: str | None = None,
+    now: datetime | None = None,
+    attestation: dict | None = None,
+) -> tuple[dict, int]:
+    """Supersede one pending triage proposal by a verified applied record.
+
+    The automatic supersession paths only group proposals by target, so a
+    pending duplicate whose target differs from the applied replacement's
+    target stays actionable forever. This explicit owner decision closes
+    that gap: under the vault lock the replacement must exist and be
+    ``applied`` — a missing or unapplied replacement raises and changes
+    nothing — and only a pending triage record is marked, exactly as the
+    mechanical paths mark it (``status``/``superseded_by``/
+    ``superseded_at``), plus a ``superseded`` decision record carrying the
+    authorizer, note, and attestation. Waiting dependents are left
+    waiting: their prerequisite check still fails closed because a
+    superseded prerequisite is never ``applied``. Repeating the same
+    supersession is a no-op; a different replacement after the fact is an
+    error, so the audit trail is never rewritten. ``now`` fixes the log
+    timestamp (default: local now).
+    """
+    moment = now or datetime.now()
+    with vault_lock(vault):
+        by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        _ensure_attestation_unused(by_id, attestation, op_id)
+        record = by_id.get(op_id)
+        if record is None:
+            raise LexiconError("not_found", f"no such approval item: {op_id}")
+        if replacement_id == op_id:
+            raise LexiconError(
+                "invalid_replacement", "a proposal cannot supersede itself"
+            )
+        replacement = by_id.get(replacement_id)
+        if replacement is None:
+            raise LexiconError(
+                "replacement_not_found",
+                f"no such replacement record: {replacement_id}",
+            )
+        if replacement.get("status") != "applied":
+            raise LexiconError(
+                "replacement_not_applied",
+                f"replacement {replacement_id} is "
+                f"{replacement.get('status')}, not applied",
+            )
+        if record.get("status") == "superseded":
+            if record.get("superseded_by") == replacement_id:
+                sync_result, index_result = _skipped()
+                return {
+                    "ok": True,
+                    "action": "supersede",
+                    "id": op_id,
+                    "status": "superseded",
+                    "superseded_by": replacement_id,
+                    "decision": record.get("decision"),
+                    "applied_paths": [],
+                    "cancelled": [],
+                    "released": [],
+                    "log_path": None,
+                    "sync": sync_result,
+                    "index": index_result,
+                }, 0
+            raise LexiconError(
+                "already_superseded",
+                f"{op_id} already superseded by {record.get('superseded_by')}",
+            )
+        if not is_pending_triage(record):
+            result, code = _not_pending("supersede", record)
+            result["superseded_by"] = record.get("superseded_by")
+            return result, code
+
+        stamped = datetime.now(timezone.utc).isoformat()
+        decision = _decision_record("superseded", decided_by, stamped, note, attestation)
+        marked = mark_superseded(record, replacement_id, stamped)
+        marked["decision"] = decision
+        if note:
+            marked["superseded_reason"] = note
+        stamp = moment.strftime("%Y-%m-%d %H:%M")
+        line = f"- {stamp} superseded {op_id} by {replacement_id} by {decided_by}"
+        if note:
+            line += f": {_one_line(note)}"
+        line += _audit_log_suffix(attestation)
+        message = _commit_message(
+            "supersede", op_id, attestation, f" by {replacement_id}"
+        )
+        with write_session(vault, message) as session:
+            session.write_text(record_rel(op_id), dump_record(marked))
+            log_path = _append_log_line(session, vault, marked, moment, line)
+        assert session.result is not None
+        return {
+            "ok": True,
+            "action": "supersede",
+            "id": op_id,
+            "status": "superseded",
+            "superseded_by": replacement_id,
+            "decision": decision,
+            "applied_paths": [],
+            "cancelled": [],
             "released": [],
             "log_path": log_path,
             "sync": session.result["sync"],

@@ -273,6 +273,12 @@ lexicon triage dedupe
 lexicon triage dedupe --apply
 ```
 
+A duplicate whose target differs from the applied replacement's target is invisible to that per-file rule. When the owner has already authorized the replacement, retire the duplicate explicitly against the applied record; a missing or unapplied replacement changes nothing, and repeating the same supersession is a no-op:
+
+```bash
+lexicon triage supersede <duplicate-id> --by <applied-id> --note "<reason>"
+```
+
 Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An approval quote can be verified directly against the channel-written record:
 
 ```bash
