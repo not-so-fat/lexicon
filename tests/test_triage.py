@@ -27,6 +27,7 @@ from lexicon.triage import (
     load_records,
     reject,
     submit_plan,
+    supersede,
 )
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.plan import _check_target_root, _classify_by_path
@@ -1776,3 +1777,284 @@ def test_dedupe_groups_in_vault_symlink_alias(open_vault: Vault, capsys):
     assert code == 0
     assert second["superseded_count"] == 0
     assert _snapshot(root) == after
+
+
+def test_explicit_supersede_by_applied_replacement_different_target(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    direction = "Synthesis/Direction/acme.md"
+    _craft_record(
+        root,
+        "op-applied",
+        target=direction,
+        change_type="direction_edit",
+        status="applied",
+        decision={"decision": "approved", "by": "owner", "at": "2026-11-25T11:00:00+00:00", "note": None},
+        result={"applied_paths": [direction], "result_revision": "sha256:x"},
+    )
+    _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
+    assert _pending_ids(open_vault) == ["op-dup"]
+    # Mechanical dedupe cannot see this pair: the targets differ.
+    preview, _ = dedupe_pending(open_vault, now=NOW)
+    assert preview["superseded_count"] == 0
+    listed_before = {
+        item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
+    }
+    assert listed_before["op-dup"]["status"] == "pending"
+    assert listed_before["op-dup"]["superseded_by"] is None
+    assert listed_before["op-applied"]["status"] == "applied"
+    assert listed_before["op-applied"]["target"] == direction
+
+    result, code = supersede(
+        open_vault, "op-dup", "owner", "op-applied",
+        note="covered by the applied replacement", now=NOW,
+    )
+    assert code == 0
+    assert result["ok"] is True
+    assert result["status"] == "superseded"
+    assert result["superseded_by"] == "op-applied"
+
+    record = _record(root, "op-dup")
+    assert record["status"] == "superseded"
+    assert record["superseded_by"] == "op-applied"
+    assert record["superseded_at"]
+    assert record["superseded_reason"] == "covered by the applied replacement"
+    assert record["target"] == SYNTHESIS_PATH
+    assert record["decision"]["decision"] == "superseded"
+    assert record["decision"]["by"] == "owner"
+    assert record["decision"]["note"] == "covered by the applied replacement"
+
+    assert _pending_ids(open_vault) == []
+    listed_all = {
+        item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
+    }
+    assert listed_all["op-dup"]["status"] == "superseded"
+    assert listed_all["op-dup"]["superseded_by"] == "op-applied"
+    assert listed_all["op-dup"]["superseded_reason"] == "covered by the applied replacement"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+    recap = (root / "Metadata/recap/acme/2026-11.md").read_text(encoding="utf-8")
+    assert "superseded op-dup by op-applied by owner" in recap
+    assert "covered by the applied replacement" in recap
+
+    # The duplicate can no longer be applied through either decision.
+    decided, code = approve(open_vault, "op-dup", decided_by="owner")
+    assert code == 1
+    assert decided["error"]["code"] == "not_pending"
+    decided, code = reject(open_vault, "op-dup", decided_by="owner")
+    assert code == 1
+    assert decided["error"]["code"] == "not_pending"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+
+    # A retry is harmless; a different replacement never rewrites history.
+    after = _snapshot(root)
+    retry, code = supersede(
+        open_vault, "op-dup", "owner", "op-applied",
+        note="covered by the applied replacement", now=NOW,
+    )
+    assert code == 0
+    assert retry["status"] == "superseded"
+    assert retry["log_path"] is None
+    assert _snapshot(root) == after
+    _craft_record(
+        root,
+        "op-other-applied",
+        target=direction,
+        change_type="direction_edit",
+        status="applied",
+        decision={"decision": "approved", "by": "owner", "at": "2026-11-26T11:00:00+00:00", "note": None},
+        result={"applied_paths": [direction], "result_revision": "sha256:y"},
+    )
+    with pytest.raises(LexiconError) as raised:
+        supersede(open_vault, "op-dup", "owner", "op-other-applied", now=NOW)
+    assert raised.value.code == "already_superseded"
+    assert _record(root, "op-dup")["superseded_by"] == "op-applied"
+
+
+def test_explicit_supersede_unverified_replacement_changes_nothing(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    direction = "Synthesis/Direction/acme.md"
+    _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
+    _craft_record(
+        root, "op-unapplied", target=direction, change_type="direction_edit",
+        created_at="2026-11-02T10:00:00+00:00",
+    )
+    waiting = _craft_record(
+        root, "op-wait", status="waiting", prerequisites=["op-dup"],
+        created_at="2026-11-03T10:00:00+00:00",
+    )
+    before = _snapshot(root)
+
+    with pytest.raises(LexiconError) as raised:
+        supersede(open_vault, "op-dup", "owner", "op-missing", now=NOW)
+    assert raised.value.code == "replacement_not_found"
+    assert _snapshot(root) == before
+
+    with pytest.raises(LexiconError) as raised:
+        supersede(open_vault, "op-dup", "owner", "op-unapplied", now=NOW)
+    assert raised.value.code == "replacement_not_applied"
+    assert _snapshot(root) == before
+
+    with pytest.raises(LexiconError) as raised:
+        supersede(open_vault, "op-dup", "owner", "op-dup", now=NOW)
+    assert raised.value.code == "invalid_replacement"
+    assert _snapshot(root) == before
+    assert _record(root, "op-dup")["status"] == "pending"
+
+    # A waiting record is never superseded explicitly, and its dependency
+    # on the still-pending duplicate is untouched.
+    applied = _craft_record(
+        root,
+        "op-applied",
+        target=direction,
+        change_type="direction_edit",
+        status="applied",
+        decision={"decision": "approved", "by": "owner", "at": "2026-11-25T11:00:00+00:00", "note": None},
+        result={"applied_paths": [direction], "result_revision": "sha256:x"},
+    )
+    result, code = supersede(open_vault, "op-wait", "owner", "op-applied", now=NOW)
+    assert code == 1
+    assert result["error"]["code"] == "not_pending"
+    assert _record(root, "op-wait") == waiting
+    assert _record(root, "op-applied") == applied
+    assert _record(root, "op-dup")["status"] == "pending"
+
+
+def test_explicit_supersede_unrelated_applied_replacement_while_pending(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    direction = "Synthesis/Direction/acme.md"
+    decision = {
+        "decision": "approved",
+        "by": "owner",
+        "at": "2026-11-25T11:00:00+00:00",
+        "note": None,
+    }
+    applied_result = {"applied_paths": [direction], "result_revision": "sha256:x"}
+    _craft_record(
+        root, "op-applied", target=direction, change_type="direction_edit",
+        status="applied", decision=decision, result=applied_result,
+    )
+    _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
+    # Applied but unrelated: each shares the duplicate's defaults except
+    # one link — area, kind, or any shared source/plan.
+    _craft_record(
+        root, "op-other-area", area="other", target=direction,
+        change_type="direction_edit", status="applied",
+        decision=decision, result=applied_result,
+    )
+    _craft_record(
+        root, "op-other-kind", kind="review", target=direction,
+        change_type="direction_edit", status="applied",
+        decision=decision, result=applied_result,
+    )
+    _craft_record(
+        root, "op-no-link", plan_id="plan-other",
+        sources=["Sources/Chats/openai/other-chat.md"], target=direction,
+        change_type="direction_edit", status="applied",
+        decision=decision, result=applied_result,
+    )
+
+    # Pre-change views: the duplicate is the only pending item, and the
+    # all-record view shows every candidate replacement already applied.
+    assert _pending_ids(open_vault) == ["op-dup"]
+    listed_before = {
+        item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
+    }
+    assert listed_before["op-dup"]["status"] == "pending"
+    assert listed_before["op-dup"]["superseded_by"] is None
+    for replacement_id in ("op-applied", "op-other-area", "op-other-kind", "op-no-link"):
+        assert listed_before[replacement_id]["status"] == "applied"
+
+    before = _snapshot(root)
+    for replacement_id in ("op-other-area", "op-other-kind", "op-no-link"):
+        with pytest.raises(LexiconError) as raised:
+            supersede(open_vault, "op-dup", "owner", replacement_id, now=NOW)
+        assert raised.value.code == "unrelated_replacement"
+        assert _snapshot(root) == before
+        assert _pending_ids(open_vault) == ["op-dup"]
+        listed = {
+            item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
+        }
+        assert listed["op-dup"]["status"] == "pending"
+        assert listed["op-dup"]["superseded_by"] is None
+        assert _record(root, "op-dup")["status"] == "pending"
+
+    # The related applied replacement still supersedes the duplicate.
+    result, code = supersede(
+        open_vault, "op-dup", "owner", "op-applied",
+        note="covered by the applied replacement", now=NOW,
+    )
+    assert code == 0
+    assert result["status"] == "superseded"
+    assert _pending_ids(open_vault) == []
+    listed_after = {
+        item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
+    }
+    assert listed_after["op-dup"]["status"] == "superseded"
+    assert listed_after["op-dup"]["superseded_by"] == "op-applied"
+    assert listed_after["op-dup"]["superseded_reason"] == "covered by the applied replacement"
+
+
+def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
+    # Both applied records are related to the duplicate, so only the
+    # attestation binding distinguishes evidence issued for one from a
+    # supersession naming the other.
+    root = open_vault.root
+    _build_vault(root)
+    direction = "Synthesis/Direction/acme.md"
+    decision = {
+        "decision": "approved",
+        "by": "owner",
+        "at": "2026-11-25T11:00:00+00:00",
+        "note": None,
+    }
+    applied_result = {"applied_paths": [direction], "result_revision": "sha256:x"}
+    _craft_record(
+        root, "op-applied", target=direction, change_type="direction_edit",
+        status="applied", decision=decision, result=applied_result,
+    )
+    _craft_record(
+        root, "op-other-applied", target=direction, change_type="direction_edit",
+        status="applied", decision=decision, result=applied_result,
+    )
+    _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
+    before = _snapshot(root)
+    bound_for_applied = {
+        "evidence_id": "ev-for-applied",
+        "approver": "owner",
+        "channel": "leader-chat",
+        "owner_quote": "supersede by the applied replacement",
+        "owner_time": "2026-11-30T15:04:00+00:00",
+        "replacement_id": "op-applied",
+    }
+
+    with pytest.raises(LexiconError) as raised:
+        supersede(
+            open_vault, "op-dup", "owner", "op-other-applied", now=NOW,
+            attestation=dict(bound_for_applied),
+        )
+    assert raised.value.code == "invalid_owner_attestation"
+    assert _snapshot(root) == before
+    assert _record(root, "op-dup")["status"] == "pending"
+
+    unbound = dict(bound_for_applied, evidence_id="ev-unbound")
+    del unbound["replacement_id"]
+    with pytest.raises(LexiconError) as raised:
+        supersede(
+            open_vault, "op-dup", "owner", "op-applied", now=NOW,
+            attestation=unbound,
+        )
+    assert raised.value.code == "invalid_owner_attestation"
+    assert _snapshot(root) == before
+    assert _record(root, "op-dup")["status"] == "pending"
+
+    result, code = supersede(
+        open_vault, "op-dup", "owner", "op-applied", now=NOW,
+        attestation=dict(bound_for_applied, evidence_id="ev-for-applied-ok"),
+    )
+    assert code == 0
+    assert result["superseded_by"] == "op-applied"
+    record = _record(root, "op-dup")
+    assert record["status"] == "superseded"
+    assert record["decision"]["attestation"]["replacement_id"] == "op-applied"

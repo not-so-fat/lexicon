@@ -680,8 +680,16 @@ def _write_settings(home: Path, deny: object) -> Path:
     return path
 
 
+def _verb_examples(verb: str) -> list[str]:
+    return [rule.replace("approve", verb) for rule in doctor_mod.APPROVAL_EXAMPLES]
+
+
 def _reject_examples() -> list[str]:
-    return [rule.replace("approve", "reject") for rule in doctor_mod.APPROVAL_EXAMPLES]
+    return _verb_examples("reject")
+
+
+def _supersede_examples() -> list[str]:
+    return _verb_examples("supersede")
 
 
 def test_approval_deny_skip_ok_and_warn(doctor_env, capsys):
@@ -691,25 +699,42 @@ def test_approval_deny_skip_ok_and_warn(doctor_env, capsys):
     assert "settings.json" in check["detail"]
 
     _write_settings(doctor_env["home"],
-                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples())
+                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples()
+                    + _supersede_examples())
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "approval_deny")
     assert check["status"] == "ok"
     assert "approve" in check["detail"] and "reject" in check["detail"]
+    assert "supersede" in check["detail"]
 
     _write_settings(doctor_env["home"], list(doctor_mod.APPROVAL_EXAMPLES))
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "approval_deny")
     assert check["status"] == "warn"
     assert "lexicon triage reject" in check["detail"]
+    assert "lexicon triage supersede" in check["detail"]
     for example in doctor_mod.APPROVAL_EXAMPLES:
         assert example in check["fix"]
+    for example in _supersede_examples():
+        assert example in check["fix"]
+
+    # An install predating supersede (approve + reject only) must warn,
+    # not report the owner-only policy healthy.
+    _write_settings(doctor_env["home"],
+                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples())
+    result, _ = _run_doctor(doctor_env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "warn"
+    assert "lexicon triage supersede" in check["detail"]
+    assert "lexicon triage approve" not in check["detail"]
+    assert "lexicon triage reject" not in check["detail"]
 
 
 def test_approval_deny_partial_coverage_warns(doctor_env, capsys):
     # Bare invocation covered but the absolute-path invocation is not.
     _write_settings(doctor_env["home"],
-                    ["Bash(lexicon triage approve*)"] + _reject_examples())
+                    ["Bash(lexicon triage approve*)"] + _reject_examples()
+                    + _supersede_examples())
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "approval_deny")
     assert check["status"] == "warn"
@@ -726,6 +751,7 @@ def test_approval_deny_invalid_or_missing_deny_warns(doctor_env, capsys):
     assert check["status"] == "warn"
     assert "lexicon triage approve" in check["detail"]
     assert "lexicon triage reject" in check["detail"]
+    assert "lexicon triage supersede" in check["detail"]
 
     path.write_text(json.dumps({"permissions": {}}), encoding="utf-8")
     result, _ = _run_doctor(doctor_env, capsys=capsys)
@@ -734,7 +760,8 @@ def test_approval_deny_invalid_or_missing_deny_warns(doctor_env, capsys):
 
 def test_approval_deny_broad_globs_cover(doctor_env, capsys):
     _write_settings(doctor_env["home"],
-                    ["Bash(*triage approve*)", "Bash(*triage reject*)"])
+                    ["Bash(*triage approve*)", "Bash(*triage reject*)",
+                     "Bash(*triage supersede*)"])
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     assert _check(result, "approval_deny")["status"] == "ok"
 
@@ -836,7 +863,8 @@ def test_doctor_is_read_only(doctor_env, capsys):
     _make_healthy(doctor_env, capsys)
     _write_obsidian_git(doctor_env["vault"], {"autoSaveInterval": 10})
     _write_settings(doctor_env["home"],
-                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples())
+                    list(doctor_mod.APPROVAL_EXAMPLES) + _reject_examples()
+                    + _supersede_examples())
     before = (
         _tree(doctor_env["vault"]),
         _tree(doctor_env["cache"]),
@@ -871,6 +899,10 @@ _DENY_EXPECTED_CLAUDE = [
     "Bash(lexicon * triage reject*)",
     "Bash(*/lexicon triage reject*)",
     "Bash(*/lexicon * triage reject*)",
+    "Bash(lexicon triage supersede*)",
+    "Bash(lexicon * triage supersede*)",
+    "Bash(*/lexicon triage supersede*)",
+    "Bash(*/lexicon * triage supersede*)",
 ]
 
 _CODEX_ALLOW_LINE = 'prefix_rule(pattern = ["ls"], decision = "allow")'
@@ -911,7 +943,7 @@ def _fake_lexicon_bin(env: dict) -> Path:
 
 
 def _assert_codex_variants(text: str, abs_exe: str, vault: str) -> None:
-    for verb in ("approve", "reject"):
+    for verb in ("approve", "reject", "supersede"):
         assert _format_codex_line(["lexicon", "triage", verb]) in text
         assert _format_codex_line(["lexicon", "--json", "triage", verb]) in text
         for suffix in _codex_token_suffixes(verb, vault)[2:]:
@@ -934,7 +966,7 @@ def _assert_codex_variants(text: str, abs_exe: str, vault: str) -> None:
 def _expected_codex_lines(abs_exe: str, vault: str) -> list[str]:
     lines: list[str] = []
     for exe in ("lexicon", abs_exe):
-        for verb in ("approve", "reject"):
+        for verb in ("approve", "reject", "supersede"):
             for suffix in _codex_token_suffixes(verb, vault):
                 lines.append(_format_codex_line([exe, *suffix]))
     return lines
@@ -982,7 +1014,7 @@ def _assert_codex_enforced(
     rules_path: Path, abs_exe: str, vault: str
 ) -> None:
     for exe in ("lexicon", abs_exe):
-        for verb in ("approve", "reject"):
+        for verb in ("approve", "reject", "supersede"):
             for suffix in _codex_token_suffixes(verb, vault):
                 _assert_codex_denied(rules_path, [exe, *suffix, "op-1"])
     for cmd in (
@@ -992,6 +1024,10 @@ def _assert_codex_enforced(
         [abs_exe, "--root", vault, "triage", "queue"],
         ["lexicon", "triage", "pending"],
         ["lexicon", "search", "hello"],
+        # Attested supersede puts evidence flags before the verb, so the
+        # plain prefix rules above must not block the verified route.
+        ["lexicon", "triage", "--owner-quote", "yes", "--channel",
+         "leader-chat", "supersede", "op-1"],
     ):
         _assert_codex_allowed(rules_path, cmd)
 
@@ -1135,6 +1171,48 @@ def test_doctor_fix_partial_and_stale_codex(doctor_env, capsys):
     _assert_codex_variants(text, str(fake_lexicon), vault)
     for line in _expected_codex_lines(str(fake_lexicon), vault):
         assert line in text
+
+
+def test_doctor_fix_migrates_pre_supersede_install(doctor_env, capsys):
+    # Existing installation: eight Claude rules (approve + reject) and a
+    # Codex managed block with no supersede lines. Plain doctor must warn
+    # for supersede; --fix must add only the missing supersede coverage.
+    env = doctor_env
+    fake_lexicon = _fake_lexicon_bin(env)
+    claude_path, codex_path = _deny_paths(env["home"])
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    claude_path.write_text(
+        json.dumps({"permissions": {"deny": _DENY_EXPECTED_CLAUDE[:8]}}),
+        encoding="utf-8",
+    )
+    codex_path.parent.mkdir(parents=True, exist_ok=True)
+    codex_path.write_text(
+        "# before\n"
+        "# BEGIN lexicon-managed\n"
+        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
+        ' decision = "forbidden")\n'
+        "# END lexicon-managed\n"
+        "# after\n",
+        encoding="utf-8",
+    )
+
+    result, _ = _run_doctor(env, capsys=capsys)
+    check = _check(result, "approval_deny")
+    assert check["status"] == "warn"
+    assert "lexicon triage supersede" in check["detail"]
+
+    result, _ = _run_doctor(env, "--fix", capsys=capsys)
+    assert result["fix"]["ok"] is True
+    assert result["fix"]["changed"] is True
+    assert _check(result, "approval_deny")["status"] == "ok"
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    vault = os.path.abspath(str(env["vault"]))
+    text = codex_path.read_text(encoding="utf-8")
+    assert text.startswith("# before\n")
+    assert text.endswith("# after\n")
+    _assert_codex_variants(text, str(fake_lexicon), vault)
+    _assert_codex_enforced(codex_path, str(fake_lexicon), vault)
 
 
 def test_doctor_fix_human_render_reports_fix(doctor_env, capsys):

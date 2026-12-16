@@ -6,7 +6,7 @@ import getpass
 import sys
 
 from lexicon.errors import LexiconError
-from lexicon.triage.approval import approve, list_pending, reject
+from lexicon.triage.approval import approve, list_pending, reject, supersede
 from lexicon.triage.dedupe import dedupe_pending
 from lexicon.triage.attestation import CHANNELS, verify_from_environment
 from lexicon.triage.source_evidence import verify_source
@@ -18,7 +18,7 @@ from lexicon.vault import resolve_root
 
 OWNER_ONLY = (
     "Owner-only: harness permissions should deny unattested agents "
-    "`lexicon triage approve|reject`; chat evidence is verified by Lexicon."
+    "`lexicon triage approve|reject|supersede`; chat evidence is verified by Lexicon."
 )
 
 
@@ -111,6 +111,34 @@ def register(subparsers) -> None:
         help="Skip the interactive confirmation (still requires a TTY).",
     )
     reject_parser.set_defaults(func=run_reject)
+    supersede_parser = nested.add_parser(
+        "supersede",
+        help=f"Supersede a pending duplicate by an applied replacement. {OWNER_ONLY}",
+        description=(
+            "Mark a pending triage proposal superseded by an existing "
+            f"applied record, even when their targets differ. {OWNER_ONLY}"
+        ),
+    )
+    supersede_parser.add_argument("id", help="Approval item ID to supersede.")
+    supersede_parser.add_argument(
+        "--by", dest="replacement_id", required=True,
+        help="Applied record ID that replaces the duplicate.",
+    )
+    supersede_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    supersede_parser.add_argument(
+        "--owner-quote", default=None,
+        help="Verbatim owner words (requires signed --channel evidence).",
+    )
+    supersede_parser.add_argument(
+        "--channel", choices=CHANNELS, default=None,
+        help="Authenticated owner chat channel for --owner-quote.",
+    )
+    supersede_parser.add_argument(
+        "--yes", action="store_true",
+        help="Skip the interactive confirmation (still requires a TTY).",
+    )
+    supersede_parser.set_defaults(source=None)
+    supersede_parser.set_defaults(func=run_supersede)
 
 
 def run_queue(args) -> tuple[dict, int]:
@@ -212,6 +240,9 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
                 action=verb,
                 owner_quote=owner_quote,
                 channel=channel,
+                replacement_id=(
+                    getattr(args, "replacement_id", None) if verb == "supersede" else None
+                ),
             )
         return decide(
             vault,
@@ -226,9 +257,19 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
     if record is None:
         raise LexiconError("not_found", f"no such approval item: {args.id}")
     _show_proposal(verb.capitalize(), record)
+    replacement_id = getattr(args, "replacement_id", None) if verb == "supersede" else None
+    if replacement_id:
+        print(f"Superseded by: {replacement_id}")
+        replacement = read_record(vault, replacement_id)
+        if replacement is None:
+            print("Replacement: (not found)")
+        else:
+            _show_proposal("Replacement", replacement)
+            print(f"Status: {replacement.get('status')}")
     if not args.yes:
         try:
-            answer = input(f"Type 'yes' to {verb} {args.id}: ")
+            suffix = f" by {replacement_id}" if replacement_id else ""
+            answer = input(f"Type 'yes' to {verb} {args.id}{suffix}: ")
         except EOFError:
             answer = ""
         if answer.strip() != "yes":
@@ -259,6 +300,21 @@ def run_approve(args) -> tuple[dict, int]:
 
 def run_reject(args) -> tuple[dict, int]:
     return _confirm_or_decide(args, "reject", reject)
+
+
+def run_supersede(args) -> tuple[dict, int]:
+    return _confirm_or_decide(
+        args,
+        "supersede",
+        lambda vault, oid, by, note=None, attestation=None: supersede(
+            vault,
+            oid,
+            by,
+            args.replacement_id,
+            note=note,
+            attestation=attestation,
+        ),
+    )
 
 
 def _render_queue(result: dict) -> str:
@@ -315,6 +371,8 @@ def _render_pending(result: dict) -> str:
         )
         if item.get("superseded_by"):
             lines.append(f"  superseded by: {item['superseded_by']}")
+        if item.get("superseded_reason"):
+            lines.append(f"  superseded reason: {item['superseded_reason']}")
         if item["prerequisites"]:
             lines.append(f"  prerequisites: {', '.join(item['prerequisites'])}")
         if item["sources"]:
@@ -327,8 +385,13 @@ def _render_pending(result: dict) -> str:
 
 
 def _render_decision(result: dict) -> str:
-    noun = "rejection" if result.get("action") == "reject" else "approval"
+    noun = {
+        "reject": "rejection",
+        "supersede": "supersession",
+    }.get(result.get("action"), "approval")
     lines = [f"{noun} {result['id']}: {result['status']}"]
+    if result.get("superseded_by"):
+        lines.append(f"superseded by: {result['superseded_by']}")
     decision = result.get("decision") or {}
     if decision:
         line = f"decision: {decision.get('decision')} by {decision.get('by')} at {decision.get('at')}"

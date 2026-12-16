@@ -1,7 +1,7 @@
 """Owner-only triage deny rules: shared installer for setup and doctor.
 
-Installs ``lexicon triage approve`` / ``reject`` denials into the two
-operator harnesses:
+Installs ``lexicon triage approve`` / ``reject`` / ``supersede`` denials
+into the two operator harnesses:
 
 * Claude Code: ``~/.claude/settings.json`` ``permissions.deny`` (glob rules).
 * Codex: ``~/.codex/rules/lexicon.rules`` (Starlark ``prefix_rule`` lines).
@@ -25,10 +25,10 @@ from lexicon.private_backup import (
     write_private_backup,
 )
 
-APPROVAL_VERBS = ("approve", "reject")
+APPROVAL_VERBS = ("approve", "reject", "supersede")
 
-#: Bare approve globs for Claude ``permissions.deny``. Reject variants are
-#: derived by replacing ``approve`` with ``reject``.
+#: Bare approve globs for Claude ``permissions.deny``. Reject and supersede
+#: variants are derived by replacing ``approve`` with the verb.
 CLAUDE_APPROVE_RULES = (
     "Bash(lexicon triage approve*)",
     "Bash(lexicon * triage approve*)",
@@ -36,10 +36,12 @@ CLAUDE_APPROVE_RULES = (
     "Bash(*/lexicon * triage approve*)",
 )
 
-#: All eight Claude deny rules (four per verb).
+#: All twelve Claude deny rules (four per verb, in :data:`APPROVAL_VERBS`
+#: order so existing approve/reject entries keep their positions).
 CLAUDE_DENY_RULES: tuple[str, ...] = tuple(
-    list(CLAUDE_APPROVE_RULES)
-    + [rule.replace("approve", "reject") for rule in CLAUDE_APPROVE_RULES]
+    rule.replace("approve", verb)
+    for verb in APPROVAL_VERBS
+    for rule in CLAUDE_APPROVE_RULES
 )
 
 MANAGED_BEGIN = "# BEGIN lexicon-managed"
@@ -126,7 +128,7 @@ def _auto_vault_root() -> str | None:
 
 
 def desired_claude_deny_rules() -> list[str]:
-    """Return the eight Claude deny rules (four per verb)."""
+    """Return the twelve Claude deny rules (four per verb)."""
     return list(CLAUDE_DENY_RULES)
 
 
@@ -163,7 +165,7 @@ def desired_codex_patterns(
     lexicon_exe: str | None = None,
     vault_root: str | Path | None = None,
 ) -> list[list[str]]:
-    """Return argv token patterns to deny (bare + absolute, both verbs).
+    """Return argv token patterns to deny (bare + absolute, every verb).
 
     Covers the bare command, global ``--json``, global ``--root <vault>``
     (space and ``=`` forms, both ``--json`` orders) with the configured
@@ -348,7 +350,7 @@ def install_claude_rules(
             return {
                 "ok": True, "path": str(path), "changed": False,
                 "backup": None, "added": [],
-                "detail": f"{path} already denies triage approve and reject",
+                "detail": f"{path} already denies triage approve, reject and supersede",
             }
         if dry_run:
             return {
@@ -484,7 +486,7 @@ def install_codex_rules(
                 return {
                     "ok": True, "path": str(path), "changed": False,
                     "backup": None, "added": [],
-                    "detail": f"{path} already denies triage approve and reject",
+                    "detail": f"{path} already denies triage approve, reject and supersede",
                 }
             if dry_run:
                 return {

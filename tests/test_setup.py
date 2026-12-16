@@ -1631,6 +1631,10 @@ _DENY_EXPECTED_CLAUDE = [
     "Bash(lexicon * triage reject*)",
     "Bash(*/lexicon triage reject*)",
     "Bash(*/lexicon * triage reject*)",
+    "Bash(lexicon triage supersede*)",
+    "Bash(lexicon * triage supersede*)",
+    "Bash(*/lexicon triage supersede*)",
+    "Bash(*/lexicon * triage supersede*)",
 ]
 
 _CODEX_ALLOW_LINE = 'prefix_rule(pattern = ["ls"], decision = "allow")'
@@ -1674,14 +1678,14 @@ def _deny_paths(home: Path) -> tuple[Path, Path]:
 def _expected_codex_lines(abs_exe: str, vault: str) -> list[str]:
     lines: list[str] = []
     for exe in ("lexicon", abs_exe):
-        for verb in ("approve", "reject"):
+        for verb in ("approve", "reject", "supersede"):
             for suffix in _codex_token_suffixes(verb, vault):
                 lines.append(_format_codex_line([exe, *suffix]))
     return lines
 
 
 def _assert_codex_variants(text: str, abs_exe: str, vault: str) -> None:
-    for verb in ("approve", "reject"):
+    for verb in ("approve", "reject", "supersede"):
         # Bare command.
         assert _format_codex_line(["lexicon", "triage", verb]) in text
         # Global --json.
@@ -1746,9 +1750,9 @@ def _assert_codex_allowed(rules_path: Path, cmd: list[str]) -> None:
 def _assert_codex_enforced(
     rules_path: Path, abs_exe: str, vault: str
 ) -> None:
-    """Deny all approve/reject variants; allow queue/search/pending."""
+    """Deny all approve/reject/supersede variants; allow the rest."""
     for exe in ("lexicon", abs_exe):
-        for verb in ("approve", "reject"):
+        for verb in ("approve", "reject", "supersede"):
             for suffix in _codex_token_suffixes(verb, vault):
                 _assert_codex_denied(rules_path, [exe, *suffix, "op-1"])
     for cmd in (
@@ -1759,6 +1763,10 @@ def _assert_codex_enforced(
         ["lexicon", "triage", "pending"],
         ["lexicon", "search", "hello"],
         ["lexicon", "--json", "search", "hello"],
+        # Attested supersede puts evidence flags before the verb, so the
+        # plain prefix rules above must not block the verified route.
+        ["lexicon", "triage", "--owner-quote", "yes", "--channel",
+         "leader-chat", "supersede", "op-1"],
     ):
         _assert_codex_allowed(rules_path, cmd)
 

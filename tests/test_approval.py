@@ -134,6 +134,36 @@ def _decision_lines(text: str, op_id: str) -> list[str]:
     ]
 
 
+def _craft_applied(root: Path, op_id: str) -> dict:
+    """Write one applied direction record related to the _submit_pair plan."""
+    record: dict = {
+        "id": op_id,
+        "plan_id": "plan-1",
+        "area": "acme",
+        "kind": "triage",
+        "change_type": "direction_edit",
+        "target": DIRECTION_PATH,
+        "summary": f"applied replacement {op_id}",
+        "sources": [CHAT_PATH],
+        "plan_sources": [{"path": CHAT_PATH, "revision": None}],
+        "expected_revision": None,
+        "payload": {"content": DIRECTION_NEW},
+        "proposed_diff": "diff",
+        "prerequisites": [],
+        "status": "applied",
+        "decision": {
+            "decision": "approved", "by": "owner",
+            "at": "2026-11-25T11:00:00+00:00", "note": None,
+        },
+        "result": {"applied_paths": [DIRECTION_PATH], "result_revision": "sha256:x"},
+        "errors": [],
+        "created_at": "2026-11-02T10:00:00+00:00",
+        "updated_at": "2026-11-25T11:00:00+00:00",
+    }
+    _write(root, record_rel(op_id), json.dumps(record, indent=2) + "\n")
+    return record
+
+
 def _submit_pair(open_vault: Vault) -> Path:
     """Submit pending synthesis S with auto evidence E waiting on S."""
     root = open_vault.root
@@ -531,7 +561,10 @@ def _attestation_signer(tmp_path: Path, monkeypatch):
     }), encoding="utf-8")
     monkeypatch.setattr(attestation_mod, "keyring_path", lambda: keyring)
 
-    def sign(vault: Vault, item_id: str, action: str, quote: str, evidence_id: str):
+    def sign(
+        vault: Vault, item_id: str, action: str, quote: str, evidence_id: str,
+        replacement_id: str | None = None,
+    ):
         issued = datetime.now(timezone.utc)
         payload = {
             "version": 1,
@@ -545,6 +578,8 @@ def _attestation_signer(tmp_path: Path, monkeypatch):
             "expires_at": (issued + timedelta(minutes=5)).isoformat(),
             "key_id": "leader-key-1",
         }
+        if replacement_id is not None:
+            payload["replacement_id"] = replacement_id
         statement = tmp_path / f"{evidence_id}.json"
         statement.write_bytes(attestation_mod._canonical(payload))
         subprocess.run(
@@ -710,6 +745,74 @@ def test_attested_reject_requires_authentication_and_records_quote(
     assert record["decision"]["attestation"]["owner_quote"] == quote
 
 
+def test_attested_supersede_binds_replacement_id(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    # Both applied replacements are related to the pending duplicate (same
+    # plan, kind, area, and source), so only the attestation binding can
+    # tell evidence issued for A from a --by naming B.
+    root = _submit_pair(open_vault)
+    _craft_applied(root, "op-repl-a")
+    _craft_applied(root, "op-repl-b")
+    vault = Vault(root)
+    sign = _attestation_signer(tmp_path, monkeypatch)
+    quote = "Supersede it by A."
+    snapshot = _snapshot(root)
+
+    def run_supersede(by: str) -> int:
+        return main([
+            "--root", str(root), "triage", "supersede", "op-syn-s",
+            "--by", by, "--owner-quote", quote, "--channel", "leader-chat",
+        ])
+
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, "op-syn-s", "supersede", quote, "supersede-for-a",
+             replacement_id="op-repl-a"),
+    )
+    assert run_supersede("op-repl-b") == 2
+    assert _record(root, "op-syn-s")["status"] == "pending"
+    assert _snapshot(root) == snapshot
+
+    # A legacy envelope with no replacement binding cannot supersede at all.
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, "op-syn-s", "supersede", quote, "supersede-unbound"),
+    )
+    assert run_supersede("op-repl-a") == 2
+    assert _record(root, "op-syn-s")["status"] == "pending"
+    assert _snapshot(root) == snapshot
+
+    monkeypatch.setenv(
+        attestation_mod.ATTESTATION_ENV,
+        sign(vault, "op-syn-s", "supersede", quote, "supersede-for-a-ok",
+             replacement_id="op-repl-a"),
+    )
+    assert run_supersede("op-repl-a") == 0
+    record = _record(root, "op-syn-s")
+    assert record["status"] == "superseded"
+    assert record["superseded_by"] == "op-repl-a"
+    assert record["decision"]["attestation"]["replacement_id"] == "op-repl-a"
+
+
+def test_supersede_confirmation_shows_replacement(open_vault: Vault, monkeypatch):
+    root = _submit_pair(open_vault)
+    _craft_applied(root, "op-repl-a")
+    fake_out = _TtyIO()
+    monkeypatch.setattr(sys, "stdin", _TtyIO("no\n"))
+    monkeypatch.setattr(sys, "stdout", fake_out)
+    snapshot = _snapshot(root)
+    assert main([
+        "--root", str(root), "triage", "supersede", "op-syn-s",
+        "--by", "op-repl-a",
+    ]) == 1
+    out = fake_out.getvalue()
+    assert "op-repl-a" in out
+    assert DIRECTION_PATH in out
+    assert _snapshot(root) == snapshot
+    assert _record(root, "op-syn-s")["status"] == "pending"
+
+
 def test_installed_denials_keep_plain_calls_out_and_route_attested_calls_in():
     plain = "lexicon triage approve op-syn-s"
     attested = (
@@ -742,6 +845,36 @@ def test_installed_denials_keep_plain_calls_out_and_route_attested_calls_in():
         "claude-transcript:project/session.jsonl#message-1", "approve", "op-syn-s",
     ]
     assert not any(sourced_tokens[:len(pattern)] == pattern for pattern in codex_patterns)
+
+    # Supersede is owner-only too: plain calls stay denied by both
+    # harnesses, while the attested form (evidence flags before the verb)
+    # routes through to Lexicon's verification.
+    plain_supersede = "lexicon triage supersede op-syn-s --by op-syn-applied"
+    attested_supersede = (
+        'lexicon triage --owner-quote "yes" --channel leader-chat '
+        "supersede op-syn-s --by op-syn-applied"
+    )
+    assert any(
+        fnmatch.fnmatchcase(plain_supersede, pattern)
+        for pattern in claude_patterns
+    )
+    assert not any(
+        fnmatch.fnmatchcase(attested_supersede, pattern)
+        for pattern in claude_patterns
+    )
+    plain_supersede_tokens = plain_supersede.split()
+    attested_supersede_tokens = [
+        "lexicon", "triage", "--owner-quote", "yes", "--channel",
+        "leader-chat", "supersede", "op-syn-s", "--by", "op-syn-applied",
+    ]
+    assert any(
+        plain_supersede_tokens[:len(pattern)] == pattern
+        for pattern in codex_patterns
+    )
+    assert not any(
+        attested_supersede_tokens[:len(pattern)] == pattern
+        for pattern in codex_patterns
+    )
 
 
 # -------------------------------------------- verified owner source path ---
