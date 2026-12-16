@@ -1155,3 +1155,109 @@ def test_owner_attestation_signed_prefix_global_replay(
     assert _snapshot(root) == before
     assert _record(root, "op-signed-b")["status"] == "pending"
     assert _record(root, "op-signed-b")["decision"] is None
+
+
+# Equivalent references to one source message share one replay identity:
+# verification resolves relative, absolute, dot-segment, and symlink paths
+# to the same transcript file, so retrying an approved proposal through
+# any alias is still (source message, proposal ID) reuse. The original
+# spelling stays in source_ref; the canonical identity persists beside it.
+
+
+def test_owner_attestation_multi_id_alias_retry(
+    open_vault: Vault, tmp_path: Path, monkeypatch, capsys
+):
+    root = open_vault.root
+    _build_vault(root)
+    vault = _set_policy(root, None)
+    ops = [
+        _idea_op(
+            f"op-alias-{suffix}",
+            target=f"Sources/Ideas/acme/alias-hunch-{suffix}.md",
+            summary=f"capture alias hunch {suffix}",
+            content=IDEA_NEW.replace("Pilot hunch", f"Alias hunch {suffix}"),
+        )
+        for suffix in ("a", "b", "c", "d")
+    ]
+    result, code = submit_plan(vault, _plan(vault, ops), now=NOW)
+    assert code == 0
+    assert [op["id"] for op in result["pending"]] == [op["id"] for op in ops]
+
+    transcripts = tmp_path / "claude-projects"
+    transcript = _write_transcript(
+        transcripts,
+        [{
+            "uuid": MULTI_UUID,
+            "type": "user",
+            "message": {"role": "user", "content": f"{MULTI_QUOTE} in the saved ask."},
+        }],
+    )
+    _trust_transcripts(monkeypatch, transcripts)
+    relative_source = (
+        f"claude-transcript:{transcript.relative_to(transcripts)}#{MULTI_UUID}"
+    )
+    absolute_source = f"claude-transcript:{transcript}#{MULTI_UUID}"
+    dotted_source = f"claude-transcript:project/../project/./session.jsonl#{MULTI_UUID}"
+    alias_link = transcripts / "alias-session.jsonl"
+    alias_link.symlink_to(transcript)
+    symlink_source = f"claude-transcript:{alias_link.name}#{MULTI_UUID}"
+    canonical_key = f"claude-transcript:{transcript.resolve()}#{MULTI_UUID}"
+
+    def approve(op_id: str, source: str, note: str = MULTI_NOTE) -> int:
+        return main([
+            "--root", str(root), "triage", "approve", op_id,
+            "--note", note, "--owner-quote", MULTI_QUOTE, "--source", source,
+        ])
+
+    # One message, three spellings, three distinct proposals: each applies
+    # and keeps the spelling its own call used.
+    for op, source in zip(ops[:3], (relative_source, absolute_source, dotted_source)):
+        assert approve(op["id"], source) == 0
+        record = _record(root, op["id"])
+        assert record["status"] == "applied"
+        evidence = record["decision"]["attestation"]
+        assert evidence["source_ref"] == source
+        assert evidence["source_key"] == canonical_key
+        assert evidence["owner_quote"] == MULTI_QUOTE
+
+    # Retrying an approved proposal through an alias spelling is reuse of
+    # the same (source message, proposal ID) pair: rejected, no write,
+    # even with a different note.
+    for op_id, source in (
+        ("op-alias-a", absolute_source),
+        ("op-alias-a", dotted_source),
+        ("op-alias-b", relative_source),
+        ("op-alias-b", symlink_source),
+        ("op-alias-c", symlink_source),
+    ):
+        before = _snapshot(root)
+        assert approve(op_id, source, note="ask:a-different-note") == 2
+        captured = capsys.readouterr()
+        assert "owner_attestation_replayed" in (captured.out + captured.err)
+        assert _snapshot(root) == before
+        assert _record(root, op_id)["decision"]["note"] == MULTI_NOTE
+        assert _record(root, op_id)["status"] == "applied"
+
+    # Records written before source_key existed carry only the original
+    # spelling: the replay check derives the canonical identity from the
+    # stored relative reference, so an alias retry still fails.
+    from lexicon.triage.approval import approve as approve_record
+
+    legacy = {
+        "mode": "source",
+        "evidence_id": relative_source,
+        "source_ref": relative_source,
+        "approver": "owner",
+        "channel": "claude-transcript",
+        "owner_quote": MULTI_QUOTE,
+    }
+    _result, code = approve_record(vault, "op-alias-d", "owner", attestation=dict(legacy))
+    assert code == 0
+    assert "source_key" not in _record(root, "op-alias-d")["decision"]["attestation"]
+
+    before = _snapshot(root)
+    assert approve("op-alias-d", symlink_source, note="ask:a-different-note") == 2
+    captured = capsys.readouterr()
+    assert "owner_attestation_replayed" in (captured.out + captured.err)
+    assert _snapshot(root) == before
+    assert _record(root, "op-alias-d")["status"] == "applied"

@@ -15,11 +15,14 @@ no-op that changes no file or record.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
+from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import apply_record, compute_proposal
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
@@ -100,9 +103,66 @@ def _commit_message(action: str, op_id: str, attestation: dict | None, detail: s
     )
 
 
+def _claude_transcript_root() -> Path | None:
+    """Best-effort trusted transcript root for canonicalizing old records.
+
+    Verification already resolved the path against this root, so it is
+    available whenever a source attestation arrives through the CLI. A
+    missing or invalid config only skips root resolution; it never
+    grants or widens replay scope.
+    """
+    try:
+        return source_evidence_mod._trusted_source_config().claude_transcript_root
+    except (LexiconError, OSError, ValueError):
+        return None
+
+
+def _canonical_source_ref(raw: object) -> str | None:
+    """Collapse equivalent spellings of one Claude message to one identity.
+
+    Relative paths resolve against the trusted transcript root (the same
+    base verification uses); absolute paths resolve directly. Resolution
+    collapses dot segments and follows symlinks, so relative, absolute,
+    dot-segment, and symlink forms of one transcript share a key. Other
+    source kinds keep their verified reference unchanged.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    prefix = source_evidence_mod.CLAUDE_SOURCE_PREFIX
+    if not raw.startswith(prefix):
+        return raw
+    try:
+        path_text, message_uuid = raw.removeprefix(prefix).rsplit("#", 1)
+    except ValueError:
+        return raw
+    if not path_text or not message_uuid:
+        return raw
+    candidate = Path(path_text)
+    if not candidate.is_absolute():
+        root = _claude_transcript_root()
+        if root is None:
+            return f"{prefix}{os.path.normpath(path_text)}#{message_uuid}"
+        candidate = root / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.normpath(str(candidate)))
+    return f"{prefix}{resolved}#{message_uuid}"
+
+
 def _source_key(attestation: dict) -> str | None:
-    """Identify the verified source message behind an attestation, if any."""
-    return attestation.get("source_ref") or attestation.get("evidence_id")
+    """Identify the verified source message behind an attestation, if any.
+
+    Prefer the canonical ``source_key`` persisted during verification;
+    records written before it existed fall back to deriving the same
+    canonical form from their stored ``source_ref``.
+    """
+    raw = (
+        attestation.get("source_key")
+        or attestation.get("source_ref")
+        or attestation.get("evidence_id")
+    )
+    return _canonical_source_ref(raw)
 
 
 def _is_source_attestation(attestation: dict) -> bool:
@@ -122,7 +182,10 @@ def _ensure_attestation_unused(
     Signed evidence stays one-time globally. A verified source message
     may approve each distinct proposal in a saved ask, so its replay
     scope is (source message, proposal ID): reusing that pair is a
-    replay, even when the decision note changes.
+    replay, even when the decision note changes. Source messages are
+    compared by canonical identity (:func:`_source_key`), so equivalent
+    spellings of one message — relative, absolute, dot-segment, or
+    symlink aliases — count as the same source message.
     """
     if attestation is None:
         return
