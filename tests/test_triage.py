@@ -19,6 +19,7 @@ import pytest
 from lexicon.cli import main
 from lexicon.errors import LexiconError
 from lexicon.triage import apply_record, build_queue, load_records, submit_plan
+from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.plan import _check_target_root, _classify_by_path
 from lexicon.triage.records import record_rel
 from lexicon.vault import Vault
@@ -854,3 +855,180 @@ def test_concurrent_submits_do_not_lose_evidence(open_vault: Vault, monkeypatch)
     assert loser_bullet not in text
     assert text == EVIDENCE_LOG + winner_bullet + "\n"
     assert _record(root, f"op-ev-{winner}")["status"] == "applied"
+
+
+# --------------------------------------- mid-turn queued owner source ---
+# An owner message sent while the leader is mid-turn is stored by Claude
+# Code as a queued_command attachment entry, not a user-role entry
+# (NOT-1121). Sanitized fixture shapes only; never a real transcript.
+
+QUEUED_QUOTE = "Approve this exact revision. Ship it."
+QUEUED_PROMPT = f"yes — {QUEUED_QUOTE}"
+QUEUED_QUEUE_UUID = "44444444-4444-4444-8444-444444444444"
+QUEUED_ATTACHMENT_UUID = "55555555-5555-4555-8555-555555555555"
+QUEUED_TOOL_UUID = "66666666-6666-4666-8666-666666666666"
+
+
+def _pending_synthesis(root: Path, vault: Vault) -> None:
+    _build_vault(root)
+    _result, code = submit_plan(vault, _plan(vault, [_synthesis_op(vault)]), now=NOW)
+    assert code == 0
+    assert _record(root, "op-syn-1")["status"] == "pending"
+
+
+def _trust_transcripts(monkeypatch, transcripts: Path) -> None:
+    config = source_evidence_mod.SourceTrustConfig(
+        claude_transcript_root=transcripts,
+        huddo_api_url=None,
+        huddo_api_token=None,
+    )
+    monkeypatch.setattr(source_evidence_mod, "_trusted_source_config", lambda: config)
+
+
+def _write_transcript(transcripts: Path, entries: list[dict]) -> Path:
+    transcript = transcripts / "project" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+    )
+    return transcript
+
+
+def _queue_operation_entry() -> dict:
+    return {
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "reason": "absorbed_mid_turn",
+        "uuid": QUEUED_QUEUE_UUID,
+        "content": QUEUED_PROMPT,
+    }
+
+
+def _attachment_entry(attachment: dict) -> dict:
+    return {
+        "uuid": QUEUED_ATTACHMENT_UUID,
+        "type": "attachment",
+        "timestamp": "2026-12-16T10:44:00.000Z",
+        "attachment": attachment,
+    }
+
+
+def _human_queued_attachment(**over: object) -> dict:
+    attachment: dict = {
+        "type": "queued_command",
+        "prompt": QUEUED_PROMPT,
+        "commandMode": "prompt",
+        "origin": {"kind": "human"},
+        "humanTurn": True,
+        "source_uuid": "77777777-7777-4777-8777-777777777777",
+    }
+    attachment.update(over)
+    return attachment
+
+
+def test_claude_source_accepts_human_mid_turn_queued_message(
+    open_vault: Vault, tmp_path: Path, monkeypatch
+):
+    from lexicon import sync as sync_hooks
+
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    transcripts = tmp_path / "claude-projects"
+    transcript = _write_transcript(
+        transcripts,
+        [_queue_operation_entry(), _attachment_entry(_human_queued_attachment())],
+    )
+    _trust_transcripts(monkeypatch, transcripts)
+    source = (
+        f"claude-transcript:{transcript.relative_to(transcripts)}"
+        f"#{QUEUED_ATTACHMENT_UUID}"
+    )
+    messages = []
+    monkeypatch.setattr(
+        sync_hooks, "post_write",
+        lambda vault, changed, message: messages.append(message) or {"status": "test"},
+    )
+
+    assert main([
+        "--root", str(root), "triage", "approve", "op-syn-1",
+        "--owner-quote", QUEUED_QUOTE, "--source", source,
+    ]) == 0
+    evidence = _record(root, "op-syn-1")["decision"]["attestation"]
+    assert evidence["source_ref"] == source
+    assert evidence["owner_quote"] == QUEUED_QUOTE
+    assert evidence["channel"] == "claude-transcript"
+    assert _record(root, "op-syn-1")["status"] == "applied"
+    recap_text = "".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((root / "Metadata/recap/acme").glob("*.md"))
+    )
+    assert source in recap_text and QUEUED_QUOTE in recap_text
+    assert source in messages[0] and QUEUED_QUOTE in messages[0]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_human_origin",
+        "missing_origin",
+        "non_prompt_mode",
+        "other_attachment_type",
+        "queue_operation_content",
+        "tool_result_wrapper",
+    ],
+)
+def test_claude_source_rejects_queued_lookalikes(
+    open_vault: Vault, tmp_path: Path, monkeypatch, case: str
+):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    transcripts = tmp_path / "claude-projects"
+    if case == "non_human_origin":
+        entries = [
+            _queue_operation_entry(),
+            _attachment_entry(_human_queued_attachment(origin={"kind": "system"})),
+        ]
+        referenced_uuid = QUEUED_ATTACHMENT_UUID
+    elif case == "missing_origin":
+        attachment = _human_queued_attachment()
+        del attachment["origin"]
+        entries = [_queue_operation_entry(), _attachment_entry(attachment)]
+        referenced_uuid = QUEUED_ATTACHMENT_UUID
+    elif case == "non_prompt_mode":
+        entries = [
+            _queue_operation_entry(),
+            _attachment_entry(_human_queued_attachment(commandMode="bash")),
+        ]
+        referenced_uuid = QUEUED_ATTACHMENT_UUID
+    elif case == "other_attachment_type":
+        entries = [
+            _queue_operation_entry(),
+            _attachment_entry({
+                "type": "task_notification",
+                "prompt": QUEUED_PROMPT,
+                "content": QUEUED_PROMPT,
+            }),
+        ]
+        referenced_uuid = QUEUED_ATTACHMENT_UUID
+    elif case == "queue_operation_content":
+        entries = [_queue_operation_entry()]
+        referenced_uuid = QUEUED_QUEUE_UUID
+    else:  # tool_result_wrapper
+        entries = [{
+            "uuid": QUEUED_TOOL_UUID,
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "content": QUEUED_QUOTE}],
+            },
+        }]
+        referenced_uuid = QUEUED_TOOL_UUID
+    transcript = _write_transcript(transcripts, entries)
+    _trust_transcripts(monkeypatch, transcripts)
+    source = f"claude-transcript:{transcript.relative_to(transcripts)}#{referenced_uuid}"
+
+    assert main([
+        "--root", str(root), "triage", "approve", "op-syn-1",
+        "--owner-quote", QUEUED_QUOTE, "--source", source,
+    ]) == 2
+    assert _record(root, "op-syn-1")["status"] == "pending"

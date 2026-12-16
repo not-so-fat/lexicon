@@ -211,6 +211,32 @@ def _user_text(entry: object) -> str | None:
     return "\n".join(blocks) if blocks else None
 
 
+def _queued_command_text(entry: object) -> str | None:
+    """Extract a mid-turn owner message stored as an attachment entry.
+
+    When the owner writes while the leader is mid-turn, Claude Code stores
+    the message as a ``queued_command`` attachment (prompt mode, human
+    origin) instead of a user-role entry. Only that exact shape counts as
+    owner-authored text; every other attachment stays rejected.
+    """
+    if not isinstance(entry, dict) or entry.get("type") != "attachment":
+        return None
+    attachment = entry.get("attachment")
+    if not isinstance(attachment, dict):
+        return None
+    if attachment.get("type") != "queued_command":
+        return None
+    if attachment.get("commandMode") != "prompt":
+        return None
+    origin = attachment.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "human":
+        return None
+    prompt = attachment.get("prompt")
+    if not isinstance(prompt, str):
+        return None
+    return prompt
+
+
 def _verify_claude(source_ref: str, owner_quote: str) -> VerifiedSourceEvidence:
     reference = source_ref.removeprefix(CLAUDE_SOURCE_PREFIX)
     try:
@@ -240,6 +266,8 @@ def _verify_claude(source_ref: str, owner_quote: str) -> VerifiedSourceEvidence:
         detail = "not found" if not matches else "not unique"
         raise _invalid(f"Claude transcript message UUID is {detail}")
     text = _user_text(matches[0])
+    if text is None:
+        text = _queued_command_text(matches[0])
     if text is None or owner_quote not in text:
         raise _invalid("owner quote is not present in the referenced user message")
     return VerifiedSourceEvidence(
