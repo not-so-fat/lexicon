@@ -109,6 +109,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.4.2] - 2026-12-16
+
+One plain owner approval now covers every proposal ID in a saved ask (NOT-1127), and newer triage proposals supersede older pending duplicates for the same file (NOT-1128)
+
+- 16b51d7 Allow one verified owner reply to approve distinct Lexicon proposals in a saved ask (#57)
+- af67bce NOT-1128: Supersede older pending Lexicon triage proposals for the same file and clear existing duplicates (#58)
+- 2bed540 NOT-1121: Accept a mid-turn owner message (Claude queued_command) as a verified triage --source (#56)
+
 ## [0.4.1] - 2026-12-11
 
 Approve Lexicon triage by verifying the owner quote against the owner's chat message (--source: Claude transcript or Huddo), no root keyring needed (NOT-851)
