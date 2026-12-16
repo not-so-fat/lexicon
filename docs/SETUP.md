@@ -266,6 +266,13 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
+Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Superseded IDs cannot be approved or rejected. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
+
+```bash
+lexicon triage dedupe
+lexicon triage dedupe --apply
+```
+
 Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An approval quote can be verified directly against the channel-written record:
 
 ```bash

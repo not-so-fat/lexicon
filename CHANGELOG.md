@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A new pending triage proposal supersedes older pending triage proposals
+  for the same file, so exactly one proposal per file stays actionable;
+  superseded records are retained with `superseded_by` and cannot be
+  approved or rejected. `lexicon triage dedupe` (dry run by default,
+  `--apply` to write) reconciles duplicates left by older runs and is
+  idempotent (NOT-1128).
+
 - Scheduled `lexicon fetch fireflies --account <account>` (no `--since` or
   `--day`) scans from a per-account checkpoint kept under
   `${XDG_STATE_HOME:-~/.local/state}/lexicon/<vault_id>/fireflies/`, with a
