@@ -35,18 +35,28 @@ class SourceTrustConfig:
 
 @dataclass(frozen=True)
 class VerifiedSourceEvidence:
-    """A quote found in an authenticated, channel-written source record."""
+    """A quote found in an authenticated, channel-written source record.
+
+    ``source_ref`` keeps the caller's original spelling for the audit
+    trail. ``source_key`` is the canonical identity of the verified
+    message (for Claude transcripts: the resolved absolute transcript
+    path plus message UUID), so equivalent spellings of one message —
+    relative, absolute, dot-segment, or symlink aliases — share one
+    replay identity.
+    """
 
     source_ref: str
     approver: str
     channel: str
     owner_quote: str
+    source_key: str = ""
 
     def as_dict(self) -> dict[str, str]:
         return {
             "mode": "source",
             "evidence_id": self.source_ref,
             "source_ref": self.source_ref,
+            "source_key": self.source_key or self.source_ref,
             "approver": self.approver,
             "channel": self.channel,
             "owner_quote": self.owner_quote,
@@ -275,6 +285,7 @@ def _verify_claude(source_ref: str, owner_quote: str) -> VerifiedSourceEvidence:
         approver="owner",
         channel="claude-transcript",
         owner_quote=owner_quote,
+        source_key=f"{CLAUDE_SOURCE_PREFIX}{path}#{message_uuid}",
     )
 
 
@@ -361,6 +372,7 @@ def _verify_huddo(
         approver=owner_id,
         channel="huddo",
         owner_quote=owner_quote,
+        source_key=f"{HUDDO_SOURCE_PREFIX}{message.get('room')}/{message.get('id')}",
     )
 
 

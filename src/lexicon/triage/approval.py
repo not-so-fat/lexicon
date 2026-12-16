@@ -15,11 +15,14 @@ no-op that changes no file or record.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
+from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import apply_record, compute_proposal
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
@@ -100,9 +103,102 @@ def _commit_message(action: str, op_id: str, attestation: dict | None, detail: s
     )
 
 
-def _ensure_attestation_unused(by_id: dict[str, dict], attestation: dict | None) -> None:
-    """Recheck one-time evidence while holding the vault write lock."""
+def _claude_transcript_root() -> Path | None:
+    """Best-effort trusted transcript root for canonicalizing old records.
+
+    Verification already resolved the path against this root, so it is
+    available whenever a source attestation arrives through the CLI. A
+    missing or invalid config only skips root resolution; it never
+    grants or widens replay scope.
+    """
+    try:
+        return source_evidence_mod._trusted_source_config().claude_transcript_root
+    except (LexiconError, OSError, ValueError):
+        return None
+
+
+def _canonical_source_ref(raw: object) -> str | None:
+    """Collapse equivalent spellings of one Claude message to one identity.
+
+    Relative paths resolve against the trusted transcript root (the same
+    base verification uses); absolute paths resolve directly. Resolution
+    collapses dot segments and follows symlinks, so relative, absolute,
+    dot-segment, and symlink forms of one transcript share a key. Other
+    source kinds keep their verified reference unchanged.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    prefix = source_evidence_mod.CLAUDE_SOURCE_PREFIX
+    if not raw.startswith(prefix):
+        return raw
+    try:
+        path_text, message_uuid = raw.removeprefix(prefix).rsplit("#", 1)
+    except ValueError:
+        return raw
+    if not path_text or not message_uuid:
+        return raw
+    candidate = Path(path_text)
+    if not candidate.is_absolute():
+        root = _claude_transcript_root()
+        if root is None:
+            return f"{prefix}{os.path.normpath(path_text)}#{message_uuid}"
+        candidate = root / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        resolved = Path(os.path.normpath(str(candidate)))
+    return f"{prefix}{resolved}#{message_uuid}"
+
+
+def _source_key(attestation: dict) -> str | None:
+    """Identify the verified source message behind an attestation, if any.
+
+    Prefer the canonical ``source_key`` persisted during verification;
+    records written before it existed fall back to deriving the same
+    canonical form from their stored ``source_ref``.
+    """
+    raw = (
+        attestation.get("source_key")
+        or attestation.get("source_ref")
+        or attestation.get("evidence_id")
+    )
+    return _canonical_source_ref(raw)
+
+
+def _is_source_attestation(attestation: dict) -> bool:
+    # Only the explicit source schema counts: verified source evidence
+    # carries mode/source_ref, while a signed attestation carries neither
+    # and may use any nonblank evidence_id, even one that starts with a
+    # source prefix. Classifying by evidence_id prefix would let reused
+    # signed evidence skip the global one-time check below.
+    return attestation.get("mode") == "source" or bool(attestation.get("source_ref"))
+
+
+def _ensure_attestation_unused(
+    by_id: dict[str, dict], attestation: dict | None, op_id: str
+) -> None:
+    """Recheck one-time evidence while holding the vault write lock.
+
+    Signed evidence stays one-time globally. A verified source message
+    may approve each distinct proposal in a saved ask, so its replay
+    scope is (source message, proposal ID): reusing that pair is a
+    replay, even when the decision note changes. Source messages are
+    compared by canonical identity (:func:`_source_key`), so equivalent
+    spellings of one message — relative, absolute, dot-segment, or
+    symlink aliases — count as the same source message.
+    """
     if attestation is None:
+        return
+    if _is_source_attestation(attestation):
+        source = _source_key(attestation)
+        if source:
+            prior = by_id.get(op_id) or {}
+            used = ((prior.get("decision") or {}).get("attestation") or {})
+            if _source_key(used) == source:
+                raise LexiconError(
+                    "owner_attestation_replayed",
+                    "owner attestation evidence has already been used",
+                )
         return
     evidence_id = attestation.get("evidence_id")
     for prior in by_id.values():
@@ -297,7 +393,7 @@ def approve(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
-        _ensure_attestation_unused(by_id, attestation)
+        _ensure_attestation_unused(by_id, attestation, op_id)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
@@ -468,7 +564,7 @@ def reject(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
-        _ensure_attestation_unused(by_id, attestation)
+        _ensure_attestation_unused(by_id, attestation, op_id)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
