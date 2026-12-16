@@ -236,6 +236,8 @@ def list_pending(vault: Vault, area: str | None = None, include_all: bool = Fals
                 "prerequisites": list(record.get("prerequisites") or []),
                 "status": status,
                 "created_at": record.get("created_at"),
+                "superseded_by": record.get("superseded_by"),
+                "superseded_at": record.get("superseded_at"),
             }
         )
     items.sort(key=lambda item: str(item["id"]))

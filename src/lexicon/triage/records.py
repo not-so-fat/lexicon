@@ -26,9 +26,12 @@ STATUSES = (
     "stale",
     "cancelled",
     "rejected",
+    "superseded",
 )
 
-TERMINAL_STATUSES = frozenset({"applied", "declined", "duplicate", "rejected", "cancelled"})
+TERMINAL_STATUSES = frozenset(
+    {"applied", "declined", "duplicate", "rejected", "cancelled", "superseded"}
+)
 
 OPEN_STATUSES = frozenset({"pending", "waiting", "invalid", "stale"})
 

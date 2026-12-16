@@ -5,12 +5,23 @@ and the recap/review log entry — happen in a single
 :func:`~lexicon.writes.write_session`, so they land as one commit and one
 index refresh. Resubmitting an identical operation returns its existing
 record without changes; a fully identical resubmit writes nothing at all.
+
+A genuinely new pending triage proposal supersedes every older pending
+triage proposal for the same target within the same session (see
+:mod:`lexicon.triage.dedupe`), so one file keeps one actionable proposal.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from lexicon.triage.dedupe import (
+    canonical_target,
+    is_pending_triage,
+    mark_superseded,
+    restore_files,
+    snapshot_files,
+)
 from lexicon.triage.logs import append_unresolved, log_rel, render_entry
 from lexicon.triage.plan import (
     OP_ID_RE,
@@ -28,18 +39,24 @@ _NO_CHANGE = {"status": "skipped", "reason": "no_changes"}
 def _result_entry(op: EvaluatedOp) -> dict:
     if op.is_resubmission:
         record = op.existing_record or {}
-        return {
+        entry = {
             "id": record.get("id"),
             "change_type": record.get("change_type"),
             "target": record.get("target"),
             "summary": record.get("summary"),
         }
-    return {
-        "id": op.op_id,
-        "change_type": op.change_type,
-        "target": op.target,
-        "summary": op.summary,
-    }
+        successor = op.superseded_by or record.get("superseded_by")
+    else:
+        entry = {
+            "id": op.op_id,
+            "change_type": op.change_type,
+            "target": op.target,
+            "summary": op.summary,
+        }
+        successor = op.superseded_by
+    if successor:
+        entry["superseded_by"] = successor
+    return entry
 
 
 def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
@@ -88,8 +105,9 @@ def submit_plan(
     normalized = normalize_plan(vault, plan)
     moment = now or datetime.now()
     with vault_lock(vault):
+        existing_records = load_records(vault)
         existing = {
-            record["id"]: record for record in load_records(vault) if "id" in record
+            record["id"]: record for record in existing_records if "id" in record
         }
         evaluated = evaluate_plan(vault, normalized, existing)
 
@@ -101,6 +119,53 @@ def submit_plan(
             if record is not None and record["id"] not in seen_ids:
                 seen_ids.add(record["id"])
                 new_records.append(record)
+
+        # A genuinely new pending triage proposal supersedes every older
+        # pending triage proposal for the same canonical (vault-resolved)
+        # target, in this same write session — in-vault symlink aliases
+        # group with their real target, while each record keeps its
+        # original target string. Within one plan the last pending
+        # proposal per target wins. Resubmissions, stale/invalid replacements,
+        # waiting/decided records, and review-kind records never trigger
+        # or receive supersession here.
+        superseded_existing: list[dict] = []
+        superseded_by_id: dict[str, str] = {}
+        if normalized["kind"] == "triage":
+            winners: dict[str, dict] = {}
+            for record in new_records:
+                if record.get("status") == "pending":
+                    target = canonical_target(record, vault)
+                    if target is not None:
+                        winners[target] = record
+            for index, record in enumerate(new_records):
+                if record.get("status") != "pending":
+                    continue
+                target = canonical_target(record, vault)
+                if target is None or winners.get(target) is record:
+                    continue
+                successor_id = str(winners[target]["id"])
+                new_records[index] = mark_superseded(record, successor_id, stamped)
+                superseded_by_id[str(record["id"])] = successor_id
+            new_ids = {str(record["id"]) for record in new_records}
+            for record in existing_records:
+                if not is_pending_triage(record):
+                    continue
+                if str(record.get("id")) in new_ids:
+                    continue
+                target = canonical_target(record, vault)
+                winner = winners.get(target) if target is not None else None
+                if winner is None:
+                    continue
+                successor_id = str(winner["id"])
+                superseded_existing.append(
+                    mark_superseded(record, successor_id, stamped)
+                )
+                superseded_by_id[str(record.get("id"))] = successor_id
+            for op in evaluated:
+                successor_id = superseded_by_id.get(op.op_id)
+                if successor_id and op.status == "pending":
+                    op.status = "superseded"
+                    op.superseded_by = successor_id
 
         lint_findings = [
             {
@@ -122,27 +187,56 @@ def submit_plan(
                     moment,
                     normalized["sources"],
                     evaluated,
+                    superseded_records=[
+                        {
+                            "id": record.get("id"),
+                            "summary": record.get("summary"),
+                            "target": record.get("target"),
+                            "superseded_by": record.get("superseded_by"),
+                        }
+                        for record in superseded_existing
+                    ],
                 ),
                 normalized["unresolved"],
             )
-            with write_session(
-                vault, f"{normalized['kind']} submit {normalized['plan_id']}"
-            ) as session:
-                for op in evaluated:
-                    if op.status == "applied" and not op.is_resubmission:
-                        assert op.target is not None and op.proposed_text is not None
-                        session.write_text(op.target, op.proposed_text)
-                for record in new_records:
-                    session.write_text(record_rel(record["id"]), dump_record(record))
-                try:
-                    previous = vault.resolve_path(log_path).read_text(encoding="utf-8")
-                except OSError:
-                    previous = ""
-                if previous and not previous.endswith("\n"):
-                    previous += "\n"
-                if previous.strip():
-                    previous += "\n"
-                session.write_text(log_path, previous + entry)
+            # Snapshot every record/log file this session writes so a
+            # failed write restores the prior pending set before raising.
+            snapshot = snapshot_files(
+                vault,
+                [record_rel(record["id"]) for record in new_records]
+                + [
+                    record_rel(str(record.get("id", "")))
+                    for record in superseded_existing
+                ]
+                + [log_path],
+            )
+            try:
+                with write_session(
+                    vault, f"{normalized['kind']} submit {normalized['plan_id']}"
+                ) as session:
+                    for op in evaluated:
+                        if op.status == "applied" and not op.is_resubmission:
+                            assert op.target is not None and op.proposed_text is not None
+                            session.write_text(op.target, op.proposed_text)
+                    for record in new_records:
+                        session.write_text(record_rel(record["id"]), dump_record(record))
+                    for record in superseded_existing:
+                        session.write_text(
+                            record_rel(str(record.get("id", ""))),
+                            dump_record(record),
+                        )
+                    try:
+                        previous = vault.resolve_path(log_path).read_text(encoding="utf-8")
+                    except OSError:
+                        previous = ""
+                    if previous and not previous.endswith("\n"):
+                        previous += "\n"
+                    if previous.strip():
+                        previous += "\n"
+                    session.write_text(log_path, previous + entry)
+            except Exception:
+                restore_files(vault, snapshot)
+                raise
             assert session.result is not None
             changed_paths = session.result["changed"]
             sync_result = session.result["sync"]
@@ -155,12 +249,27 @@ def submit_plan(
 
         buckets: dict[str, list[dict]] = {
             status: [] for status in (
-                "applied", "pending", "waiting", "declined",
+                "applied", "pending", "superseded", "waiting", "declined",
                 "duplicate", "invalid", "stale", "cancelled",
             )
         }
         for op in evaluated:
             buckets.setdefault(op.status, []).append(_result_entry(op))
+        evaluated_superseded = {
+            op.op_id for op in evaluated if op.status == "superseded"
+        }
+        for record in superseded_existing:
+            if str(record.get("id")) in evaluated_superseded:
+                continue
+            buckets["superseded"].append(
+                {
+                    "id": record.get("id"),
+                    "change_type": record.get("change_type"),
+                    "target": record.get("target"),
+                    "summary": record.get("summary"),
+                    "superseded_by": record.get("superseded_by"),
+                }
+            )
         result = {
             "ok": not (buckets["invalid"] or buckets["stale"]),
             "plan_id": normalized["plan_id"],
