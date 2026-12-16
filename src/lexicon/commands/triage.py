@@ -7,6 +7,7 @@ import sys
 
 from lexicon.errors import LexiconError
 from lexicon.triage.approval import approve, list_pending, reject
+from lexicon.triage.dedupe import dedupe_pending
 from lexicon.triage.attestation import CHANNELS, verify_from_environment
 from lexicon.triage.source_evidence import verify_source
 from lexicon.triage.plan import parse_plan
@@ -52,6 +53,16 @@ def register(subparsers) -> None:
         help="Include resolved records, not just pending and waiting ones.",
     )
     pending_parser.set_defaults(func=run_pending)
+    dedupe_parser = nested.add_parser(
+        "dedupe",
+        help="Supersede older duplicate pending triage proposals per file "
+        "(dry run unless --apply).",
+    )
+    dedupe_parser.add_argument(
+        "--apply", action="store_true",
+        help="Write the supersessions; without it, only preview them.",
+    )
+    dedupe_parser.set_defaults(func=run_dedupe)
     approve_parser = nested.add_parser(
         "approve",
         help=f"Approve a pending change. {OWNER_ONLY}",
@@ -123,6 +134,11 @@ def run_submit(args) -> tuple[dict, int]:
 def run_pending(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
     return list_pending(vault, area=args.area, include_all=args.include_all), 0
+
+
+def run_dedupe(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return dedupe_pending(vault, apply=args.apply)
 
 
 def _require_owner_tty() -> None:
@@ -272,13 +288,15 @@ def _render_queue(result: dict) -> str:
 
 def _render_submit(result: dict) -> str:
     lines = [f"plan {result['plan_id']}: {'ok' if result['ok'] else 'needs attention'}"]
-    for key in ("applied", "pending", "waiting", "declined", "duplicate", "invalid", "stale", "cancelled"):
-        entries = result[key]
+    for key in ("applied", "pending", "superseded", "waiting", "declined", "duplicate", "invalid", "stale", "cancelled"):
+        entries = result.get(key) or []
         if entries:
             lines.append(f"{key} ({len(entries)}):")
-            lines.extend(
-                f"  {entry['id']} [{entry['change_type']}] {entry['summary']}" for entry in entries
-            )
+            for entry in entries:
+                line = f"  {entry['id']} [{entry['change_type']}] {entry['summary']}"
+                if entry.get("superseded_by"):
+                    line += f" (superseded by {entry['superseded_by']})"
+                lines.append(line)
     if result["changed_paths"]:
         lines.append("changed:")
         lines.extend(f"  {rel}" for rel in result["changed_paths"])
@@ -295,6 +313,8 @@ def _render_pending(result: dict) -> str:
             f"- [{item['status']}] {item['id']} [{item['change_type']}] "
             f"{item['target'] or '(no target)'} — {item['summary']}"
         )
+        if item.get("superseded_by"):
+            lines.append(f"  superseded by: {item['superseded_by']}")
         if item["prerequisites"]:
             lines.append(f"  prerequisites: {', '.join(item['prerequisites'])}")
         if item["sources"]:
@@ -331,11 +351,37 @@ def _render_decision(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _render_dedupe(result: dict) -> str:
+    mode = "dry run" if result["dry_run"] else "applied"
+    lines = [
+        f"triage dedupe ({mode}): {result['superseded_count']} superseded, "
+        f"{result['duplicate_groups_before']} duplicate group(s), "
+        f"pending {result['pending_before']} -> {result['pending_after']}"
+    ]
+    for group in result["groups"]:
+        aliases = [t for t in group.get("targets", []) if t != group["target"]]
+        label = group["target"]
+        if aliases:
+            label += f" (also as {', '.join(aliases)})"
+        lines.append(
+            f"- {label}: keep {group['keep']}, "
+            f"supersede {', '.join(group['supersede'])}"
+        )
+    if result["changed_paths"]:
+        lines.append("changed:")
+        lines.extend(f"  {rel}" for rel in result["changed_paths"])
+    for log_path in result["log_paths"]:
+        lines.append(f"log: {log_path}")
+    return "\n".join(lines)
+
+
 def render(result: dict) -> str:
     if "queue" in result:
         return _render_queue(result)
     if "items" in result:
         return _render_pending(result)
+    if "duplicate_groups_before" in result:
+        return _render_dedupe(result)
     if "released" in result and "applied_paths" in result:
         return _render_decision(result)
     return _render_submit(result)

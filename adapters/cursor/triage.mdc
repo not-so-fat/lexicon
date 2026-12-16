@@ -29,6 +29,13 @@ Surface waiting items with their IDs, summaries, and diffs for the owner:
 lexicon triage pending
 ```
 
+Only one pending proposal per file stays actionable: a new pending triage proposal supersedes older pending proposals for the same target (records are kept with `superseded_by` set, and superseded IDs cannot be decided). If older runs left duplicates, preview and apply the cleanup:
+
+```bash
+lexicon triage dedupe
+lexicon triage dedupe --apply
+```
+
 Approval is owner-only. Direct CLI use (`lexicon triage approve <id>` and
 `lexicon triage reject <id>`) stays interactive and denied to agents. After an
 explicit owner reply, relay the exact words with the channel-written record in
