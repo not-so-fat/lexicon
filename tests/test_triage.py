@@ -1032,3 +1032,67 @@ def test_claude_source_rejects_queued_lookalikes(
         "--owner-quote", QUEUED_QUOTE, "--source", source,
     ]) == 2
     assert _record(root, "op-syn-1")["status"] == "pending"
+
+
+# --------------------------------------- one owner reply, many proposals ---
+# One verified owner message approves every distinct proposal in a saved
+# ask: successive approve calls reuse the same source, quote, and note.
+# Replay detection scopes to (source message, proposal ID), so reusing
+# that pair fails even when the note changes.
+
+MULTI_QUOTE = "I approve knowledge proposal"
+MULTI_NOTE = "ask:personal/2026-12-11-synthesis-triage"
+MULTI_UUID = "11111111-1111-4111-8111-111111111111"
+
+
+def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypatch, capsys):
+    root = open_vault.root
+    _build_vault(root)
+    vault = _set_policy(root, None)  # omitted types require approval
+    ops = [
+        _idea_op(
+            f"op-multi-{suffix}",
+            target=f"Sources/Ideas/acme/pilot-hunch-{suffix}.md",
+            summary=f"capture hunch {suffix}",
+            content=IDEA_NEW.replace("Pilot hunch", f"Pilot hunch {suffix}"),
+        )
+        for suffix in ("a", "b", "c")
+    ]
+    result, code = submit_plan(vault, _plan(vault, ops), now=NOW)
+    assert code == 0
+    assert [op["id"] for op in result["pending"]] == [op["id"] for op in ops]
+
+    transcripts = tmp_path / "claude-projects"
+    transcript = _write_transcript(
+        transcripts,
+        [{
+            "uuid": MULTI_UUID,
+            "type": "user",
+            "message": {"role": "user", "content": f"{MULTI_QUOTE} in the saved ask."},
+        }],
+    )
+    _trust_transcripts(monkeypatch, transcripts)
+    source = f"claude-transcript:{transcript.relative_to(transcripts)}#{MULTI_UUID}"
+
+    def approve(op_id: str, note: str) -> int:
+        return main([
+            "--root", str(root), "triage", "approve", op_id,
+            "--note", note, "--owner-quote", MULTI_QUOTE, "--source", source,
+        ])
+
+    for op in ops:
+        assert approve(op["id"], MULTI_NOTE) == 0
+        record = _record(root, op["id"])
+        assert record["status"] == "applied"
+        assert record["decision"]["note"] == MULTI_NOTE
+        evidence = record["decision"]["attestation"]
+        assert evidence["source_ref"] == source
+        assert evidence["owner_quote"] == MULTI_QUOTE
+        assert evidence["channel"] == "claude-transcript"
+
+    before = _snapshot(root)
+    assert approve("op-multi-b", "ask:a-different-note") == 2
+    captured = capsys.readouterr()
+    assert "owner_attestation_replayed" in (captured.out + captured.err)
+    assert _snapshot(root) == before
+    assert _record(root, "op-multi-b")["decision"]["note"] == MULTI_NOTE

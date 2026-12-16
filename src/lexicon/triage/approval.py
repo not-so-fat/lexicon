@@ -23,6 +23,7 @@ from lexicon.triage import policy as policy_mod
 from lexicon.triage.apply import apply_record, compute_proposal
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
+from lexicon.triage.source_evidence import CLAUDE_SOURCE_PREFIX, HUDDO_SOURCE_PREFIX
 from lexicon.vault import Vault
 from lexicon.writes import vault_lock, write_session
 
@@ -100,9 +101,40 @@ def _commit_message(action: str, op_id: str, attestation: dict | None, detail: s
     )
 
 
-def _ensure_attestation_unused(by_id: dict[str, dict], attestation: dict | None) -> None:
-    """Recheck one-time evidence while holding the vault write lock."""
+def _source_key(attestation: dict) -> str | None:
+    """Identify the verified source message behind an attestation, if any."""
+    return attestation.get("source_ref") or attestation.get("evidence_id")
+
+
+def _is_source_attestation(attestation: dict) -> bool:
+    if attestation.get("mode") == "source" or attestation.get("source_ref"):
+        return True
+    evidence_id = attestation.get("evidence_id") or ""
+    return str(evidence_id).startswith((CLAUDE_SOURCE_PREFIX, HUDDO_SOURCE_PREFIX))
+
+
+def _ensure_attestation_unused(
+    by_id: dict[str, dict], attestation: dict | None, op_id: str
+) -> None:
+    """Recheck one-time evidence while holding the vault write lock.
+
+    Signed evidence stays one-time globally. A verified source message
+    may approve each distinct proposal in a saved ask, so its replay
+    scope is (source message, proposal ID): reusing that pair is a
+    replay, even when the decision note changes.
+    """
     if attestation is None:
+        return
+    if _is_source_attestation(attestation):
+        source = _source_key(attestation)
+        if source:
+            prior = by_id.get(op_id) or {}
+            used = ((prior.get("decision") or {}).get("attestation") or {})
+            if _source_key(used) == source:
+                raise LexiconError(
+                    "owner_attestation_replayed",
+                    "owner attestation evidence has already been used",
+                )
         return
     evidence_id = attestation.get("evidence_id")
     for prior in by_id.values():
@@ -295,7 +327,7 @@ def approve(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
-        _ensure_attestation_unused(by_id, attestation)
+        _ensure_attestation_unused(by_id, attestation, op_id)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
@@ -466,7 +498,7 @@ def reject(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
-        _ensure_attestation_unused(by_id, attestation)
+        _ensure_attestation_unused(by_id, attestation, op_id)
         record = by_id.get(op_id)
         if record is None:
             raise LexiconError("not_found", f"no such approval item: {op_id}")
