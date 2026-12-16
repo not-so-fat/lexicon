@@ -273,7 +273,7 @@ lexicon triage dedupe
 lexicon triage dedupe --apply
 ```
 
-A duplicate whose target differs from the applied replacement's target is invisible to that per-file rule. When the owner has already authorized the replacement, retire the duplicate explicitly against the applied record; a missing or unapplied replacement changes nothing, and repeating the same supersession is a no-op:
+A duplicate whose target differs from the applied replacement's target is invisible to that per-file rule. When the owner has already authorized the replacement, retire the duplicate explicitly against the applied record; the replacement must be related to the duplicate — same canonical target, or same kind and area built from a shared source or plan — and a missing, unapplied, or unrelated replacement changes nothing. Repeating the same supersession is a no-op:
 
 ```bash
 lexicon triage supersede <duplicate-id> --by <applied-id> --note "<reason>"

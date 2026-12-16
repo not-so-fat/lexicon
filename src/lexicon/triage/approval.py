@@ -26,7 +26,7 @@ from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import apply_record, compute_proposal
-from lexicon.triage.dedupe import is_pending_triage, mark_superseded
+from lexicon.triage.dedupe import canonical_target, is_pending_triage, mark_superseded
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
 from lexicon.vault import Vault
@@ -640,6 +640,41 @@ def reject(
         }, 0
 
 
+def _is_related_replacement(record: dict, replacement: dict, vault: Vault) -> bool:
+    """Whether an applied record can legitimately replace ``record``.
+
+    Being applied is not enough: an applied record from another area or
+    workflow must never retire this proposal. A replacement is related
+    when it targets the same canonical file (the mechanical dedupe rule),
+    or — for the cross-target case this explicit path exists for — when
+    it shares the record's kind and area and was built from a common
+    source or plan. Anything else is unrelated and changes nothing.
+    """
+    target = canonical_target(record, vault)
+    if target is not None and target == canonical_target(replacement, vault):
+        return True
+    kind = record.get("kind")
+    if not isinstance(kind, str) or not kind or replacement.get("kind") != kind:
+        return False
+    area = str(record.get("area") or "").strip().lower()
+    if not area or area != str(replacement.get("area") or "").strip().lower():
+        return False
+    plan_id = record.get("plan_id")
+    if isinstance(plan_id, str) and plan_id and plan_id == replacement.get("plan_id"):
+        return True
+    sources = {
+        source
+        for source in record.get("sources") or []
+        if isinstance(source, str) and source
+    }
+    replacement_sources = {
+        source
+        for source in replacement.get("sources") or []
+        if isinstance(source, str) and source
+    }
+    return bool(sources & replacement_sources)
+
+
 def supersede(
     vault: Vault,
     op_id: str,
@@ -654,10 +689,12 @@ def supersede(
     The automatic supersession paths only group proposals by target, so a
     pending duplicate whose target differs from the applied replacement's
     target stays actionable forever. This explicit owner decision closes
-    that gap: under the vault lock the replacement must exist and be
-    ``applied`` — a missing or unapplied replacement raises and changes
-    nothing — and only a pending triage record is marked, exactly as the
-    mechanical paths mark it (``status``/``superseded_by``/
+    that gap: under the vault lock the replacement must exist, be
+    ``applied``, and be related to the duplicate (see
+    :func:`_is_related_replacement`) — a missing, unapplied, or unrelated
+    replacement raises and changes nothing — and only a pending triage
+    record is marked, exactly as the mechanical paths mark it
+    (``status``/``superseded_by``/
     ``superseded_at``), plus a ``superseded`` decision record carrying the
     authorizer, note, and attestation. Waiting dependents are left
     waiting: their prerequisite check still fails closed because a
@@ -688,6 +725,11 @@ def supersede(
                 "replacement_not_applied",
                 f"replacement {replacement_id} is "
                 f"{replacement.get('status')}, not applied",
+            )
+        if not _is_related_replacement(record, replacement, vault):
+            raise LexiconError(
+                "unrelated_replacement",
+                f"replacement {replacement_id} is unrelated to {op_id}",
             )
         if record.get("status") == "superseded":
             if record.get("superseded_by") == replacement_id:
