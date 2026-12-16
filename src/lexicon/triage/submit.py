@@ -121,9 +121,11 @@ def submit_plan(
                 new_records.append(record)
 
         # A genuinely new pending triage proposal supersedes every older
-        # pending triage proposal for the same canonical target, in this
-        # same write session. Within one plan the last pending proposal
-        # per target wins. Resubmissions, stale/invalid replacements,
+        # pending triage proposal for the same canonical (vault-resolved)
+        # target, in this same write session — in-vault symlink aliases
+        # group with their real target, while each record keeps its
+        # original target string. Within one plan the last pending
+        # proposal per target wins. Resubmissions, stale/invalid replacements,
         # waiting/decided records, and review-kind records never trigger
         # or receive supersession here.
         superseded_existing: list[dict] = []
@@ -132,13 +134,13 @@ def submit_plan(
             winners: dict[str, dict] = {}
             for record in new_records:
                 if record.get("status") == "pending":
-                    target = canonical_target(record)
+                    target = canonical_target(record, vault)
                     if target is not None:
                         winners[target] = record
             for index, record in enumerate(new_records):
                 if record.get("status") != "pending":
                     continue
-                target = canonical_target(record)
+                target = canonical_target(record, vault)
                 if target is None or winners.get(target) is record:
                     continue
                 successor_id = str(winners[target]["id"])
@@ -150,7 +152,7 @@ def submit_plan(
                     continue
                 if str(record.get("id")) in new_ids:
                     continue
-                target = canonical_target(record)
+                target = canonical_target(record, vault)
                 winner = winners.get(target) if target is not None else None
                 if winner is None:
                     continue

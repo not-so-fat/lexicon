@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A new pending triage proposal supersedes older pending triage proposals
   for the same file, so exactly one proposal per file stays actionable;
   superseded records are retained with `superseded_by` and cannot be
-  approved or rejected. `lexicon triage dedupe` (dry run by default,
+  approved or rejected. Targets group by their vault-resolved path, so
+  in-vault symlink aliases count as the file they point to while records
+  keep their original target. `lexicon triage dedupe` (dry run by default,
   `--apply` to write) reconciles duplicates left by older runs and is
   idempotent (NOT-1128).
 

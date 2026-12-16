@@ -4,16 +4,20 @@ A newer validated pending proposal for a target replaces every older
 pending triage proposal for the same canonical vault-relative target:
 the older records stay on disk with status ``superseded`` and a
 ``superseded_by`` successor ID, so exactly one proposal per file stays
-actionable. Waiting, decided, and review-kind records are never
-touched. :func:`dedupe_pending` applies the same rule to the existing
-queue (newest ``created_at`` instant wins; ties break on the greatest
-operation ID, so repeat runs are stable and idempotent).
+actionable. The canonical target is derived from the vault-resolved
+path, so in-vault symlink aliases group with the file they point to;
+records always keep their original target string. Waiting, decided,
+and review-kind records are never touched. :func:`dedupe_pending`
+applies the same rule to the existing queue (newest ``created_at``
+instant wins; ties break on the greatest operation ID, so repeat runs
+are stable and idempotent).
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from lexicon.errors import LexiconError
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
 from lexicon.vault import Vault
@@ -23,12 +27,28 @@ _NO_CHANGE = {"status": "skipped", "reason": "no_changes"}
 _MIN_INSTANT = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def canonical_target(record: dict) -> str | None:
-    """The record's target in canonical vault-relative form, or ``None``."""
+def canonical_target(record: dict, vault: Vault | None = None) -> str | None:
+    """The record's target in canonical vault-relative form, or ``None``.
+
+    With ``vault``, the key comes from the vault-resolved path relative
+    to the resolved vault root, so in-vault symlink aliases (for
+    example ``Alias/acme.md`` pointing at ``Synthesis/acme.md``) group
+    with their real target. The record's own ``target`` string is never
+    rewritten. Without a vault — or when the target does not resolve
+    inside the vault (absolute, escaping, or a symlink out of the vault)
+    — the lexical normalized form is the key, so legacy records still
+    group together instead of breaking the cleanup.
+    """
     target = record.get("target")
     if not isinstance(target, str) or not target.strip():
         return None
-    return Vault.normalize_rel(target.strip()) or None
+    lexical = Vault.normalize_rel(target.strip()) or None
+    if lexical is None or vault is None:
+        return lexical
+    try:
+        return vault.canonical_rel(lexical) or None
+    except (LexiconError, OSError, ValueError):
+        return lexical
 
 
 def is_pending_triage(record: dict) -> bool:
@@ -57,13 +77,15 @@ def newest_key(record: dict) -> tuple[datetime, str]:
     return (parse_instant(record.get("created_at")), str(record.get("id", "")))
 
 
-def pending_triage_groups(records: list[dict]) -> dict[str, list[dict]]:
+def pending_triage_groups(
+    records: list[dict], vault: Vault | None = None
+) -> dict[str, list[dict]]:
     """Pending triage records grouped by canonical target."""
     groups: dict[str, list[dict]] = {}
     for record in records:
         if not is_pending_triage(record):
             continue
-        target = canonical_target(record)
+        target = canonical_target(record, vault)
         if target is not None:
             groups.setdefault(target, []).append(record)
     return groups
@@ -111,8 +133,10 @@ def dedupe_pending(
     """Preview or apply supersession of duplicate pending triage proposals.
 
     Re-reads the pending queue under the vault write lock, groups pending
-    triage records by canonical target, and keeps the newest proposal per
-    target (greatest ``created_at`` instant; deterministic ID tie-break).
+    triage records by canonical (vault-resolved) target — in-vault
+    symlink aliases group with their real target — and keeps the newest
+    proposal per target (greatest ``created_at`` instant; deterministic
+    ID tie-break).
     Dry run (default) writes nothing. With ``apply=True`` one write
     session marks the older records superseded and appends one audit
     line per record to its own recap/review log; a failed write restores
@@ -121,7 +145,7 @@ def dedupe_pending(
     moment = now or datetime.now()
     with vault_lock(vault):
         records = load_records(vault)
-        groups_map = pending_triage_groups(records)
+        groups_map = pending_triage_groups(records, vault)
         pending_before = sum(len(members) for members in groups_map.values())
 
         detail: list[dict] = []
@@ -138,7 +162,21 @@ def dedupe_pending(
                 if member is not keeper
             )
             detail.append(
-                {"target": target, "keep": keeper_id, "supersede": superseded_ids}
+                {
+                    "target": target,
+                    # Original target strings, kept for the audit trail
+                    # when members reached the file through symlink
+                    # aliases; records themselves are never rewritten.
+                    "targets": sorted(
+                        {
+                            str(member.get("target"))
+                            for member in members
+                            if isinstance(member.get("target"), str)
+                        }
+                    ),
+                    "keep": keeper_id,
+                    "supersede": superseded_ids,
+                }
             )
             for member in members:
                 if member is not keeper:

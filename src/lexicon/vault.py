@@ -214,6 +214,20 @@ class Vault:
             return ""
         return normalized
 
+    def canonical_rel(self, rel: str | Path) -> str:
+        """Vault-relative posix form of the resolved path.
+
+        Symlinks whose target stays inside the vault collapse to the
+        real location, so an in-vault alias and its target share one
+        canonical form. Raises ``path_outside_vault`` exactly as
+        :meth:`resolve_path` does.
+        """
+        resolved = self.resolve_path(rel)
+        root_real = Path(os.path.realpath(self.root))
+        if resolved == root_real:
+            return ""
+        return resolved.relative_to(root_real).as_posix()
+
     def tier_of(self, rel: str | Path) -> str | None:
         """Return the tier for a vault-relative path, or ``None``."""
         normalized = self.normalize_rel(rel)

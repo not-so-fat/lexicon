@@ -359,8 +359,12 @@ def _render_dedupe(result: dict) -> str:
         f"pending {result['pending_before']} -> {result['pending_after']}"
     ]
     for group in result["groups"]:
+        aliases = [t for t in group.get("targets", []) if t != group["target"]]
+        label = group["target"]
+        if aliases:
+            label += f" (also as {', '.join(aliases)})"
         lines.append(
-            f"- {group['target']}: keep {group['keep']}, "
+            f"- {label}: keep {group['keep']}, "
             f"supersede {', '.join(group['supersede'])}"
         )
     if result["changed_paths"]:

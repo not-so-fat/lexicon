@@ -266,7 +266,7 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Superseded IDs cannot be approved or rejected. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
+Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Targets group by their vault-resolved path, so a proposal recorded against an in-vault symlink alias counts as targeting the real file; each record keeps its original target string. Superseded IDs cannot be approved or rejected. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
 
 ```bash
 lexicon triage dedupe
