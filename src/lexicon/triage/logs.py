@@ -19,6 +19,7 @@ def render_entry(
     now: datetime,
     plan_sources: list[dict],
     evaluated: list,
+    superseded_records: list[dict] | None = None,
 ) -> str:
     """Render one ``## <date> <kind> <plan_id>`` log entry."""
     heading = f"## {now.strftime('%Y-%m-%d %H:%M')} {kind} {plan_id}"
@@ -46,6 +47,25 @@ def render_entry(
         lines.append("Pending approval:")
         for op in pending:
             lines.append(f"- {op.op_id} — {op.summary} — `{op.target}`")
+        lines.append("")
+    superseded = group({"superseded"})
+    if superseded or superseded_records:
+        lines.append("Superseded:")
+        for op in superseded:
+            successor = (
+                op.superseded_by
+                or (op.existing_record or {}).get("superseded_by")
+                or "(unknown)"
+            )
+            lines.append(
+                f"- {op.op_id} — {op.summary} — superseded by {successor}"
+                f" — `{op.target}`"
+            )
+        for record in superseded_records or []:
+            lines.append(
+                f"- {record['id']} — {record['summary']}"
+                f" — superseded by {record['superseded_by']} — `{record['target']}`"
+            )
         lines.append("")
     waiting = group({"waiting"})
     if waiting:

@@ -160,6 +160,7 @@ class EvaluatedOp:
     lint_issues: list[dict] = field(default_factory=list)
     existing_record: dict | None = None
     keep_existing_record: bool = False
+    superseded_by: str | None = None
 
     @property
     def is_resubmission(self) -> bool:
@@ -394,6 +395,9 @@ def _evaluate_one(
         if payload_matches(prior, assessed.change_type, assessed.target, assessed.payload):
             assessed.existing_record = prior
             assessed.status = str(prior.get("status", "invalid"))
+            prior_successor = prior.get("superseded_by")
+            if isinstance(prior_successor, str) and prior_successor:
+                assessed.superseded_by = prior_successor
             return assessed
         assessed.errors.append(
             _err("op_id_conflict", f"id {assessed.op_id} already exists with a different payload")
@@ -493,11 +497,14 @@ def _evaluate_one(
             assessed.result = {"applied_paths": [target], "result_revision": result_revision}
         else:
             assessed.status = "pending"
-    elif any(status in ("invalid", "stale", "rejected", "cancelled") for status in dep_statuses.values()):
+    elif any(
+        status in ("invalid", "stale", "rejected", "cancelled", "superseded")
+        for status in dep_statuses.values()
+    ):
         bad = sorted(
             d
             for d, s in dep_statuses.items()
-            if s in ("invalid", "stale", "rejected", "cancelled")
+            if s in ("invalid", "stale", "rejected", "cancelled", "superseded")
         )
         assessed.errors.append(
             _err("cancelled", f"prerequisite {', '.join(bad)} cannot be satisfied")

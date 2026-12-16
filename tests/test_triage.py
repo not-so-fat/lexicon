@@ -18,7 +18,16 @@ import pytest
 
 from lexicon.cli import main
 from lexicon.errors import LexiconError
-from lexicon.triage import apply_record, build_queue, load_records, submit_plan
+from lexicon.triage import (
+    apply_record,
+    approve,
+    build_queue,
+    dedupe_pending,
+    list_pending,
+    load_records,
+    reject,
+    submit_plan,
+)
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.plan import _check_target_root, _classify_by_path
 from lexicon.triage.records import record_rel
@@ -1032,3 +1041,398 @@ def test_claude_source_rejects_queued_lookalikes(
         "--owner-quote", QUEUED_QUOTE, "--source", source,
     ]) == 2
     assert _record(root, "op-syn-1")["status"] == "pending"
+
+
+# ------------------------------------------- supersession and dedupe (NOT-1128) ---
+
+SYNTHESIS_NEW_2 = (
+    "---\narea: acme\nsynthesized: 2026-11-30\n---\n"
+    "# Acme\n\nSecond read after the pilot decision, backed by [[log]].\n"
+)
+SUB_SYNTHESIS_PATH = "Synthesis/sub/acme.md"
+SUB_SYNTHESIS = (
+    "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+    "# Sub\n\nCurrent sub read, backed by [[log]].\n"
+)
+
+
+def _craft_record(root: Path, op_id: str, **over: object) -> dict:
+    """Write a synthetic record file directly (pre-existing queue state)."""
+    record: dict = {
+        "id": op_id,
+        "plan_id": "plan-x",
+        "area": "acme",
+        "kind": "triage",
+        "change_type": "synthesis_edit",
+        "target": SYNTHESIS_PATH,
+        "summary": f"proposal {op_id}",
+        "sources": [CHAT_PATH],
+        "plan_sources": [{"path": CHAT_PATH, "revision": None}],
+        "expected_revision": None,
+        "payload": {"content": SYNTHESIS_NEW},
+        "proposed_diff": "diff",
+        "prerequisites": [],
+        "status": "pending",
+        "decision": None,
+        "result": None,
+        "errors": [],
+        "created_at": "2026-11-01T10:00:00+00:00",
+        "updated_at": "2026-11-01T10:00:00+00:00",
+    }
+    record.update(over)
+    _write(root, record_rel(op_id), json.dumps(record, indent=2) + "\n")
+    return record
+
+
+def _pending_ids(vault: Vault) -> list[str]:
+    return [
+        item["id"]
+        for item in list_pending(vault)["items"]
+        if item["status"] == "pending"
+    ]
+
+
+def test_new_pending_supersedes_older_pending_same_target(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    plan_a = _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")])
+    result_a, code_a = submit_plan(open_vault, plan_a, now=NOW)
+    assert code_a == 0
+    assert [op["id"] for op in result_a["pending"]] == ["op-syn-a"]
+
+    plan_b = _plan(
+        open_vault,
+        [_synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2)],
+        plan_id="plan-2",
+    )
+    result_b, code_b = submit_plan(open_vault, plan_b, now=NOW)
+    assert code_b == 0
+    assert [op["id"] for op in result_b["pending"]] == ["op-syn-b"]
+    assert [(op["id"], op["superseded_by"]) for op in result_b["superseded"]] == [
+        ("op-syn-a", "op-syn-b")
+    ]
+
+    record_a = _record(root, "op-syn-a")
+    assert record_a["status"] == "superseded"
+    assert record_a["superseded_by"] == "op-syn-b"
+    assert record_a["superseded_at"]
+    assert record_a["decision"] is None
+    assert _record(root, "op-syn-b")["status"] == "pending"
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+    listed_all = {item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]}
+    assert listed_all["op-syn-a"]["status"] == "superseded"
+    assert listed_all["op-syn-a"]["superseded_by"] == "op-syn-b"
+
+    recap = (root / "Metadata/recap/acme/2026-11.md").read_text(encoding="utf-8")
+    assert "Superseded:" in recap
+    assert "op-syn-a" in recap and "op-syn-b" in recap
+
+    # Neither decision can apply either diff through a stale ID.
+    decided, code = approve(open_vault, "op-syn-a", decided_by="owner")
+    assert code == 1
+    assert decided["status"] == "superseded"
+    assert decided["error"]["code"] == "not_pending"
+    decided, code = reject(open_vault, "op-syn-a", decided_by="owner")
+    assert code == 1
+    assert decided["error"]["code"] == "not_pending"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+    assert _record(root, "op-syn-a")["status"] == "superseded"
+
+    decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
+    assert code == 0
+    assert decided["status"] == "applied"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+
+
+def test_supersession_leaves_other_target_and_decided_records(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, SUB_SYNTHESIS_PATH, SUB_SYNTHESIS)
+    applied = _craft_record(
+        root,
+        "op-applied",
+        status="applied",
+        decision={"decision": "approved", "by": "owner", "at": "2026-11-01T11:00:00+00:00", "note": None},
+        result={"applied_paths": [SYNTHESIS_PATH], "result_revision": "sha256:x"},
+    )
+    plan_sub = _plan(
+        open_vault,
+        [_synthesis_op(
+            open_vault, op_id="op-sub-1", target=SUB_SYNTHESIS_PATH,
+            expected_revision=open_vault.revision(SUB_SYNTHESIS_PATH),
+            content=SYNTHESIS_NEW,
+        )],
+        plan_id="plan-sub",
+    )
+    _result, code = submit_plan(open_vault, plan_sub, now=NOW)
+    assert code == 0
+    result_a, _ = submit_plan(
+        open_vault, _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")], plan_id="plan-a"), now=NOW
+    )
+    assert [op["id"] for op in result_a["pending"]] == ["op-syn-a"]
+    result_b, code_b = submit_plan(
+        open_vault,
+        _plan(
+            open_vault,
+            [_synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2)],
+            plan_id="plan-b",
+        ),
+        now=NOW,
+    )
+    assert code_b == 0
+    assert [op["id"] for op in result_b["superseded"]] == ["op-syn-a"]
+    # Same basename in a different directory stays pending; the applied
+    # record sharing the superseded target is byte-identical.
+    assert _record(root, "op-sub-1")["status"] == "pending"
+    assert "superseded_by" not in _record(root, "op-sub-1")
+    assert _record(root, "op-applied") == applied
+
+
+def test_submit_supersedes_multiple_older_and_preserves_waiting(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _craft_record(root, "op-old-1", created_at="2026-11-01T10:00:00+00:00")
+    _craft_record(root, "op-old-2", created_at="2026-11-02T10:00:00+00:00")
+    waiting = _craft_record(
+        root, "op-wait", status="waiting", prerequisites=["op-old-1"],
+        created_at="2026-11-03T10:00:00+00:00",
+    )
+    rejected = _craft_record(
+        root,
+        "op-rej",
+        status="rejected",
+        decision={"decision": "rejected", "by": "owner", "at": "2026-11-03T11:00:00+00:00", "note": None},
+    )
+    result, code = submit_plan(
+        open_vault,
+        _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2)]),
+        now=NOW,
+    )
+    assert code == 0
+    assert {op["id"] for op in result["superseded"]} == {"op-old-1", "op-old-2"}
+    assert {op["superseded_by"] for op in result["superseded"]} == {"op-syn-b"}
+    assert _record(root, "op-old-1")["status"] == "superseded"
+    assert _record(root, "op-old-2")["superseded_by"] == "op-syn-b"
+    assert _record(root, "op-wait") == waiting
+    assert _record(root, "op-rej") == rejected
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+
+def test_same_plan_collision_keeps_last_pending(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    plan = _plan(
+        open_vault,
+        [
+            _synthesis_op(open_vault, op_id="op-syn-a"),
+            _synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2),
+        ],
+    )
+    result, code = submit_plan(open_vault, plan, now=NOW)
+    assert code == 0
+    assert [op["id"] for op in result["pending"]] == ["op-syn-b"]
+    assert [(op["id"], op["superseded_by"]) for op in result["superseded"]] == [
+        ("op-syn-a", "op-syn-b")
+    ]
+    assert _record(root, "op-syn-a")["status"] == "superseded"
+    assert _record(root, "op-syn-b")["status"] == "pending"
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+
+def test_replay_of_superseded_does_not_revive(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    plan_a = _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")])
+    plan_b = _plan(
+        open_vault,
+        [_synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2)],
+        plan_id="plan-2",
+    )
+    submit_plan(open_vault, plan_a, now=NOW)
+    submit_plan(open_vault, plan_b, now=NOW)
+    before = _snapshot(root)
+
+    replay_a, code_a = submit_plan(open_vault, plan_a, now=datetime(2026, 12, 1, 9, 0))
+    assert code_a == 0
+    assert [op["id"] for op in replay_a["superseded"]] == ["op-syn-a"]
+    assert _snapshot(root) == before
+    assert _record(root, "op-syn-a")["status"] == "superseded"
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+    replay_b, code_b = submit_plan(open_vault, plan_b, now=datetime(2026, 12, 1, 9, 5))
+    assert code_b == 0
+    assert _snapshot(root) == before
+    assert _pending_ids(open_vault) == ["op-syn-b"]
+
+
+def test_stale_or_invalid_replacement_does_not_supersede(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    submit_plan(
+        open_vault, _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")]), now=NOW
+    )
+    stale_plan = _plan(
+        open_vault,
+        [_synthesis_op(
+            open_vault, op_id="op-syn-stale", content=SYNTHESIS_NEW_2,
+            expected_revision="sha256:" + "0" * 64,
+        )],
+        plan_id="plan-stale",
+    )
+    result, code = submit_plan(open_vault, stale_plan, now=NOW)
+    assert code == 1
+    assert [op["id"] for op in result["stale"]] == ["op-syn-stale"]
+    assert _record(root, "op-syn-a")["status"] == "pending"
+
+    invalid_plan = _plan(
+        open_vault,
+        [_synthesis_op(open_vault, op_id="op-syn-inv", content=SYNTHESIS_NEW_2, sources=[])],
+        plan_id="plan-invalid",
+    )
+    result, code = submit_plan(open_vault, invalid_plan, now=NOW)
+    assert code == 1
+    assert [op["id"] for op in result["invalid"]] == ["op-syn-inv"]
+    assert _record(root, "op-syn-a")["status"] == "pending"
+    assert _pending_ids(open_vault) == ["op-syn-a"]
+
+
+def test_failed_write_preserves_prior_pending_set(open_vault: Vault, monkeypatch):
+    from lexicon.writes import WriteSession
+
+    root = open_vault.root
+    _build_vault(root)
+    submit_plan(
+        open_vault, _plan(open_vault, [_synthesis_op(open_vault, op_id="op-syn-a")]), now=NOW
+    )
+    original = WriteSession.write_text
+
+    def failing_write(self, rel, text):
+        if str(rel) == record_rel("op-syn-a"):
+            raise OSError("simulated write failure")
+        return original(self, rel, text)
+
+    monkeypatch.setattr(WriteSession, "write_text", failing_write)
+    plan_b = _plan(
+        open_vault,
+        [_synthesis_op(open_vault, op_id="op-syn-b", content=SYNTHESIS_NEW_2)],
+        plan_id="plan-2",
+    )
+    with pytest.raises(OSError, match="simulated write failure"):
+        submit_plan(open_vault, plan_b, now=NOW)
+    assert _record(root, "op-syn-a")["status"] == "pending"
+    assert not (root / record_rel("op-syn-b")).exists()
+    assert _pending_ids(open_vault) == ["op-syn-a"]
+
+
+def test_dedupe_preview_apply_and_second_apply_noop(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _craft_record(root, "op-d1", created_at="2026-11-01T10:00:00+00:00")
+    _craft_record(root, "op-d2", created_at="2026-11-02T10:00:00+00:00")
+    _craft_record(root, "op-d3", created_at="2026-11-03T10:00:00+00:00")
+    direction = "Synthesis/Direction/acme.md"
+    _craft_record(
+        root, "op-e0", target="./Synthesis/Direction/acme.md",
+        change_type="direction_edit", created_at="2026-10-01T10:00:00+00:00",
+    )
+    _craft_record(
+        root, "op-e1", target=direction, change_type="direction_edit",
+        created_at="2026-11-01T12:00:00+02:00",
+    )
+    _craft_record(
+        root, "op-e2", target=direction, change_type="direction_edit",
+        created_at="2026-11-01T10:00:00+00:00",
+    )
+    _craft_record(
+        root, "op-single", target="Synthesis/Objectives.md",
+        change_type="objectives_edit",
+    )
+    waiting = _craft_record(
+        root, "op-w1", status="waiting", prerequisites=["op-d1"],
+        created_at="2026-12-01T10:00:00+00:00",
+    )
+    review = _craft_record(
+        root, "op-r1", kind="review", created_at="2026-12-02T10:00:00+00:00"
+    )
+    applied = _craft_record(
+        root,
+        "op-applied",
+        status="applied",
+        decision={"decision": "approved", "by": "owner", "at": "2026-11-01T11:00:00+00:00", "note": None},
+        result={"applied_paths": [SYNTHESIS_PATH], "result_revision": "sha256:x"},
+    )
+
+    before = _snapshot(root)
+    preview, code = dedupe_pending(open_vault, now=NOW)
+    assert code == 0
+    assert preview["dry_run"] is True
+    assert preview["pending_before"] == 7
+    assert preview["pending_after"] == 3
+    assert preview["superseded_count"] == 4
+    assert preview["duplicate_groups_before"] == 2
+    assert preview["superseded_ids"] == ["op-d1", "op-d2", "op-e0", "op-e1"]
+    groups = {group["target"]: group for group in preview["groups"]}
+    assert groups[SYNTHESIS_PATH]["keep"] == "op-d3"
+    assert groups[SYNTHESIS_PATH]["supersede"] == ["op-d1", "op-d2"]
+    # Canonical targets group together; the equal-instant tie keeps op-e2.
+    assert groups[direction]["keep"] == "op-e2"
+    assert groups[direction]["supersede"] == ["op-e0", "op-e1"]
+    assert _snapshot(root) == before
+
+    applied_result, code = dedupe_pending(open_vault, apply=True, now=NOW)
+    assert code == 0
+    assert applied_result["dry_run"] is False
+    assert applied_result["pending_after"] == 3
+    assert applied_result["superseded_ids"] == preview["superseded_ids"]
+    for op_id, keeper in (
+        ("op-d1", "op-d3"), ("op-d2", "op-d3"),
+        ("op-e0", "op-e2"), ("op-e1", "op-e2"),
+    ):
+        record = _record(root, op_id)
+        assert record["status"] == "superseded"
+        assert record["superseded_by"] == keeper
+        assert record["superseded_at"]
+    assert _record(root, "op-d3")["status"] == "pending"
+    assert _record(root, "op-e2")["status"] == "pending"
+    assert _record(root, "op-single")["status"] == "pending"
+    assert _record(root, "op-w1") == waiting
+    assert _record(root, "op-r1") == review
+    assert _record(root, "op-applied") == applied
+
+    after = _snapshot(root)
+    for rel, data in after.items():
+        if not rel.startswith("Metadata/"):
+            assert before[rel] == data
+
+    preview2, _ = dedupe_pending(open_vault, now=NOW)
+    assert preview2["superseded_count"] == 0
+    assert preview2["groups"] == []
+    assert preview2["pending_before"] == 3
+    second, code = dedupe_pending(open_vault, apply=True, now=NOW)
+    assert code == 0
+    assert second["superseded_count"] == 0
+    assert second["changed_paths"] == []
+    assert _snapshot(root) == after
+
+
+def test_cli_dedupe_dry_run_then_apply(open_vault: Vault, capsys):
+    root = open_vault.root
+    _build_vault(root)
+    _craft_record(root, "op-d1", created_at="2026-11-01T10:00:00+00:00")
+    _craft_record(root, "op-d2", created_at="2026-11-02T10:00:00+00:00")
+
+    assert main(["--root", str(root), "--json", "triage", "dedupe"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["superseded_count"] == 1
+    assert payload["pending_before"] == 2
+    assert _record(root, "op-d1")["status"] == "pending"
+
+    assert main(["--root", str(root), "triage", "dedupe", "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "triage dedupe (applied)" in out
+    assert "op-d1" in out and "op-d2" in out
+    assert _record(root, "op-d1")["status"] == "superseded"
+    assert _record(root, "op-d1")["superseded_by"] == "op-d2"
+    assert _pending_ids(open_vault) == ["op-d2"]
