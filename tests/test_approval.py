@@ -743,6 +743,36 @@ def test_installed_denials_keep_plain_calls_out_and_route_attested_calls_in():
     ]
     assert not any(sourced_tokens[:len(pattern)] == pattern for pattern in codex_patterns)
 
+    # Supersede is owner-only too: plain calls stay denied by both
+    # harnesses, while the attested form (evidence flags before the verb)
+    # routes through to Lexicon's verification.
+    plain_supersede = "lexicon triage supersede op-syn-s --by op-syn-applied"
+    attested_supersede = (
+        'lexicon triage --owner-quote "yes" --channel leader-chat '
+        "supersede op-syn-s --by op-syn-applied"
+    )
+    assert any(
+        fnmatch.fnmatchcase(plain_supersede, pattern)
+        for pattern in claude_patterns
+    )
+    assert not any(
+        fnmatch.fnmatchcase(attested_supersede, pattern)
+        for pattern in claude_patterns
+    )
+    plain_supersede_tokens = plain_supersede.split()
+    attested_supersede_tokens = [
+        "lexicon", "triage", "--owner-quote", "yes", "--channel",
+        "leader-chat", "supersede", "op-syn-s", "--by", "op-syn-applied",
+    ]
+    assert any(
+        plain_supersede_tokens[:len(pattern)] == pattern
+        for pattern in codex_patterns
+    )
+    assert not any(
+        attested_supersede_tokens[:len(pattern)] == pattern
+        for pattern in codex_patterns
+    )
+
 
 # -------------------------------------------- verified owner source path ---
 

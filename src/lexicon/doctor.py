@@ -446,7 +446,10 @@ def _deny_patterns(deny: object) -> list[str]:
 
 
 def check_approval_deny() -> dict:
-    """Claude Code deny rules must cover ``triage approve`` and ``reject``.
+    """Claude Code deny rules must cover every owner-only triage verb.
+
+    Covers ``triage approve``, ``reject``, and ``supersede`` (via
+    :data:`lexicon.deny_rules.APPROVAL_VERBS`).
 
     Independent of the vault: probes the ``*`` globs in
     ``~/.claude/settings.json`` ``permissions.deny`` against both a bare
@@ -480,16 +483,20 @@ def check_approval_deny() -> dict:
     if not missing:
         return _check(
             "approval_deny", "ok",
-            "deny rules cover unattested triage approve and reject; "
+            "deny rules cover unattested triage approve, reject and supersede; "
             "signed owner-chat exceptions are verified by Lexicon"
             f" ({len(patterns)} Bash rule(s))",
         )
     names = ", ".join(f"lexicon triage {verb}" for verb in missing)
+    all_examples = [
+        rule.replace("approve", verb)
+        for verb in _APPROVAL_VERBS
+        for rule in APPROVAL_EXAMPLES
+    ]
     fix = (
         "lexicon doctor --fix  # or: lexicon setup --fix-deny\n"
         "add to permissions.deny in ~/.claude/settings.json:\n"
-        + "\n".join(APPROVAL_EXAMPLES)
-        + "\n(and the same four with 'reject')"
+        + "\n".join(all_examples)
     )
     return _check("approval_deny", "warn", f"missing deny rule(s) for: {names}", fix)
 

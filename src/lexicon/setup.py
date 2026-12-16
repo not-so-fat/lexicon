@@ -652,7 +652,7 @@ def check_obsidian_git(
     )
 
 
-# Triage deny rules (owner-only approve/reject)
+# Triage deny rules (owner-only approve/reject/supersede)
 
 
 def check_deny_rules(
@@ -688,7 +688,7 @@ def check_deny_rules(
     if not outcome.get("changed"):
         return _step(
             "deny_rules", "ok",
-            "unattested triage approve and reject already denied; "
+            "unattested triage approve, reject and supersede already denied; "
             "signed owner-chat exceptions are verified by Lexicon"
             f" ({claude.get('path')}, {codex.get('path')})",
         )
