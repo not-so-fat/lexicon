@@ -240,6 +240,9 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
                 action=verb,
                 owner_quote=owner_quote,
                 channel=channel,
+                replacement_id=(
+                    getattr(args, "replacement_id", None) if verb == "supersede" else None
+                ),
             )
         return decide(
             vault,
@@ -254,9 +257,19 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
     if record is None:
         raise LexiconError("not_found", f"no such approval item: {args.id}")
     _show_proposal(verb.capitalize(), record)
+    replacement_id = getattr(args, "replacement_id", None) if verb == "supersede" else None
+    if replacement_id:
+        print(f"Superseded by: {replacement_id}")
+        replacement = read_record(vault, replacement_id)
+        if replacement is None:
+            print("Replacement: (not found)")
+        else:
+            _show_proposal("Replacement", replacement)
+            print(f"Status: {replacement.get('status')}")
     if not args.yes:
         try:
-            answer = input(f"Type 'yes' to {verb} {args.id}: ")
+            suffix = f" by {replacement_id}" if replacement_id else ""
+            answer = input(f"Type 'yes' to {verb} {args.id}{suffix}: ")
         except EOFError:
             answer = ""
         if answer.strip() != "yes":

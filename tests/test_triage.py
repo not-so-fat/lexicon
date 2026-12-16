@@ -1994,3 +1994,67 @@ def test_explicit_supersede_unrelated_applied_replacement_while_pending(open_vau
     assert listed_after["op-dup"]["status"] == "superseded"
     assert listed_after["op-dup"]["superseded_by"] == "op-applied"
     assert listed_after["op-dup"]["superseded_reason"] == "covered by the applied replacement"
+
+
+def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
+    # Both applied records are related to the duplicate, so only the
+    # attestation binding distinguishes evidence issued for one from a
+    # supersession naming the other.
+    root = open_vault.root
+    _build_vault(root)
+    direction = "Synthesis/Direction/acme.md"
+    decision = {
+        "decision": "approved",
+        "by": "owner",
+        "at": "2026-11-25T11:00:00+00:00",
+        "note": None,
+    }
+    applied_result = {"applied_paths": [direction], "result_revision": "sha256:x"}
+    _craft_record(
+        root, "op-applied", target=direction, change_type="direction_edit",
+        status="applied", decision=decision, result=applied_result,
+    )
+    _craft_record(
+        root, "op-other-applied", target=direction, change_type="direction_edit",
+        status="applied", decision=decision, result=applied_result,
+    )
+    _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
+    before = _snapshot(root)
+    bound_for_applied = {
+        "evidence_id": "ev-for-applied",
+        "approver": "owner",
+        "channel": "leader-chat",
+        "owner_quote": "supersede by the applied replacement",
+        "owner_time": "2026-11-30T15:04:00+00:00",
+        "replacement_id": "op-applied",
+    }
+
+    with pytest.raises(LexiconError) as raised:
+        supersede(
+            open_vault, "op-dup", "owner", "op-other-applied", now=NOW,
+            attestation=dict(bound_for_applied),
+        )
+    assert raised.value.code == "invalid_owner_attestation"
+    assert _snapshot(root) == before
+    assert _record(root, "op-dup")["status"] == "pending"
+
+    unbound = dict(bound_for_applied, evidence_id="ev-unbound")
+    del unbound["replacement_id"]
+    with pytest.raises(LexiconError) as raised:
+        supersede(
+            open_vault, "op-dup", "owner", "op-applied", now=NOW,
+            attestation=unbound,
+        )
+    assert raised.value.code == "invalid_owner_attestation"
+    assert _snapshot(root) == before
+    assert _record(root, "op-dup")["status"] == "pending"
+
+    result, code = supersede(
+        open_vault, "op-dup", "owner", "op-applied", now=NOW,
+        attestation=dict(bound_for_applied, evidence_id="ev-for-applied-ok"),
+    )
+    assert code == 0
+    assert result["superseded_by"] == "op-applied"
+    record = _record(root, "op-dup")
+    assert record["status"] == "superseded"
+    assert record["decision"]["attestation"]["replacement_id"] == "op-applied"

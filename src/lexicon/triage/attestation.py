@@ -3,8 +3,10 @@
 The bridge places a signed JSON envelope in ``LEXICON_OWNER_ATTESTATION``.
 Lexicon verifies the SSH signature against an owner-controlled keyring outside
 the vault.  The signed payload binds the decision to the vault, item, action,
-quote, channel, and a short validity window; quote text by itself is never
-authority.
+quote, channel, and a short validity window; a ``supersede`` payload also
+binds the exact ``replacement_id`` it authorizes, so evidence issued for one
+applied replacement cannot retire a duplicate by another.  Quote text by
+itself is never authority.
 """
 
 from __future__ import annotations
@@ -39,9 +41,12 @@ class VerifiedAttestation:
     owner_quote: str
     owner_time: str
     key_id: str
+    # The applied replacement a supersede decision was authorized for;
+    # ``None`` for approve/reject, whose payloads carry no replacement.
+    replacement_id: str | None = None
 
     def as_dict(self) -> dict[str, str]:
-        return {
+        value = {
             "evidence_id": self.evidence_id,
             "approver": self.approver,
             "channel": self.channel,
@@ -49,6 +54,9 @@ class VerifiedAttestation:
             "owner_time": self.owner_time,
             "key_id": self.key_id,
         }
+        if self.replacement_id is not None:
+            value["replacement_id"] = self.replacement_id
+        return value
 
 
 def keyring_path() -> Path:
@@ -171,14 +179,26 @@ def verify_from_environment(
     action: str,
     owner_quote: str,
     channel: str,
+    replacement_id: str | None = None,
     now: datetime | None = None,
     trusted_keys: Path | None = None,
 ) -> VerifiedAttestation:
-    """Verify and consume the process-provided attestation envelope."""
+    """Verify and consume the process-provided attestation envelope.
+
+    A ``supersede`` action must name the selected ``replacement_id``: the
+    signed payload has to carry that exact field, so evidence issued for
+    one applied replacement cannot authorize supersession by another.
+    Approve/reject payloads carry no replacement and must not smuggle one.
+    """
     if not owner_quote.strip():
         raise _invalid("--owner-quote must not be blank", "owner_quote_required")
     if channel not in CHANNELS:
         raise _invalid(f"--channel must be one of: {', '.join(CHANNELS)}")
+    if action == "supersede":
+        if not isinstance(replacement_id, str) or not replacement_id.strip():
+            raise _invalid("owner attestation replacement_id is required for supersede")
+    elif replacement_id is not None:
+        raise _invalid("owner attestation replacement_id is only valid for supersede")
     envelope_text = os.environ.pop(ATTESTATION_ENV, "")
     if not envelope_text:
         raise _invalid(f"authenticated owner evidence is missing ({ATTESTATION_ENV})")
@@ -196,7 +216,9 @@ def verify_from_environment(
         "version", "evidence_id", "vault_id", "item_id", "action", "quote",
         "channel", "issued_at", "expires_at", "key_id",
     }
-    if set(payload) != required or payload.get("version") != 1:
+    if set(payload) not in (required, required | {"replacement_id"}) or (
+        payload.get("version") != 1
+    ):
         raise _invalid("owner attestation payload has an unsupported format")
     expected = {
         "vault_id": vault.config.vault_id,
@@ -208,6 +230,11 @@ def verify_from_environment(
     for field, value in expected.items():
         if payload.get(field) != value:
             raise _invalid(f"owner attestation does not match {field}")
+    if action == "supersede":
+        if payload.get("replacement_id") != replacement_id:
+            raise _invalid("owner attestation does not match replacement_id")
+    elif "replacement_id" in payload:
+        raise _invalid("owner attestation must not contain replacement_id for this action")
     evidence_id = payload.get("evidence_id")
     key_id = payload.get("key_id")
     if not isinstance(evidence_id, str) or not evidence_id.strip():
@@ -240,4 +267,5 @@ def verify_from_environment(
         owner_quote=owner_quote,
         owner_time=str(payload["issued_at"]),
         key_id=key_id,
+        replacement_id=replacement_id if action == "supersede" else None,
     )

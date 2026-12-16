@@ -696,7 +696,11 @@ def supersede(
     record is marked, exactly as the mechanical paths mark it
     (``status``/``superseded_by``/
     ``superseded_at``), plus a ``superseded`` decision record carrying the
-    authorizer, note, and attestation. Waiting dependents are left
+    authorizer, note, and attestation. An attestation, when present, must
+    be bound to this exact ``replacement_id`` (see
+    :mod:`lexicon.triage.attestation`); evidence issued for another
+    replacement — or carrying no replacement binding at all — raises
+    ``invalid_owner_attestation`` and changes nothing. Waiting dependents are left
     waiting: their prerequisite check still fails closed because a
     superseded prerequisite is never ``applied``. Repeating the same
     supersession is a no-op; a different replacement after the fact is an
@@ -706,6 +710,14 @@ def supersede(
     moment = now or datetime.now()
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        if (
+            attestation is not None
+            and attestation.get("replacement_id") != replacement_id
+        ):
+            raise LexiconError(
+                "invalid_owner_attestation",
+                "owner attestation does not match replacement_id",
+            )
         _ensure_attestation_unused(by_id, attestation, op_id)
         record = by_id.get(op_id)
         if record is None:
