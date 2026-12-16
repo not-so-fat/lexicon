@@ -137,9 +137,11 @@ IDs awaiting the owner, and the suggested next kick.
   channel-written record: `lexicon triage --owner-quote "<verbatim owner
   words>" --source 'claude-transcript:<path>#<uuid>' approve <id>` or the
   equivalent `huddo:<room>/<message-id>` source. Lexicon accepts only user-role
-  transcript text and requires the authenticated Huddo sender to match the
-  configured owner. The signed one-time evidence supplied via a `--channel`
-  attestation remains an optional stronger mode (and also supports rejection).
+  transcript text plus a human mid-turn queued message (referenced by its
+  attachment entry `uuid`), and requires the authenticated Huddo sender to
+  match the configured owner. The signed one-time evidence supplied via a
+  `--channel` attestation remains an optional stronger mode (and also
+  supports rejection).
   Lexicon rejects plain
   quote text, assistant/tool content, non-owner Huddo senders, wrong/replayed
   evidence, or evidence bound to another item or action. There are no approve
