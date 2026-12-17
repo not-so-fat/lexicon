@@ -25,7 +25,7 @@ from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
-from lexicon.triage.apply import apply_record, compute_proposal
+from lexicon.triage.apply import apply_record, compute_proposal, is_retirement
 from lexicon.triage.dedupe import canonical_target, is_pending_triage, mark_superseded
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
@@ -387,7 +387,9 @@ def approve(
 
     On success the record becomes ``applied`` and waiting dependents whose
     prerequisites are now all applied are released (auto policy applies
-    them, require policy moves them to ``pending``). When revalidation
+    them, require policy moves them to ``pending``; a retiring
+    ``idea_status`` always moves to ``pending`` so only its own owner
+    approval can delete the note). When revalidation
     fails the record becomes ``stale`` — no knowledge file is written —
     and the result carries ``returned_to_agent: true`` with exit 1.
     Approving an applied record is a no-op; approving anything else that
@@ -459,7 +461,7 @@ def approve(
             }, 1
 
         with write_session(vault, _commit_message("approve", op_id, attestation)) as session:
-            applied = apply_record(vault, session, record)
+            applied = apply_record(vault, session, record, owner_approved=True)
             record["status"] = "applied"
             record["decision"] = decision
             record["result"] = {
@@ -485,6 +487,9 @@ def approve(
                     if (
                         policy_mod.policy_for(vault.config, str(candidate.get("change_type")))
                         == policy_mod.AUTO_APPROVE
+                        and not is_retirement(
+                            candidate.get("change_type"), candidate.get("payload") or {}
+                        )
                     ):
                         release_errors = _revalidate(vault, candidate, by_id)
                         if release_errors:

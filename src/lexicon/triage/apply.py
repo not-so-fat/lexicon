@@ -94,8 +94,14 @@ def proposed_diff(target: str, current: str | None, proposed: str) -> str:
     )
 
 
-def _is_retired(payload: dict) -> bool:
+def is_retired_payload(payload: dict) -> bool:
+    """Whether an ``idea_status`` payload retires its note."""
     return str(payload.get("status", "")).strip().lower() == RETIRED_STATUS
+
+
+def is_retirement(change_type, payload: dict) -> bool:
+    """Whether this change retires (deletes) an idea note."""
+    return change_type == "idea_status" and is_retired_payload(payload or {})
 
 
 def _note_title(current: str, target: str) -> str:
@@ -122,13 +128,13 @@ def _rewrite_retired_links(
 ) -> str:
     """Replace wikilinks resolving to the retired target with ``title``.
 
-    Resolution is exactly lint's (:class:`_LinkIndex`): path links resolve
+    Resolution is exactly lint's (:class:`LinkIndex`): path links resolve
     against the vault root, bare names only when unique. Links in fenced
     blocks, HTML comments, or inline code are inert to lint, so they stay
     byte-identical here too.
     """
     comments = [m.span() for m in lint_mod.HTML_COMMENT_RE.finditer(text)]
-    live = {lineno for lineno, _ in lint_mod._unfenced_indexed(text)}
+    live = {lineno for lineno, _ in lint_mod.unfenced_indexed(text)}
     lines = text.splitlines(keepends=True)
     offsets: list[int] = []
     pos = 0
@@ -150,7 +156,7 @@ def _rewrite_retired_links(
             return match.group(0)
         if _in_spans(comments, at) or _in_spans(code_spans, at):
             return match.group(0)
-        link_target = lint_mod._wikilink_target(match.group(1))
+        link_target = lint_mod.wikilink_target(match.group(1))
         if not link_target:
             return match.group(0)
         found = index.resolve_wikilink(link_target)
@@ -181,9 +187,9 @@ def _apply_retired(vault: Vault, session: WriteSession, target, current: str) ->
     if canonical:
         target_rels.add(canonical)
     title = _note_title(current, target_rel)
-    index = lint_mod._LinkIndex(vault.root)
+    index = lint_mod.LinkIndex(vault.root)
     rewrites: list[tuple[str, str]] = []
-    for rel in lint_mod._iter_vault_files(vault.root):
+    for rel in lint_mod.iter_vault_files(vault.root):
         if not rel.endswith(".md") or rel in target_rels:
             continue
         if rel.startswith("Sources/Chats/") or rel.startswith("Metadata/pending/"):
@@ -204,26 +210,33 @@ def _apply_retired(vault: Vault, session: WriteSession, target, current: str) ->
     }
 
 
-def apply_record(vault: Vault, session: WriteSession, record: dict) -> dict:
+def apply_record(
+    vault: Vault, session: WriteSession, record: dict, *, owner_approved: bool = False
+) -> dict:
     """Apply a record's payload through ``session``.
 
     Returns ``{applied_paths, result_revision}``. ``decline`` records apply
     no knowledge change and return no paths. An ``idea_status`` record with
     ``payload.status == "retired"`` deletes its target and rewrites
-    incoming wikilinks to plain text instead of editing frontmatter; this
-    is reached only from approval (directly, or for a released dependent),
-    never from submission or rejection. Revalidation (expected revision,
-    prerequisites) is the caller's job — submit and approve check before
-    calling this.
+    incoming wikilinks to plain text instead of editing frontmatter. That
+    deletion runs only when ``owner_approved`` is set — the direct owner
+    approval of that very record — never from submission, rejection, or a
+    released dependent. Revalidation (expected revision, prerequisites)
+    is the caller's job — submit and approve check before calling this.
     """
     change_type = record.get("change_type")
     target = record.get("target")
     if change_type == "decline" or target is None:
         return {"applied_paths": [], "result_revision": None}
     payload = record.get("payload") or {}
+    if is_retirement(change_type, payload) and not owner_approved:
+        raise LexiconError(
+            "owner_approval_required",
+            f"retiring {target} requires explicit owner approval of that record",
+        )
     path = vault.resolve_path(target)
     current = path.read_text(encoding="utf-8") if path.is_file() else None
-    if change_type == "idea_status" and _is_retired(payload):
+    if is_retirement(change_type, payload):
         if current is None:
             raise LexiconError("not_found", f"no such file: {target}")
         return _apply_retired(vault, session, target, current)
