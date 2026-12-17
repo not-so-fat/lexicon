@@ -25,7 +25,13 @@ from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
-from lexicon.triage.apply import apply_record, compute_proposal, is_retirement
+from lexicon.triage.apply import (
+    apply_record,
+    compute_proposal,
+    is_retirement,
+    retire_blocked_reason,
+    retire_targets,
+)
 from lexicon.triage.dedupe import canonical_target, is_pending_triage, mark_superseded
 from lexicon.triage.logs import log_rel
 from lexicon.triage.records import dump_record, load_records, record_rel
@@ -228,11 +234,14 @@ def list_pending(vault: Vault, area: str | None = None, include_all: bool = Fals
             continue
         if area is not None and str(record.get("area", "")).lower() != area.lower():
             continue
+        targets = retire_targets(record) if record.get("change_type") == "note_retire" else []
         items.append(
             {
                 "id": record.get("id"),
                 "change_type": record.get("change_type"),
                 "target": record.get("target"),
+                "targets": targets,
+                "target_count": len(targets) if targets else (1 if record.get("target") else 0),
                 "summary": record.get("summary"),
                 "proposed_diff": record.get("proposed_diff", ""),
                 "sources": list(record.get("sources") or []),
@@ -285,6 +294,35 @@ def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict
         )
     target = record.get("target")
     change_type = record.get("change_type")
+    if change_type == "note_retire":
+        # The decision binds the whole fixed set: recheck every member's
+        # protection (lexical and canonical, so a post-submission swap to
+        # a protected note or an escaping symlink fails) and expected
+        # revision under the write lock. Any failure leaves the entire
+        # set untouched — a stale member prevents every deletion.
+        payload = record.get("payload") or {}
+        targets = retire_targets(record)
+        revisions = payload.get("expected_revisions")
+        if not isinstance(revisions, list) or len(revisions) != len(targets):
+            revisions = [record.get("expected_revision")] * len(targets)
+        for rel, expected in zip(targets, revisions, strict=True):
+            blocked = retire_blocked_reason(vault, rel)
+            if blocked is not None:
+                errors.append({"code": "protected_target", "message": blocked})
+                continue
+            try:
+                found = vault.revision(rel)
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": f"{rel}: {exc.message}"})
+                continue
+            if expected != found:
+                errors.append(
+                    {
+                        "code": "stale",
+                        "message": f"{rel}: expected revision {expected}, found {found}",
+                    }
+                )
+        return errors
     current: str | None = None
     revision_ok = True
     if target is not None:

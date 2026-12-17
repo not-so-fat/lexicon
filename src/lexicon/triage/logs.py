@@ -36,17 +36,23 @@ def render_entry(
     def group(statuses: set[str]) -> list:
         return [op for op in evaluated if op.status in statuses]
 
+    def target_label(op) -> str:
+        targets = getattr(op, "targets", None) or []
+        if len(targets) > 1:
+            return f"`{targets[0]}` (+{len(targets) - 1} more, {len(targets)} total)"
+        return f"`{op.target}`"
+
     applied = group({"applied"})
     if applied:
         lines.append("Applied:")
         for op in applied:
-            lines.append(f"- {op.op_id} — {op.summary} — `{op.target}`")
+            lines.append(f"- {op.op_id} — {op.summary} — {target_label(op)}")
         lines.append("")
     pending = group({"pending"})
     if pending:
         lines.append("Pending approval:")
         for op in pending:
-            lines.append(f"- {op.op_id} — {op.summary} — `{op.target}`")
+            lines.append(f"- {op.op_id} — {op.summary} — {target_label(op)}")
         lines.append("")
     superseded = group({"superseded"})
     if superseded or superseded_records:

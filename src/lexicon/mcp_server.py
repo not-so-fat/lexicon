@@ -332,7 +332,11 @@ TOOLS: list[dict] = [
     },
     {
         "name": "lexicon_triage_submit",
-        "description": "Validate a triage plan and apply it under the vault policy.",
+        "description": "Validate a triage plan and apply it under the vault policy. "
+                       "A note_retire operation proposes deleting one or more "
+                       "Markdown notes (single target/expected_revision, or batch "
+                       "targets/expected_revisions) under one pending ID; it "
+                       "always waits for owner approval.",
         "inputSchema": {
             "type": "object",
             "properties": {

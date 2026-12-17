@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
-from lexicon.triage.apply import compute_proposal, is_retirement, proposed_diff
+from lexicon.triage.apply import (
+    compute_proposal,
+    is_retirement,
+    proposed_diff,
+    retire_blocked_reason,
+)
 from lexicon.triage.records import payload_matches
 from lexicon.vault import Vault
 
@@ -32,6 +37,7 @@ CHANGE_TYPES = (
     "idea_status",
     "direction_edit",
     "objectives_edit",
+    "note_retire",
 )
 OP_TYPES = CHANGE_TYPES + ("decline",)
 
@@ -151,6 +157,8 @@ class EvaluatedOp:
     sources: list[str] = field(default_factory=list)
     prerequisites: list[str] = field(default_factory=list)
     expected_revision: str | None = None
+    targets: list[str] = field(default_factory=list)
+    expected_revisions: list[str | None] = field(default_factory=list)
     payload: dict = field(default_factory=dict)
     proposed_text: str | None = None
     diff: str = ""
@@ -172,6 +180,11 @@ class EvaluatedOp:
 
 def _check_target_root(area: str, change_type: str, target: str) -> str | None:
     """Return an error message when the target is outside the type's root."""
+    if change_type == "note_retire":
+        # Retirement-only: any eligible Markdown note anywhere in the
+        # vault. Eligibility is the protected-set check in
+        # ``_check_retire_fields``, not a root restriction.
+        return None
     if change_type == "new_evidence":
         if not target.startswith(f"Evidence/{area}/"):
             return f"target {target} is outside Evidence/{area}/"
@@ -267,9 +280,128 @@ def _check_common(vault: Vault, op: dict, assessed: EvaluatedOp) -> bool:
     return False
 
 
+def _retire_items(op: dict) -> list[tuple[object, object]] | None:
+    """Raw ``(path, revision)`` pairs from a ``note_retire`` operation.
+
+    Accepted spellings (all normalized to the same stored payload):
+    single ``target`` + ``expected_revision``; batch ``targets`` list of
+    path strings + aligned ``expected_revisions`` list; batch ``targets``
+    list of ``{path, revision}`` objects. Returns ``None`` when the
+    target/revision fields are structurally unusable.
+    """
+    raw_targets = op.get("targets", _MISSING)
+    if raw_targets is _MISSING:
+        target = op.get("target", _MISSING)
+        if target is _MISSING:
+            return None
+        return [(target, op.get("expected_revision", _MISSING))]
+    if not isinstance(raw_targets, list) or not raw_targets:
+        return None
+    raw_revisions = op.get("expected_revisions", _MISSING)
+    items: list[tuple[object, object]] = []
+    for index, entry in enumerate(raw_targets):
+        if isinstance(entry, dict):
+            revision = entry.get("revision", _MISSING)
+            if revision is _MISSING and isinstance(raw_revisions, list) and index < len(raw_revisions):
+                revision = raw_revisions[index]
+            if revision is _MISSING and len(raw_targets) == 1:
+                revision = op.get("expected_revision", _MISSING)
+            items.append((entry.get("path", _MISSING), revision))
+        else:
+            if isinstance(raw_revisions, list):
+                if index >= len(raw_revisions):
+                    return None
+                revision = raw_revisions[index]
+            elif len(raw_targets) == 1:
+                revision = op.get("expected_revision", _MISSING)
+            else:
+                return None
+            items.append((entry, revision))
+    if isinstance(raw_revisions, list) and len(raw_revisions) != len(raw_targets):
+        return None
+    return items
+
+
+def _check_retire_fields(vault: Vault, op: dict, assessed: EvaluatedOp) -> bool:
+    """Validate a ``note_retire`` target set. True when invalid.
+
+    Every member must be an existing-shaped Markdown path inside the
+    vault, outside the protected set (checked lexically and through
+    the canonical path, so symlink aliases of protected notes fail),
+    with no duplicates — a mixed batch with one bad member is invalid
+    as a whole and retires nothing.
+    """
+    items = _retire_items(op)
+    if items is None:
+        assessed.errors.append(
+            _err(
+                "missing_field",
+                "note_retire needs target(s) with matching expected revision(s)",
+            )
+        )
+        assessed.status = "invalid"
+        return True
+    targets: list[str] = []
+    revisions: list[str | None] = []
+    seen: set[str] = set()
+    seen_canonical: set[str] = set()
+    for raw_path, raw_revision in items:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            assessed.errors.append(_err("missing_field", "note_retire targets must be non-empty paths"))
+            assessed.status = "invalid"
+            return True
+        rel = Vault.normalize_rel(raw_path)
+        try:
+            vault.resolve_path(rel)
+        except LexiconError:
+            assessed.errors.append(_err("path_outside_vault", f"target escapes the vault: {raw_path}"))
+            assessed.status = "invalid"
+            return True
+        if not rel.endswith(".md"):
+            assessed.errors.append(_err("bad_target", f"target must be a Markdown file: {raw_path}"))
+            assessed.status = "invalid"
+            return True
+        blocked = retire_blocked_reason(vault, rel)
+        if blocked is not None:
+            assessed.errors.append(_err("protected_target", blocked))
+            assessed.status = "invalid"
+            return True
+        if raw_revision is _MISSING:
+            assessed.errors.append(_err("missing_field", "expected_revision is required for every note_retire target"))
+            assessed.status = "invalid"
+            return True
+        if raw_revision is not None and not isinstance(raw_revision, str):
+            assessed.errors.append(
+                _err("bad_expected_revision", "expected_revision must be a string or null")
+            )
+            assessed.status = "invalid"
+            return True
+        try:
+            canonical = vault.canonical_rel(rel)
+        except LexiconError:
+            canonical = rel
+        if rel in seen or (canonical and canonical in seen_canonical):
+            assessed.errors.append(_err("bad_target", f"duplicate note_retire target: {rel}"))
+            assessed.status = "invalid"
+            return True
+        seen.add(rel)
+        if canonical:
+            seen_canonical.add(canonical)
+        targets.append(rel)
+        revisions.append(raw_revision)
+    assessed.target = targets[0]
+    assessed.targets = list(targets)
+    assessed.expected_revision = revisions[0]
+    assessed.expected_revisions = list(revisions)
+    assessed.payload = {"targets": list(targets), "expected_revisions": list(revisions)}
+    return False
+
+
 def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp) -> bool:
     """Type-specific field checks; sets target/payload. True when invalid."""
     change_type = assessed.change_type
+    if change_type == "note_retire":
+        return _check_retire_fields(vault, op, assessed)
     if change_type == "decline":
         reason = op.get("reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -436,8 +568,32 @@ def _evaluate_one(
         assessed.errors.append(_err("missing_target", f"target does not exist: {target}"))
         assessed.status = "invalid"
         return assessed
+    if assessed.change_type == "note_retire":
+        missing = [t for t in assessed.targets if state.current(t) is None]
+        if missing:
+            assessed.errors.append(
+                _err("missing_target", f"target does not exist: {missing[0]}")
+            )
+            assessed.status = "invalid"
+            return assessed
+        mismatched = [
+            (t, expected, state.revision_of(t))
+            for t, expected in zip(assessed.targets, assessed.expected_revisions, strict=True)
+            if expected != state.revision_of(t)
+        ]
+        if mismatched:
+            for t, expected, found in mismatched:
+                assessed.errors.append(
+                    _err("stale", f"{t}: expected revision {expected}, found {found}")
+                )
+            assessed.status = "stale"
+            assessed.proposed_text = ""
+            assessed.diff = "".join(
+                proposed_diff(t, state.current(t), "") for t in assessed.targets
+            )
+            return assessed
 
-    if assessed.expected_revision != state.revision_of(target):
+    if assessed.change_type != "note_retire" and assessed.expected_revision != state.revision_of(target):
         assessed.errors.append(
             _err(
                 "stale",
@@ -471,7 +627,12 @@ def _evaluate_one(
         assessed.errors.append(_err(exc.code, exc.message))
         assessed.status = "invalid"
         return assessed
-    if assessed.change_type == "new_evidence":
+    if assessed.change_type == "note_retire":
+        # Deletion proposes no content, so there is nothing to lint and
+        # no lint finding can block the proposal; the diff shows every
+        # member leaving the vault.
+        problems = []
+    elif assessed.change_type == "new_evidence":
         problems = _lint_new_errors(vault, target, current, proposed)
     else:
         problems = [
@@ -487,7 +648,12 @@ def _evaluate_one(
         assessed.status = "invalid"
         return assessed
     assessed.proposed_text = proposed
-    assessed.diff = proposed_diff(target, current, proposed)
+    if assessed.change_type == "note_retire":
+        assessed.diff = "".join(
+            proposed_diff(t, state.current(t), "") for t in assessed.targets
+        )
+    else:
+        assessed.diff = proposed_diff(target, current, proposed)
 
     dep_statuses = {dep: by_id[dep].status for dep in assessed.prerequisites}
     if all(status == "applied" for status in dep_statuses.values()):

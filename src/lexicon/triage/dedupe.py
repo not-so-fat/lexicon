@@ -85,6 +85,10 @@ def pending_triage_groups(
     for record in records:
         if not is_pending_triage(record):
             continue
+        if record.get("change_type") == "note_retire":
+            # A retire set is bound to its exact reviewed membership;
+            # per-file supersession must never shrink or kill it.
+            continue
         target = canonical_target(record, vault)
         if target is not None:
             groups.setdefault(target, []).append(record)

@@ -21,6 +21,7 @@ CHANGE_TYPES = (
     "idea_status",
     "direction_edit",
     "objectives_edit",
+    "note_retire",
 )
 
 POLICIES = ("auto_approve", "require_approval")

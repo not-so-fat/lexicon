@@ -73,6 +73,7 @@ def _marker_text(vault_id: str) -> str:
         'synthesis_edit = "require_approval"\n'
         'idea_create = "auto_approve"\n'
         'idea_status = "require_approval"\n'
+        'note_retire = "require_approval"\n'
         'direction_edit = "require_approval"\n'
         'objectives_edit = "require_approval"\n'
         "\n"
