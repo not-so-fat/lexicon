@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.4.4] - 2026-12-17
+
+Retire Markdown notes anywhere in the vault with one owner approval per batch (NOT-1153)
+
+- 567169f NOT-1153: Retire Markdown notes anywhere in the vault with one owner approval per batch (#63)
+
 ## [0.4.3] - 2026-12-17
 
 Approving an idea's retirement now deletes the idea note and rewrites incoming wikilinks (NOT-1148)
