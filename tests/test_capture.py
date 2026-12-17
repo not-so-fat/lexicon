@@ -1077,6 +1077,72 @@ def test_simple_capture_optional_origin_is_validated_and_stored(
     assert payload["error"]["code"] == "invalid_origin"
 
 
+def test_simple_capture_actor_stored_from_flag_env_and_explicit_wins(
+    vault, capsys, tmp_path, monkeypatch
+):
+    _write_registry(vault, ["acme"])
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    case = {"kind": "idea", "extra": []}
+
+    # Explicit flag wins over the environment.
+    monkeypatch.setenv("LEXICON_ACTOR", "env-actor")
+    args = _simple_args(tmp_path, case, "Flag Actor", "First body.\n", name="a.md")
+    code, result = _capture(vault, *args, "--actor", "w1", capsys=capsys)
+    assert code == 0, result
+    assert result["captured_by"] == "w1"
+    front = parse_frontmatter((vault / result["path"]).read_text(encoding="utf-8"))
+    assert front["captured_by"] == "w1"
+
+    # Environment supplies the actor when no flag is given.
+    args = _simple_args(tmp_path, case, "Env Actor", "Second body.\n", name="b.md")
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0, result
+    assert result["captured_by"] == "env-actor"
+    front = parse_frontmatter((vault / result["path"]).read_text(encoding="utf-8"))
+    assert front["captured_by"] == "env-actor"
+
+    # No actor anywhere omits the key entirely.
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    args = _simple_args(tmp_path, case, "No Actor", "Third body.\n", name="c.md")
+    code, result = _capture(vault, *args, capsys=capsys)
+    assert code == 0, result
+    assert result["captured_by"] is None
+    front = parse_frontmatter((vault / result["path"]).read_text(encoding="utf-8"))
+    assert "captured_by" not in front
+
+
+def test_simple_capture_actor_excluded_from_content_hash(
+    vault, capsys, tmp_path, monkeypatch
+):
+    _write_registry(vault, ["acme"])
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    case = {"kind": "idea", "extra": []}
+    args = _simple_args(tmp_path, case, "Hash Actor", "Same body.\n", name="a.md")
+    code, with_actor = _capture(vault, *args, "--actor", "w1", capsys=capsys)
+    assert code == 0, with_actor
+    args = _simple_args(tmp_path, case, "Hash Actor", "Same body.\n", name="b.md")
+    code, without_actor = _capture(vault, *args, capsys=capsys)
+    assert code == 0, without_actor
+    assert with_actor["content_sha256"] == without_actor["content_sha256"]
+    # The actor-less repeat dedupes onto the actor-stamped note.
+    assert without_actor["path"] == with_actor["path"]
+    assert without_actor["created"] is False
+
+
+def test_simple_capture_invalid_actor_rejected_without_mutation(
+    vault, capsys, tmp_path, monkeypatch
+):
+    _write_registry(vault, ["acme"])
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    before = _vault_files(vault)
+    case = {"kind": "idea", "extra": []}
+    args = _simple_args(tmp_path, case, "Bad Actor", "Body.\n")
+    code, payload = _capture(vault, *args, "--actor", "bad actor!", capsys=capsys)
+    assert code == 2
+    assert payload["error"]["code"] == "invalid_actor"
+    assert _vault_files(vault) == before
+
+
 def test_simple_capture_reads_stdin(vault, capsys, monkeypatch):
     _write_registry(vault, ["acme"])
     monkeypatch.setattr(sys, "stdin", io.StringIO("Stdin body.\n"))
