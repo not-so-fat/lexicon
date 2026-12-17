@@ -19,6 +19,8 @@ import pytest
 from lexicon.cli import main
 from lexicon.errors import LexiconError
 from lexicon.lint import lint_paths
+from lexicon.capture import capture as capture_note
+from lexicon.capture.store import parse_frontmatter
 from lexicon.triage import (
     apply_record,
     approve,
@@ -29,6 +31,7 @@ from lexicon.triage import (
     reject,
     submit_plan,
     supersede,
+    withdraw,
 )
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.plan import _check_target_root, _classify_by_path
@@ -1181,7 +1184,7 @@ def test_submit_evaluates_under_write_lock(open_vault: Vault, monkeypatch):
     original = submit_mod.evaluate_plan
     observed: dict[str, bool] = {}
 
-    def spy(vault: Vault, normalized: dict, existing: dict):
+    def spy(vault: Vault, normalized: dict, existing: dict, **kwargs):
         outcome: dict[str, bool] = {}
 
         def try_lock() -> None:
@@ -1197,7 +1200,7 @@ def test_submit_evaluates_under_write_lock(open_vault: Vault, monkeypatch):
         worker.join(timeout=30)
         assert not worker.is_alive()
         observed["locked"] = not outcome["acquired"]
-        return original(vault, normalized, existing)
+        return original(vault, normalized, existing, **kwargs)
 
     monkeypatch.setattr(submit_mod, "evaluate_plan", spy)
     result, code = submit_plan(
@@ -1237,9 +1240,9 @@ def test_concurrent_submits_do_not_lose_evidence(open_vault: Vault, monkeypatch)
     # the same old revision before either writes.
     original = submit_mod.evaluate_plan
 
-    def slow_evaluate(vault: Vault, normalized: dict, existing: dict):
+    def slow_evaluate(vault: Vault, normalized: dict, existing: dict, **kwargs):
         time.sleep(0.2)
-        return original(vault, normalized, existing)
+        return original(vault, normalized, existing, **kwargs)
 
     monkeypatch.setattr(submit_mod, "evaluate_plan", slow_evaluate)
 
@@ -3179,3 +3182,548 @@ def test_retire_backlink_hardlink_to_frozen_chat_not_rewritten(open_vault: Vault
     assert not (root / RETIRE_TARGET).exists()
     assert (root / CHAT_PATH).read_bytes() == frozen_before
     assert (root / "Alias" / "chat-hard.md").read_bytes() == frozen_before
+
+
+# --------------------------------------- own-capture retire (NOT-1169) ---
+# An agent may auto-apply a note_retire for a fresh note it captured
+# itself under [triage.self_retire]; every other retire still waits for
+# the owner. Agents withdraw their own records without attestation.
+
+
+def _register_acme(root: Path) -> None:
+    _write(root, "Metadata/area_registry.md", "# Area registry\n\n- acme\n")
+
+
+def _set_self_retire(root: Path, enabled: bool = True, window: int = 24) -> Vault:
+    vault_id = Vault(root).vault_id
+    (root / ".lexicon.toml").write_text(
+        f'vault_id = "{vault_id}"\nschema_version = 1\n'
+        "\n[triage.self_retire]\n"
+        f"enabled = {str(enabled).lower()}\nwindow_hours = {window}\n"
+        "\n[sync]\ninterval_minutes = 3\n",
+        encoding="utf-8",
+    )
+    return Vault(root)
+
+
+def _captured_note(
+    root: Path,
+    rel: str,
+    captured: str | None = "2026-11-30T14:04:00Z",
+    captured_by: str | None = "w1",
+    title: str = "Fresh idea",
+) -> str:
+    lines = [
+        "---",
+        "kind: idea",
+        "area: acme",
+        "created: 2026-11-30",
+        f"title: {title}",
+        'content_sha256: "captured-fixture"',
+    ]
+    if captured is not None:
+        lines.append(f'captured: "{captured}"')
+    if captured_by is not None:
+        lines.append(f'captured_by: "{captured_by}"')
+    lines.extend(["---", "", f"# {title}", "", "Fresh captured body.", ""])
+    _write(root, rel, "\n".join(lines))
+    return rel
+
+
+def _recap_text(root: Path, area: str = "acme") -> str:
+    return (root / f"Metadata/recap/{area}/2026-11.md").read_text(encoding="utf-8")
+
+
+def test_self_retire_capture_then_submit_auto_applies(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _register_acme(root)
+    captured = capture_note(
+        open_vault, kind="idea", raw="Duplicate capture.\n", area="acme",
+        title="Fresh idea", actor="w1", now="2026-11-30T14:04:00Z",
+    )
+    assert captured["created"] is True and captured["captured_by"] == "w1"
+    rel = captured["path"]
+    front = parse_frontmatter((root / rel).read_text(encoding="utf-8"))
+    assert front["captured_by"] == "w1" and front["captured"] == "2026-11-30T14:04:00Z"
+    _write(
+        root, "Sources/Ideas/acme/linker.md",
+        "---\narea: acme\ncreated: 2026-11-29\ntitle: Linker note\n---\n"
+        f"\n# Linker note\n\nSee [[{rel[:-3]}]].\n",
+    )
+
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-self-1", [rel])]),
+        now=NOW, actor="w1",
+    )
+
+    assert code == 0, result
+    assert [entry["id"] for entry in result["applied"]] == ["op-self-1"]
+    assert result["pending"] == []
+    assert not (root / rel).exists()
+    assert (root / "Sources/Ideas/acme/linker.md").read_text(encoding="utf-8") == (
+        "---\narea: acme\ncreated: 2026-11-29\ntitle: Linker note\n---\n"
+        "\n# Linker note\n\nSee Fresh idea.\n"
+    )
+    record = _record(root, "op-self-1")
+    assert record["status"] == "applied"
+    assert record["submitted_by"] == "w1"
+    assert record["decision"]["by"] == "policy:self_retire"
+    assert record["decision"]["action"] == "auto_applied"
+    assert record["decision"]["actor"] == "w1"
+    assert "attestation" not in record["decision"]
+    assert set(result["applied"][0]["targets"]) == {rel}
+    assert rel in record["result"]["applied_paths"]
+    assert "Sources/Ideas/acme/linker.md" in record["result"]["applied_paths"]
+    recap = _recap_text(root)
+    assert "Applied:" in recap
+    assert "op-self-1" in recap and "(own capture, auto)" in recap and rel in recap
+    assert "Pending approval:" not in recap
+
+
+def test_self_retire_batch_both_eligible(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _register_acme(root)
+    first = capture_note(
+        open_vault, kind="idea", raw="First fresh body.\n", area="acme",
+        title="First fresh", actor="w1", now="2026-11-30T14:04:00Z",
+    )
+    second = capture_note(
+        open_vault, kind="idea", raw="Second fresh body.\n", area="acme",
+        title="Second fresh", actor="w1", now="2026-11-30T14:04:00Z",
+    )
+    targets = [first["path"], second["path"]]
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-self-batch", targets)]),
+        now=NOW, actor="w1",
+    )
+    assert code == 0, result
+    assert [entry["id"] for entry in result["applied"]] == ["op-self-batch"]
+    assert all(not (root / rel).exists() for rel in targets)
+    record = _record(root, "op-self-batch")
+    assert record["status"] == "applied"
+    assert record["decision"]["by"] == "policy:self_retire"
+    assert set(record["result"]["applied_paths"]) == set(targets)
+    assert "(own capture, auto)" in _recap_text(root)
+
+
+def test_self_retire_cli_capture_actor_flows_to_submit(
+    open_vault: Vault, tmp_path: Path, capsys, monkeypatch
+):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _register_acme(root)
+    body = tmp_path / "idea.md"
+    body.write_text("CLI captured duplicate.\n", encoding="utf-8")
+    assert main([
+        "--root", str(root), "--json", "capture", "--kind", "idea",
+        "--input", str(body), "--title", "CLI fresh", "--area", "acme",
+        "--actor", "w1",
+    ]) == 0
+    captured_payload = json.loads(capsys.readouterr().out)
+    rel = captured_payload["path"]
+    assert captured_payload["captured_by"] == "w1"
+    plan = _plan(open_vault, [_retire_op(open_vault, "op-self-cli", [rel])])
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    assert main([
+        "--root", str(root), "--json", "triage", "submit", str(plan_file),
+        "--actor", "w1",
+    ]) == 0
+    submitted = json.loads(capsys.readouterr().out)
+    assert [entry["id"] for entry in submitted["applied"]] == ["op-self-cli"]
+    assert not (root / rel).exists()
+    record = _record(root, "op-self-cli")
+    assert record["status"] == "applied" and record["submitted_by"] == "w1"
+
+
+def test_self_retire_actor_from_environment(open_vault: Vault, monkeypatch):
+    root = open_vault.root
+    _build_vault(root)
+    rel = _captured_note(root, "Sources/Ideas/acme/fresh.md")
+    monkeypatch.setenv("LEXICON_ACTOR", "w1")
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-self-env", [rel])]),
+        now=NOW,
+    )
+    assert code == 0, result
+    assert [entry["id"] for entry in result["applied"]] == ["op-self-env"]
+    assert _record(root, "op-self-env")["submitted_by"] == "w1"
+    assert not (root / rel).exists()
+
+
+SELF_INELIGIBLE_CASES = [
+    ("outside_sources", "outside_sources"),
+    ("actor_mismatch", "actor_mismatch"),
+    ("missing_captured_by", "missing_captured_by"),
+    ("missing_submitted_by", "missing_submitted_by"),
+    ("missing_captured", "missing_captured"),
+    ("linked_from_synthesis", "linked_from_synthesis"),
+    ("linked_from_direction", "linked_from_synthesis"),
+    ("linked_from_objectives", "linked_from_synthesis"),
+    ("linked_from_evidence", "linked_from_evidence"),
+    ("prior_decided_record", "prior_decided_record"),
+    ("capture_outside_window", "capture_outside_window"),
+    ("future_captured", "future_captured"),
+    ("unparsable_captured", "unparsable_captured"),
+]
+
+
+@pytest.mark.parametrize(
+    "case,check", SELF_INELIGIBLE_CASES, ids=[c[0] for c in SELF_INELIGIBLE_CASES]
+)
+def test_self_retire_each_failing_check_stays_pending(
+    open_vault: Vault, monkeypatch, case: str, check: str
+):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    rel = "Sources/Ideas/acme/fresh.md"
+    actor: str | None = "w1"
+    if case == "outside_sources":
+        rel = _captured_note(root, "Archive/fresh.md")
+    elif case == "actor_mismatch":
+        _captured_note(root, rel, captured_by="w2")
+    elif case == "missing_captured_by":
+        _captured_note(root, rel, captured_by=None)
+    elif case == "missing_submitted_by":
+        _captured_note(root, rel)
+        actor = None
+    elif case == "missing_captured":
+        _captured_note(root, rel, captured=None)
+    elif case == "linked_from_synthesis":
+        _captured_note(root, rel)
+        _write(root, SYNTHESIS_PATH, SYNTHESIS_ACME + "\nSee [[Sources/Ideas/acme/fresh]].\n")
+    elif case == "linked_from_direction":
+        _captured_note(root, rel)
+        _write(
+            root, "Synthesis/Direction/acme.md",
+            DIRECTION_ACME + "\nSee [fresh](Sources/Ideas/acme/fresh.md).\n",
+        )
+    elif case == "linked_from_objectives":
+        _captured_note(root, rel)
+        _write(root, "Synthesis/Objectives.md", OBJECTIVES + "\nSee [[Sources/Ideas/acme/fresh]].\n")
+    elif case == "linked_from_evidence":
+        _captured_note(root, rel)
+        _write(
+            root, EVIDENCE_PATH,
+            EVIDENCE_LOG + "- 2026-11-29 — fresh claim — Source: [fresh](Sources/Ideas/acme/fresh.md)\n",
+        )
+    elif case == "prior_decided_record":
+        _captured_note(root, rel)
+        _write(
+            root, record_rel("op-prior-decided"),
+            json.dumps({
+                "id": "op-prior-decided", "change_type": "note_retire",
+                "target": rel, "targets": [rel], "sources": [CHAT_PATH],
+                "summary": "earlier retire", "status": "rejected",
+                "decision": {"decision": "rejected", "by": "owner"},
+            }) + "\n",
+        )
+    elif case == "capture_outside_window":
+        _captured_note(root, rel, captured="2026-11-29T14:04:00Z")
+    elif case == "future_captured":
+        _captured_note(root, rel, captured="2026-11-30T16:04:00Z")
+    elif case == "unparsable_captured":
+        _captured_note(root, rel, captured="not-a-timestamp")
+    else:  # pragma: no cover - parametrize guards this
+        raise AssertionError(case)
+    if case not in ("outside_sources",) and not (root / rel).exists():
+        _captured_note(root, rel)
+    vault = Vault(root)
+    before = (root / rel).read_bytes()
+    expected = f"self_retire_ineligible: {rel}: {check}"
+
+    result, code = submit_plan(
+        vault, _plan(vault, [_retire_op(vault, "op-self-no", [rel])]),
+        now=NOW, actor=actor,
+    )
+
+    assert code == 0, result
+    assert [entry["id"] for entry in result["pending"]] == ["op-self-no"]
+    assert result["applied"] == []
+    assert result["pending"][0]["self_retire_ineligible"] == expected
+    assert (root / rel).read_bytes() == before
+    record = _record(root, "op-self-no")
+    assert record["status"] == "pending"
+    assert record["self_retire_ineligible"] == expected
+    if actor is None:
+        assert "submitted_by" not in record
+    else:
+        assert record["submitted_by"] == actor
+    recap = (root / result["log_path"]).read_text(encoding="utf-8")
+    assert "Pending approval:" in recap and "op-self-no" in recap
+    assert "(own capture, auto)" not in recap
+
+
+def test_self_retire_mixed_batch_deletes_nothing(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    good = _captured_note(root, "Sources/Ideas/acme/good.md", title="Good fresh")
+    bad = _captured_note(root, "Archive/bad.md", title="Bad fresh")
+    good_before = (root / good).read_bytes()
+    bad_before = (root / bad).read_bytes()
+
+    result, code = submit_plan(
+        open_vault,
+        _plan(open_vault, [_retire_op(open_vault, "op-self-mixed", [good, bad])]),
+        now=NOW, actor="w1",
+    )
+
+    assert code == 0, result
+    assert [entry["id"] for entry in result["pending"]] == ["op-self-mixed"]
+    assert (root / good).read_bytes() == good_before
+    assert (root / bad).read_bytes() == bad_before
+    record = _record(root, "op-self-mixed")
+    assert record["status"] == "pending"
+    assert record["self_retire_ineligible"] == (
+        f"self_retire_ineligible: {bad}: outside_sources"
+    )
+
+
+def test_self_retire_window_48_admits_25_hour_capture(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    vault = _set_self_retire(root, enabled=True, window=48)
+    rel = _captured_note(root, "Sources/Ideas/acme/fresh.md", captured="2026-11-29T14:04:00Z")
+
+    result, code = submit_plan(
+        vault, _plan(vault, [_retire_op(vault, "op-self-win48", [rel])]),
+        now=NOW, actor="w1",
+    )
+
+    assert code == 0, result
+    assert [entry["id"] for entry in result["applied"]] == ["op-self-win48"]
+    assert not (root / rel).exists()
+
+
+def test_self_retire_disabled_stays_pending(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    vault = _set_self_retire(root, enabled=False, window=24)
+    rel = _captured_note(root, "Sources/Ideas/acme/fresh.md")
+    before = (root / rel).read_bytes()
+
+    result, code = submit_plan(
+        vault, _plan(vault, [_retire_op(vault, "op-self-off", [rel])]),
+        now=NOW, actor="w1",
+    )
+
+    assert code == 0, result
+    assert [entry["id"] for entry in result["pending"]] == ["op-self-off"]
+    assert (root / rel).read_bytes() == before
+    assert _record(root, "op-self-off")["status"] == "pending"
+
+
+def test_self_retire_ineligible_still_needs_owner_approval(
+    open_vault: Vault, monkeypatch
+):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    rel = _captured_note(root, "Sources/Ideas/acme/fresh.md", captured_by="w2")
+
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-self-owner", [rel])]),
+        now=NOW, actor="w1",
+    )
+    assert code == 0 and [e["id"] for e in result["pending"]] == ["op-self-owner"]
+    assert (root / rel).exists()
+
+    approved, code = approve(open_vault, "op-self-owner", "owner", now=NOW)
+    assert code == 0 and approved["ok"] is True
+    assert not (root / rel).exists()
+    assert _record(root, "op-self-owner")["status"] == "applied"
+
+
+def _write_record_file(root: Path, record: dict) -> None:
+    _write(root, record_rel(str(record["id"])), json.dumps(record, indent=2) + "\n")
+
+
+def _legacy_retire_record(op_id: str, status: str) -> dict:
+    """An orchard-shaped legacy retire record with no submitted_by."""
+    return {
+        "id": op_id,
+        "plan_id": "plan-legacy",
+        "area": "acme",
+        "kind": "triage",
+        "change_type": "note_retire",
+        "target": "Sources/Ideas/acme/dup.md",
+        "targets": ["Sources/Ideas/acme/dup.md"],
+        "target_count": 1,
+        "summary": "retire the duplicate capture",
+        "sources": [],
+        "plan_sources": [],
+        "expected_revision": "sha256:legacy",
+        "payload": {"targets": ["Sources/Ideas/acme/dup.md"],
+                    "expected_revisions": ["sha256:legacy"]},
+        "proposed_diff": "",
+        "prerequisites": [],
+        "status": status,
+        "decision": None,
+        "result": None,
+        "errors": [{"code": "missing_provenance",
+                    "message": "at least one source path must exist in the vault"}],
+        "created_at": "2026-12-17T00:00:00+00:00",
+        "updated_at": "2026-12-17T00:00:00+00:00",
+    }
+
+
+def test_withdraw_legacy_invalid_by_any_actor(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    dup = "Sources/Ideas/acme/dup.md"
+    _write(root, dup, "duplicate body\n")
+    dup_before = (root / dup).read_bytes()
+    _write_record_file(root, _legacy_retire_record("retire-orchard-scan-dup", "invalid"))
+
+    result, code = withdraw(open_vault, "retire-orchard-scan-dup", actor="w1", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "cancelled"
+    record = _record(root, "retire-orchard-scan-dup")
+    assert record["status"] == "cancelled"
+    assert "withdrawn" in _error_codes(record)
+    assert record["decision"]["action"] == "withdrawn"
+    assert record["decision"]["by"] == "w1"
+    assert (root / dup).read_bytes() == dup_before
+    assert "withdrawn retire-orchard-scan-dup" in _recap_text(root)
+
+
+def test_withdraw_legacy_invalid_via_cli(open_vault: Vault, capsys, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _write_record_file(root, _legacy_retire_record("retire-legacy-cli", "invalid"))
+
+    code = main(["--root", str(root), "--json", "triage", "withdraw",
+                 "retire-legacy-cli", "--actor", "w1"])
+
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["status"] == "cancelled"
+    assert _record(root, "retire-legacy-cli")["status"] == "cancelled"
+
+
+def test_withdraw_legacy_stale_by_any_actor(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _write_record_file(root, _legacy_retire_record("retire-legacy-stale", "stale"))
+
+    result, code = withdraw(open_vault, "retire-legacy-stale", actor="w9", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    record = _record(root, "retire-legacy-stale")
+    assert record["status"] == "cancelled"
+    assert record["decision"]["by"] == "w9"
+
+
+def test_withdraw_own_pending_cancels_waiting_dependent(
+    open_vault: Vault, monkeypatch
+):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    dependent = _evidence_op(open_vault, "op-wd-2")
+    dependent["depends_on"] = ["op-wd-1"]
+    result, code = submit_plan(
+        open_vault,
+        _plan(open_vault, [_synthesis_op(open_vault, "op-wd-1"), dependent]),
+        now=NOW, actor="w1",
+    )
+    assert code == 0, result
+    assert [e["id"] for e in result["pending"]] == ["op-wd-1"]
+    assert [e["id"] for e in result["waiting"]] == ["op-wd-2"]
+
+    result, code = withdraw(open_vault, "op-wd-1", actor="w1", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["cancelled"] == ["op-wd-2"]
+    assert _record(root, "op-wd-1")["status"] == "cancelled"
+    assert _record(root, "op-wd-2")["status"] == "cancelled"
+    assert "cancelled" in _error_codes(_record(root, "op-wd-2"))
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == EVIDENCE_LOG
+    assert "withdrawn op-wd-1" in _recap_text(root)
+
+
+def test_withdraw_own_invalid_retire(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    rel = "Sources/Ideas/acme/fresh.md"
+    _captured_note(root, rel)
+    op = _retire_op(open_vault, "op-wd-inv", [rel])
+    op["sources"] = []
+    result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW, actor="w1")
+    assert code == 1 and [e["id"] for e in result["invalid"]] == ["op-wd-inv"]
+
+    result, code = withdraw(open_vault, "op-wd-inv", actor="w1", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    record = _record(root, "op-wd-inv")
+    assert record["status"] == "cancelled" and record["submitted_by"] == "w1"
+    assert (root / rel).exists()
+
+
+@pytest.mark.parametrize(
+    "case", ["wrong_actor", "legacy_pending", "applied_terminal"],
+    ids=["wrong_actor", "legacy_pending", "applied_terminal"],
+)
+def test_withdraw_refusals_change_nothing(open_vault: Vault, monkeypatch, case: str):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    if case == "legacy_pending":
+        record = _legacy_retire_record("op-wd-legacy-pending", "pending")
+        record["errors"] = []
+        _write_record_file(root, record)
+        op_id, caller = "op-wd-legacy-pending", "w1"
+    elif case == "applied_terminal":
+        result, code = submit_plan(
+            open_vault, _plan(open_vault, [_evidence_op(open_vault, "op-wd-applied")]),
+            now=NOW, actor="w1",
+        )
+        assert code == 0 and [e["id"] for e in result["applied"]] == ["op-wd-applied"]
+        op_id, caller = "op-wd-applied", "w1"
+    else:
+        result, code = submit_plan(
+            open_vault, _plan(open_vault, [_synthesis_op(open_vault, "op-wd-own")]),
+            now=NOW, actor="w1",
+        )
+        assert code == 0 and [e["id"] for e in result["pending"]] == ["op-wd-own"]
+        op_id, caller = "op-wd-own", "w2"
+    before = (root / record_rel(op_id)).read_bytes()
+    evidence_before = (root / EVIDENCE_PATH).read_bytes()
+
+    result, code = withdraw(open_vault, op_id, actor=caller, now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["reason"] == "not_withdrawable"
+    assert result["error"]["code"] == "not_withdrawable"
+    assert (root / record_rel(op_id)).read_bytes() == before
+    assert (root / EVIDENCE_PATH).read_bytes() == evidence_before
+
+
+def test_withdraw_already_withdrawn_is_noop(open_vault: Vault, monkeypatch):
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = open_vault.root
+    _build_vault(root)
+    _write_record_file(root, _legacy_retire_record("retire-wd-twice", "invalid"))
+    first, code = withdraw(open_vault, "retire-wd-twice", actor="w1", now=NOW)
+    assert code == 0 and first["ok"] is True
+    after_first = (root / record_rel("retire-wd-twice")).read_bytes()
+
+    second, code = withdraw(open_vault, "retire-wd-twice", actor="w2", now=NOW)
+
+    assert code == 0 and second["ok"] is True
+    assert (root / record_rel("retire-wd-twice")).read_bytes() == after_first

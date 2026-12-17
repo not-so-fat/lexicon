@@ -47,6 +47,8 @@ class Config:
     schema_version: int = SCHEMA_VERSION
     approval: dict = field(default_factory=dict)
     owner_id: str | None = None
+    self_retire_enabled: bool = True
+    self_retire_window_hours: int = 24
     sync_interval_minutes: int = DEFAULT_INTERVAL_MINUTES
     search_mode: str = DEFAULT_SEARCH_MODE
     search_qmd_bin: str | None = None
@@ -100,7 +102,7 @@ def load_config(root: str | Path) -> Config:
     triage = data.get("triage", {})
     if not isinstance(triage, dict):
         raise _invalid("[triage] must be a table")
-    _check_no_unknown(triage, {"approval", "owner_id"}, "[triage]")
+    _check_no_unknown(triage, {"approval", "owner_id", "self_retire"}, "[triage]")
     owner_id = triage.get("owner_id")
     if owner_id is not None and (
         not isinstance(owner_id, str) or not owner_id.strip()
@@ -116,6 +118,19 @@ def load_config(root: str | Path) -> Config:
         if policy not in POLICIES:
             raise _invalid(f"unknown policy {policy!r} for {change_type!r}")
         approval[change_type] = policy
+
+    self_retire_raw = triage.get("self_retire", {})
+    if not isinstance(self_retire_raw, dict):
+        raise _invalid("[triage.self_retire] must be a table")
+    _check_no_unknown(self_retire_raw, {"enabled", "window_hours"}, "[triage.self_retire]")
+    self_retire_enabled = self_retire_raw.get("enabled", True)
+    if not isinstance(self_retire_enabled, bool):
+        raise _invalid("[triage.self_retire] enabled must be a boolean")
+    self_retire_window_hours = self_retire_raw.get("window_hours", 24)
+    if not _is_int(self_retire_window_hours) or not 1 <= self_retire_window_hours <= 720:
+        raise _invalid(
+            "[triage.self_retire] window_hours must be an integer from 1 to 720"
+        )
 
     sync = data.get("sync", {})
     if not isinstance(sync, dict):
@@ -161,6 +176,8 @@ def load_config(root: str | Path) -> Config:
         schema_version=schema_version,
         approval=approval,
         owner_id=owner_id.strip() if isinstance(owner_id, str) else None,
+        self_retire_enabled=self_retire_enabled,
+        self_retire_window_hours=self_retire_window_hours,
         sync_interval_minutes=interval_minutes,
         search_mode=search_mode,
         search_qmd_bin=search_qmd_bin,

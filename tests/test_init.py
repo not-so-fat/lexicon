@@ -67,10 +67,15 @@ def test_init_marker_matches_design_example(vault):
         'idea_status = "require_approval"',
         'direction_edit = "require_approval"',
         'objectives_edit = "require_approval"',
+        "[triage.self_retire]",
+        "enabled = true",
+        "window_hours = 24",
         "interval_minutes = 3",
     ):
         assert line in text
-    load_config(vault)
+    config = load_config(vault)
+    assert config.self_retire_enabled is True
+    assert config.self_retire_window_hours == 24
 
 
 def test_default_vault_id_is_slug_plus_hex(tmp_path, capsys, monkeypatch):

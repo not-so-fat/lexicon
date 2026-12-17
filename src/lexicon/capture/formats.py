@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -10,6 +11,34 @@ from lexicon.errors import LexiconError
 
 ORIGIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+ACTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+
+ACTOR_ENV_VAR = "LEXICON_ACTOR"
+
+
+def resolve_actor(explicit: str | None = None) -> str | None:
+    """Resolve the caller actor: explicit value wins, else ``LEXICON_ACTOR``.
+
+    ``None`` (no explicit value and no usable environment value) means no
+    actor was supplied. A supplied value that fails :data:`ACTOR_RE`
+    raises ``invalid_actor`` instead of falling back.
+    """
+    raw: object = explicit
+    if raw is None:
+        raw = os.environ.get(ACTOR_ENV_VAR)
+        if raw is None:
+            return None
+        raw = raw.strip() if isinstance(raw, str) else raw
+        if raw == "":
+            return None
+    if not isinstance(raw, str):
+        raise LexiconError("invalid_actor", f"invalid actor: {raw!r}")
+    value = raw.strip()
+    if not value:
+        raise LexiconError("invalid_actor", f"invalid actor: {raw!r}")
+    if not ACTOR_RE.fullmatch(value):
+        raise LexiconError("invalid_actor", f"invalid actor: {raw!r}")
+    return value
 
 
 @dataclass

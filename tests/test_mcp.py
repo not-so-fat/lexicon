@@ -33,6 +33,7 @@ EXPECTED_TOOLS = (
     "lexicon_index",
     "lexicon_triage_queue",
     "lexicon_triage_submit",
+    "lexicon_triage_withdraw",
     "lexicon_triage_pending",
     "lexicon_template_list",
     "lexicon_template_get",
@@ -199,7 +200,7 @@ def _assert_parity(cli_result: dict, mcp_result: dict) -> None:
 # ------------------------------------------------------------- protocol ---
 
 
-def test_initialize_then_tools_list_returns_exactly_twelve(mcp_env: dict):
+def test_initialize_then_tools_list_returns_exactly_thirteen(mcp_env: dict):
     root = mcp_env["tmp"] / "v"
     _init_vault(root)
     client = McpClient(root)
@@ -1196,3 +1197,80 @@ def test_prompts_get_unknown_and_missing_are_errors(mcp_env: dict):
         assert bare["error"]["code"] == -32602
     finally:
         client.close()
+
+
+def test_mcp_actor_args_and_withdraw_tool_outcomes(mcp_env: dict, monkeypatch):
+    from lexicon.capture.store import parse_frontmatter
+    from lexicon.mcp_server import TOOL_HANDLERS
+
+    monkeypatch.delenv("LEXICON_ACTOR", raising=False)
+    root = mcp_env["tmp"] / "v"
+    _init_vault(root)
+    _seed_triage(root)
+    _write(root, "Metadata/area_registry.md", "# Area registry\n\n- acme\n")
+    vault = Vault(root)
+
+    # The submit actor arg lands as submitted_by on new records.
+    submitted = TOOL_HANDLERS["lexicon_triage_submit"](
+        vault, {"plan": _submit_plan(root), "actor": "w1"}
+    )
+    assert [entry["id"] for entry in submitted["applied"]] == ["op-ev-1"]
+    assert [entry["id"] for entry in submitted["pending"]] == ["op-syn-1"]
+    pending_record = json.loads(
+        (root / "Metadata/pending/op-syn-1.json").read_text(encoding="utf-8")
+    )
+    assert pending_record["submitted_by"] == "w1"
+
+    # Wrong-actor and terminal withdrawals refuse without touching files.
+    refused = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "op-syn-1", "actor": "w2"}
+    )
+    assert refused["ok"] is False and refused["reason"] == "not_withdrawable"
+    terminal = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "op-ev-1", "actor": "w1"}
+    )
+    assert terminal["ok"] is False and terminal["reason"] == "not_withdrawable"
+
+    # The owner of the record withdraws it; no attestation is involved.
+    withdrawn = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "op-syn-1", "actor": "w1"}
+    )
+    assert withdrawn["ok"] is True and withdrawn["status"] == "cancelled"
+    record = json.loads(
+        (root / "Metadata/pending/op-syn-1.json").read_text(encoding="utf-8")
+    )
+    assert record["status"] == "cancelled"
+    assert record["decision"]["action"] == "withdrawn"
+
+    # A legacy invalid record with no submitted_by withdraws by any actor.
+    _write(
+        root, "Metadata/pending/retire-legacy-mcp.json",
+        json.dumps({
+            "id": "retire-legacy-mcp", "change_type": "note_retire",
+            "target": "Sources/Ideas/acme/dup.md", "summary": "retire dup",
+            "sources": [], "status": "invalid", "decision": None,
+            "errors": [{"code": "missing_provenance", "message": "no sources"}],
+        }) + "\n",
+    )
+    legacy = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "retire-legacy-mcp", "actor": "w9"}
+    )
+    assert legacy["ok"] is True and legacy["status"] == "cancelled"
+
+    # The capture actor arg stamps captured_by; omitting it omits the key.
+    captured = TOOL_HANDLERS["lexicon_capture"](
+        vault,
+        {"kind": "idea", "input": "MCP captured body.\n", "title": "MCP fresh",
+         "area": "acme", "actor": "w1"},
+    )
+    assert captured["captured_by"] == "w1"
+    front = parse_frontmatter((root / captured["path"]).read_text(encoding="utf-8"))
+    assert front["captured_by"] == "w1"
+    plain = TOOL_HANDLERS["lexicon_capture"](
+        vault,
+        {"kind": "idea", "input": "Plain captured body.\n", "title": "Plain fresh",
+         "area": "acme"},
+    )
+    assert plain["captured_by"] is None
+    front = parse_frontmatter((root / plain["path"]).read_text(encoding="utf-8"))
+    assert "captured_by" not in front

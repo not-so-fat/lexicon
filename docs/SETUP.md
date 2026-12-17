@@ -255,7 +255,7 @@ The submit report tells you which operations applied and which entered the appro
 | `synthesis_edit` | Rewrite a `Synthesis/` note | `require_approval` |
 | `idea_create` | Add a hypothesis under `Sources/Ideas/<area>/` | `auto_approve` |
 | `idea_status` | Change an idea's status | `require_approval` |
-| `note_retire` | Delete Markdown notes anywhere in the vault (never auto-applies) | `require_approval` |
+| `note_retire` | Delete Markdown notes anywhere in the vault (own-capture exception below) | `require_approval` |
 | `direction_edit` | Edit `Synthesis/Direction/<area>.md` | `require_approval` |
 | `objectives_edit` | Edit `Synthesis/Objectives.md` | `require_approval` |
 
@@ -267,7 +267,17 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-To retire obsolete notes anywhere in the vault, submit a `note_retire` operation. One operation covers one note or a whole batch under a single pending ID, and one owner approval (one reply and one attestation) deletes exactly that reviewed set and rewrites incoming wikilinks to plain titles. The pending item lists every target path and the count. Revisions are bound per note (`expected_revision` for a single note, aligned `expected_revisions` for a batch) and rechecked at approval; one stale or protected member blocks the whole set. `Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, and `Metadata/` can never be retired. Retirement never auto-applies, whatever the policy says:
+To retire obsolete notes anywhere in the vault, submit a `note_retire` operation. One operation covers one note or a whole batch under a single pending ID, and one owner approval (one reply and one attestation) deletes exactly that reviewed set and rewrites incoming wikilinks to plain titles. The pending item lists every target path and the count. Revisions are bound per note (`expected_revision` for a single note, aligned `expected_revisions` for a batch) and rechecked at approval; one stale or protected member blocks the whole set. `Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, and `Metadata/` can never be retired. The `[triage.approval]` policy never auto-applies a retirement, whatever it says; the only exception is the own-capture rule under `[triage.self_retire]` described after the example.
+
+Agents identify themselves with `--actor` (CLI) or `actor` (MCP), falling back to the `LEXICON_ACTOR` environment variable; explicit values win. `lexicon capture --actor <actor>` stamps `captured_by` on new notes and `lexicon triage submit --actor <actor>` stores `submitted_by` on new records; both are omitted when no actor is supplied. Under `[triage.self_retire]`, a retire auto-applies at submit time only when every target passes all four checks: (a) its canonical path is under `Sources/`; (b) it has a `captured` timestamp and its `captured_by` exactly equals the submitter; (c) no `Synthesis/` or `Evidence/` file resolving-links to it and no decided, applied, or declined record already names it; and (d) it was captured within `window_hours` of submit time. One failing target keeps the whole set pending, and the record and submit result name the first failure as `self_retire_ineligible: <path>: <check>`. The recap marks an auto-applied retire `(own capture, auto)`. Configure the rule in `.lexicon.toml` (defaults shown; a marker without the table gets these defaults):
+
+```toml
+[triage.self_retire]
+enabled = true
+window_hours = 24
+```
+
+An agent withdraws its own record — no owner attestation, no knowledge file changes — with `lexicon triage withdraw <id> [--actor <actor>] [--note <note>]`, or the `lexicon_triage_withdraw` MCP tool. Withdrawal covers the caller's `pending`, `waiting`, `invalid`, or `stale` records and legacy `invalid`/`stale` records with no `submitted_by`; it cancels waiting/pending dependents transitively. Anything else exits 1 with `not_withdrawable`:
 
 ```json
 {

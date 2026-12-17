@@ -163,6 +163,81 @@ def test_lint_defaults_match_spec(tmp_path):
     }
 
 
+def test_self_retire_defaults_when_table_absent(tmp_path):
+    _write_marker(tmp_path / ".lexicon.toml", 'vault_id = "v1"\nschema_version = 1\n')
+    config = load_config(tmp_path)
+    assert config.self_retire_enabled is True
+    assert config.self_retire_window_hours == 24
+
+
+def test_self_retire_valid_overrides_load(tmp_path):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        'vault_id = "v1"\nschema_version = 1\n'
+        "[triage.self_retire]\nenabled = false\nwindow_hours = 48\n",
+    )
+    config = load_config(tmp_path)
+    assert config.self_retire_enabled is False
+    assert config.self_retire_window_hours == 48
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[triage.self_retire]\nenabled = false\n",
+        "[triage.self_retire]\nwindow_hours = 1\n",
+        "[triage.self_retire]\nwindow_hours = 720\n",
+    ],
+)
+def test_self_retire_partial_table_keeps_other_default(tmp_path, body):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        f'vault_id = "v1"\nschema_version = 1\n{body}',
+    )
+    config = load_config(tmp_path)
+    if "enabled" in body:
+        assert config.self_retire_enabled is False
+        assert config.self_retire_window_hours == 24
+    else:
+        assert config.self_retire_enabled is True
+        assert config.self_retire_window_hours in (1, 720)
+
+
+def test_self_retire_unknown_key_raises_invalid_marker(tmp_path):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        'vault_id = "v1"\nschema_version = 1\n'
+        "[triage.self_retire]\nwindow = 24\n",
+    )
+    with pytest.raises(LexiconError) as excinfo:
+        load_config(tmp_path)
+    assert excinfo.value.code == "invalid_marker"
+
+
+@pytest.mark.parametrize("enabled", ['"yes"', "1", "0"])
+def test_self_retire_non_bool_enabled_raises_invalid_marker(tmp_path, enabled):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        f'vault_id = "v1"\nschema_version = 1\n'
+        f"[triage.self_retire]\nenabled = {enabled}\n",
+    )
+    with pytest.raises(LexiconError) as excinfo:
+        load_config(tmp_path)
+    assert excinfo.value.code == "invalid_marker"
+
+
+@pytest.mark.parametrize("window", ["0", "721", "-1", '"24"', "24.5", "true"])
+def test_self_retire_bad_window_hours_raises_invalid_marker(tmp_path, window):
+    _write_marker(
+        tmp_path / ".lexicon.toml",
+        f'vault_id = "v1"\nschema_version = 1\n'
+        f"[triage.self_retire]\nwindow_hours = {window}\n",
+    )
+    with pytest.raises(LexiconError) as excinfo:
+        load_config(tmp_path)
+    assert excinfo.value.code == "invalid_marker"
+
+
 def test_unparseable_marker_raises_invalid_marker(tmp_path):
     _write_marker(tmp_path / ".lexicon.toml", "vault_id = [unclosed\n")
     with pytest.raises(LexiconError) as excinfo:

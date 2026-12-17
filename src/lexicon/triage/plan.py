@@ -13,8 +13,10 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from lexicon import lint as lint_mod
+from lexicon.capture.store import parse_frontmatter, parse_instant
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage.apply import (
@@ -145,6 +147,9 @@ class _FileState:
         self._cache[rel] = text
         return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    def stage_delete(self, rel: str) -> None:
+        self._cache[rel] = None
+
 
 @dataclass
 class EvaluatedOp:
@@ -170,6 +175,10 @@ class EvaluatedOp:
     existing_record: dict | None = None
     keep_existing_record: bool = False
     superseded_by: str | None = None
+    submitted_by: str | None = None
+    self_retire_ineligible: str | None = None
+    self_retire_applied: bool = False
+    decision: dict | None = None
 
     @property
     def is_resubmission(self) -> bool:
@@ -518,6 +527,151 @@ def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp)
     return False
 
 
+def _record_named_paths(record: dict) -> set[str]:
+    """Vault paths a record names in target/targets/sources/plan_sources."""
+    named: set[str] = set()
+
+    def add(value: object) -> None:
+        if isinstance(value, dict):
+            value = value.get("path")
+        if isinstance(value, str) and value.strip():
+            named.add(Vault.normalize_rel(value))
+
+    add(record.get("target"))
+    for key in ("targets", "sources"):
+        raw = record.get(key)
+        if isinstance(raw, list):
+            for entry in raw:
+                add(entry)
+    payload = record.get("payload") or {}
+    if isinstance(payload, dict):
+        raw = payload.get("targets")
+        if isinstance(raw, list):
+            for entry in raw:
+                add(entry)
+    plan_sources = record.get("plan_sources")
+    if isinstance(plan_sources, list):
+        for entry in plan_sources:
+            add(entry)
+    return named
+
+
+def _prior_decided_record(
+    vault: Vault,
+    existing_records: list[dict],
+    spellings: set[str],
+    canonical: str,
+    exclude_id: str,
+) -> bool:
+    """Whether another decided/applied/declined record already names the note."""
+    for record in existing_records:
+        if str(record.get("id", "")) == exclude_id:
+            continue
+        if record.get("decision") is None and record.get("status") not in (
+            "applied",
+            "declined",
+        ):
+            continue
+        named = _record_named_paths(record)
+        expanded = set(named)
+        for path in named:
+            try:
+                expanded.add(vault.canonical_rel(path))
+            except LexiconError:
+                continue
+        if expanded & spellings or canonical in expanded:
+            return True
+    return False
+
+
+def _linked_from_tier(
+    vault: Vault,
+    state: _FileState,
+    index,
+    rel: str,
+    canonical: str,
+    prefix: str,
+) -> bool:
+    """Whether any file under ``prefix`` resolving-links to the target note."""
+    spellings = {rel, canonical}
+    for from_rel in lint_mod.iter_vault_files(vault.root):
+        if not from_rel.startswith(prefix):
+            continue
+        text = state.current(from_rel)
+        if text is None:
+            continue
+        for _lineno, kind, target, _raw in lint_mod._iter_links(text):
+            if kind == "wikilink":
+                resolved = index.resolve_wikilink(target)
+            else:
+                resolved = index.resolve_relative(from_rel, target)
+            if len(resolved) != 1:
+                continue
+            hit = resolved[0]
+            if hit in spellings:
+                return True
+            try:
+                if vault.canonical_rel(hit) == canonical:
+                    return True
+            except LexiconError:
+                continue
+    return False
+
+
+def _self_retire_failure(
+    vault: Vault,
+    assessed: EvaluatedOp,
+    actor: str | None,
+    eval_now: datetime,
+    state: _FileState,
+    existing_records: list[dict],
+) -> tuple[str, str] | None:
+    """First ``(path, check)`` failing the own-capture retire rule, if any.
+
+    Checks run per target in order (a) Sources/ canonical location,
+    (b) capture provenance and actor match, (c) Synthesis/Evidence links
+    and prior decided records, (d) capture-age window. ``None`` means
+    every target passes.
+    """
+    window_hours = vault.config.self_retire_window_hours
+    index = None
+    for rel, canonical in zip(
+        assessed.targets, assessed.canonical_targets, strict=True
+    ):
+        if not (canonical == "Sources" or canonical.startswith("Sources/")):
+            return rel, "outside_sources"
+        front = parse_frontmatter(state.current(rel) or "")
+        captured_raw = front.get("captured")
+        if not isinstance(captured_raw, str) or not captured_raw.strip():
+            return rel, "missing_captured"
+        if not actor:
+            return rel, "missing_submitted_by"
+        captured_by = front.get("captured_by")
+        if not isinstance(captured_by, str) or captured_by == "":
+            return rel, "missing_captured_by"
+        if captured_by != actor:
+            return rel, "actor_mismatch"
+        if index is None:
+            index = lint_mod.LinkIndex(vault.root)
+        if _linked_from_tier(vault, state, index, rel, canonical, "Synthesis/"):
+            return rel, "linked_from_synthesis"
+        if _linked_from_tier(vault, state, index, rel, canonical, "Evidence/"):
+            return rel, "linked_from_evidence"
+        if _prior_decided_record(
+            vault, existing_records, {rel, canonical}, canonical, assessed.op_id
+        ):
+            return rel, "prior_decided_record"
+        instant = parse_instant(captured_raw)
+        if instant is None:
+            return rel, "unparsable_captured"
+        delta_seconds = (eval_now - instant).total_seconds()
+        if delta_seconds < 0:
+            return rel, "future_captured"
+        if delta_seconds > window_hours * 3600:
+            return rel, "capture_outside_window"
+    return None
+
+
 def _evaluate_one(
     vault: Vault,
     op: dict,
@@ -526,8 +680,12 @@ def _evaluate_one(
     existing: dict[str, dict],
     by_id: dict[str, EvaluatedOp],
     known_ids: set[str],
+    actor: str | None = None,
+    eval_now: datetime | None = None,
+    existing_records: list[dict] | None = None,
 ) -> EvaluatedOp:
     assessed = EvaluatedOp(op_id="", change_type=None, target=None, summary="")
+    assessed.submitted_by = actor
     if _check_common(vault, op, assessed):
         return assessed
     if _check_type_fields(vault, op, area, assessed):
@@ -677,6 +835,41 @@ def _evaluate_one(
             assessed.status = "applied"
             result_revision = state.stage(target, proposed)
             assessed.result = {"applied_paths": [target], "result_revision": result_revision}
+        elif (
+            assessed.change_type == "note_retire"
+            and vault.config.self_retire_enabled
+        ):
+            moment = eval_now or datetime.now(timezone.utc)
+            failure = _self_retire_failure(
+                vault,
+                assessed,
+                actor,
+                moment,
+                state,
+                list(existing_records) if existing_records is not None else list(existing.values()),
+            )
+            if failure is None:
+                assessed.status = "applied"
+                assessed.self_retire_applied = True
+                assessed.decision = {
+                    "action": "auto_applied",
+                    "decision": "auto_applied",
+                    "by": "policy:self_retire",
+                    "actor": actor,
+                    "at": moment.isoformat(),
+                    "note": None,
+                }
+                for rel in assessed.targets:
+                    state.stage_delete(rel)
+                assessed.result = {
+                    "applied_paths": list(assessed.targets),
+                    "result_revision": None,
+                }
+            else:
+                assessed.status = "pending"
+                assessed.self_retire_ineligible = (
+                    f"self_retire_ineligible: {failure[0]}: {failure[1]}"
+                )
         else:
             assessed.status = "pending"
     elif any(
@@ -697,11 +890,24 @@ def _evaluate_one(
     return assessed
 
 
-def evaluate_plan(vault: Vault, plan: dict, existing: dict[str, dict]) -> list[EvaluatedOp]:
+def evaluate_plan(
+    vault: Vault,
+    plan: dict,
+    existing: dict[str, dict],
+    actor: str | None = None,
+    eval_now: datetime | None = None,
+) -> list[EvaluatedOp]:
     """Evaluate every operation in dependency order (writes nothing).
 
     Returns one :class:`EvaluatedOp` per plan operation, in plan order.
+    ``actor`` is the already-resolved submitter identity (``None`` means
+    no actor); ``eval_now`` is the aware instant the own-capture retire
+    window is measured against.
     """
+    moment = eval_now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    existing_records = list(existing.values())
     ops: list[dict] = plan["operations"]
     area: str = plan["area"]
     state = _FileState(vault)
@@ -738,7 +944,18 @@ def evaluate_plan(vault: Vault, plan: dict, existing: dict[str, dict]) -> list[E
         visiting.discard(key)
         if key in by_id:  # resolved as part of a cycle above
             return by_id[key]
-        assessed = _evaluate_one(vault, op, area, state, existing, by_id, known_ids)
+        assessed = _evaluate_one(
+            vault,
+            op,
+            area,
+            state,
+            existing,
+            by_id,
+            known_ids,
+            actor=actor,
+            eval_now=moment,
+            existing_records=existing_records,
+        )
         by_id[key] = assessed
         return assessed
 
@@ -748,6 +965,7 @@ def evaluate_plan(vault: Vault, plan: dict, existing: dict[str, dict]) -> list[E
         raw_id = op.get("id")
         if isinstance(raw_id, str) and raw_id in seen:
             dup = EvaluatedOp(op_id="", change_type=None, target=None, summary="")
+            dup.submitted_by = actor
             if not _check_common(vault, op, dup):
                 _check_type_fields(vault, op, area, dup)
             dup.errors.append(

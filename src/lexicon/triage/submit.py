@@ -15,7 +15,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from lexicon.triage.apply import is_retired_payload
+from lexicon.capture.formats import resolve_actor
+from lexicon.triage.apply import apply_record, is_retired_payload
 from lexicon.triage.dedupe import (
     canonical_target,
     is_pending_triage,
@@ -51,6 +52,9 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": record.get("summary"),
         }
         successor = op.superseded_by or record.get("superseded_by")
+        stored_ineligible = record.get("self_retire_ineligible")
+        if isinstance(stored_ineligible, str) and stored_ineligible:
+            entry["self_retire_ineligible"] = stored_ineligible
         if record.get("change_type") == "note_retire":
             payload = record.get("payload") or {}
             targets = list(record.get("targets") or payload.get("targets") or [])
@@ -66,6 +70,8 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": op.summary,
         }
         successor = op.superseded_by
+        if op.self_retire_ineligible:
+            entry["self_retire_ineligible"] = op.self_retire_ineligible
         if op.change_type == "note_retire":
             entry["targets"] = list(op.targets)
             entry["target_count"] = len(op.targets)
@@ -97,12 +103,16 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
         "proposed_diff": op.diff,
         "prerequisites": list(op.prerequisites),
         "status": op.status,
-        "decision": None,
+        "decision": dict(op.decision) if op.decision is not None else None,
         "result": dict(op.result) if op.result is not None else None,
         "errors": [dict(e) for e in op.errors],
         "created_at": stamped,
         "updated_at": stamped,
     }
+    if op.submitted_by:
+        record["submitted_by"] = op.submitted_by
+    if op.self_retire_ineligible:
+        record["self_retire_ineligible"] = op.self_retire_ineligible
     if op.change_type == "note_retire":
         record["targets"] = list(op.targets)
         record["target_count"] = len(op.targets)
@@ -119,7 +129,10 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
 
 
 def submit_plan(
-    vault: Vault, plan: dict, now: datetime | None = None
+    vault: Vault,
+    plan: dict,
+    now: datetime | None = None,
+    actor: str | None = None,
 ) -> tuple[dict, int]:
     """Validate a plan, apply it under the vault policy, and record the pass.
 
@@ -131,13 +144,22 @@ def submit_plan(
     the log timestamp (default: local now).
     """
     normalized = normalize_plan(vault, plan)
+    resolved_actor = resolve_actor(actor)
     moment = now or datetime.now()
+    if now is None:
+        eval_now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        eval_now = now.replace(tzinfo=timezone.utc)
+    else:
+        eval_now = now
     with vault_lock(vault):
         existing_records = load_records(vault)
         existing = {
             record["id"]: record for record in existing_records if "id" in record
         }
-        evaluated = evaluate_plan(vault, normalized, existing)
+        evaluated = evaluate_plan(
+            vault, normalized, existing, actor=resolved_actor, eval_now=eval_now
+        )
 
         stamped = datetime.now(timezone.utc).isoformat()
         new_records: list[dict] = []
@@ -233,6 +255,12 @@ def submit_plan(
             )
             # Snapshot every record/log file this session writes so a
             # failed write restores the prior pending set before raising.
+            retire_paths = [
+                rel
+                for op in evaluated
+                if op.status == "applied" and op.self_retire_applied
+                for rel in list(op.targets) + list(op.canonical_targets)
+            ]
             snapshot = snapshot_files(
                 vault,
                 [record_rel(record["id"]) for record in new_records]
@@ -240,16 +268,31 @@ def submit_plan(
                     record_rel(str(record.get("id", "")))
                     for record in superseded_existing
                 ]
+                + retire_paths
                 + [log_path],
             )
             try:
                 with write_session(
                     vault, f"{normalized['kind']} submit {normalized['plan_id']}"
                 ) as session:
+                    record_by_id = {
+                        str(record["id"]): record for record in new_records
+                    }
                     for op in evaluated:
                         if op.status == "applied" and not op.is_resubmission:
-                            assert op.target is not None and op.proposed_text is not None
-                            session.write_text(op.target, op.proposed_text)
+                            if op.change_type == "note_retire" and op.self_retire_applied:
+                                record = record_by_id[op.op_id]
+                                applied = apply_record(
+                                    vault, session, record, owner_approved=True
+                                )
+                                record["result"] = {
+                                    "applied_paths": applied["applied_paths"],
+                                    "result_revision": applied["result_revision"],
+                                }
+                                op.result = dict(record["result"])
+                            else:
+                                assert op.target is not None and op.proposed_text is not None
+                                session.write_text(op.target, op.proposed_text)
                     for record in new_records:
                         session.write_text(record_rel(record["id"]), dump_record(record))
                     for record in superseded_existing:

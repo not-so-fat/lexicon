@@ -77,6 +77,10 @@ def _marker_text(vault_id: str) -> str:
         'direction_edit = "require_approval"\n'
         'objectives_edit = "require_approval"\n'
         "\n"
+        "[triage.self_retire]\n"
+        "enabled = true\n"
+        "window_hours = 24\n"
+        "\n"
         "[sync]\n"
         "interval_minutes = 3\n"
     )
