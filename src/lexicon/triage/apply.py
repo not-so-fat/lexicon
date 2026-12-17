@@ -134,7 +134,18 @@ def _rewrite_retired_links(
     byte-identical here too.
     """
     comments = [m.span() for m in lint_mod.HTML_COMMENT_RE.finditer(text)]
-    live = {lineno for lineno, _ in lint_mod.unfenced_indexed(text)}
+    # Lint masks HTML comments before it determines fenced lines (see
+    # ``lint._iter_links``), so a fence marker inside a comment never opens
+    # a block here either. That masking keeps every newline, so line
+    # numbers still line up with the original text.
+    masked = lint_mod.HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    live = {lineno for lineno, _ in lint_mod.unfenced_indexed(masked)}
+    # Inline-code spans need character offsets into the original text, so
+    # mask comments a second way that moves nothing: blank every comment
+    # character except newlines to a space (same length, same line breaks).
+    code_masked = lint_mod.HTML_COMMENT_RE.sub(
+        lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)), text
+    )
     lines = text.splitlines(keepends=True)
     offsets: list[int] = []
     pos = 0
@@ -143,7 +154,8 @@ def _rewrite_retired_links(
         pos += len(line)
     code_spans: list[tuple[int, int]] = []
     for start_of_line, line in zip(offsets, lines, strict=True):
-        for match in lint_mod.INLINE_CODE_RE.finditer(line):
+        masked_line = code_masked[start_of_line : start_of_line + len(line)]
+        for match in lint_mod.INLINE_CODE_RE.finditer(masked_line):
             code_spans.append((start_of_line + match.start(), start_of_line + match.end()))
 
     def _in_spans(spans: list[tuple[int, int]], at: int) -> bool:

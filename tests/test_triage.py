@@ -836,6 +836,44 @@ def test_approve_retired_idea_title_falls_back_to_heading(open_vault: Vault):
     assert (root / LINKING_PATH).read_text(encoding="utf-8").endswith("See Heading-only hunch.\n")
 
 
+def test_approve_retired_idea_rewrites_link_after_commented_fence(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    # Lint masks HTML comments before fence and inline-code detection, so a
+    # fence marker (or backtick) inside a comment is inert: the link below
+    # the commented fence is live and must be rewritten, while the link in
+    # inline code after a commented backtick stays inert.
+    _write(
+        root,
+        LINKING_PATH,
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "`<!-- ` --> [[seed]] in code after a commented backtick stays.`\n"
+        "<!--\n```\n-->\n"
+        "See [[seed]].\n"
+        "<!-- [[seed]] in a comment stays. -->\n"
+        "```\n[[seed]] in a fence stays.\n```\n",
+    )
+    _submit_retired_pending(root, open_vault)
+    before = _unresolved_links(root)
+
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert LINKING_PATH in result["applied_paths"]
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == (
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "`<!-- ` --> [[seed]] in code after a commented backtick stays.`\n"
+        "<!--\n```\n-->\n"
+        "See Widget hunch.\n"
+        "<!-- [[seed]] in a comment stays. -->\n"
+        "```\n[[seed]] in a fence stays.\n```\n"
+    )
+    assert _unresolved_links(root) - before == set()
+
+
 def test_approve_nonretired_idea_status_still_edits_frontmatter(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
