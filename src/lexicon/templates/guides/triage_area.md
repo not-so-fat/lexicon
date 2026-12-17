@@ -95,7 +95,10 @@ through the plan: `idea_create` (defaults to `auto_approve`) for new
 hypotheses worth revisiting, `idea_status` (defaults to
 `require_approval`) for status changes, and `decline` to close a
 source with a reason and no knowledge change. Skip gets no marker;
-Retire closes the idea.
+Retire closes the idea. To retire obsolete notes anywhere in the
+vault (not just ideas), propose `note_retire` with a `target` and
+`expected_revision`, or a batch `targets` list with aligned
+`expected_revisions`, under one pending ID for owner approval.
 
 ### 5. Log
 

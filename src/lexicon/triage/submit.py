@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from lexicon.triage.apply import is_retired_payload
 from lexicon.triage.dedupe import (
     canonical_target,
     is_pending_triage,
@@ -36,6 +37,10 @@ from lexicon.writes import vault_lock, write_session
 _NO_CHANGE = {"status": "skipped", "reason": "no_changes"}
 
 
+def _is_retire_record(record: dict) -> bool:
+    return record.get("change_type") == "note_retire"
+
+
 def _result_entry(op: EvaluatedOp) -> dict:
     if op.is_resubmission:
         record = op.existing_record or {}
@@ -46,6 +51,13 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": record.get("summary"),
         }
         successor = op.superseded_by or record.get("superseded_by")
+        if record.get("change_type") == "note_retire":
+            payload = record.get("payload") or {}
+            targets = list(record.get("targets") or payload.get("targets") or [])
+            if not targets and record.get("target"):
+                targets = [record["target"]]
+            entry["targets"] = targets
+            entry["target_count"] = len(targets)
     else:
         entry = {
             "id": op.op_id,
@@ -54,6 +66,9 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": op.summary,
         }
         successor = op.superseded_by
+        if op.change_type == "note_retire":
+            entry["targets"] = list(op.targets)
+            entry["target_count"] = len(op.targets)
     if successor:
         entry["superseded_by"] = successor
     return entry
@@ -67,7 +82,7 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
     """
     if op.is_resubmission or op.keep_existing_record or not OP_ID_RE.match(op.op_id):
         return None
-    return {
+    record = {
         "id": op.op_id,
         "plan_id": plan["plan_id"],
         "area": plan["area"],
@@ -88,6 +103,19 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
         "created_at": stamped,
         "updated_at": stamped,
     }
+    if op.change_type == "note_retire":
+        record["targets"] = list(op.targets)
+        record["target_count"] = len(op.targets)
+        record["expected_revisions"] = list(op.expected_revisions)
+        # Canonical paths bound at submission; approval rechecks them
+        # under the write lock so a post-review symlink swap (even to
+        # an identical-content note) retires nothing.
+        record["canonical_targets"] = list(op.canonical_targets) or list(op.targets)
+    elif op.change_type == "idea_status" and is_retired_payload(op.payload):
+        record["canonical_targets"] = list(op.canonical_targets) or (
+            [op.target] if op.target else []
+        )
+    return record
 
 
 def submit_plan(
@@ -131,14 +159,18 @@ def submit_plan(
         superseded_existing: list[dict] = []
         superseded_by_id: dict[str, str] = {}
         if normalized["kind"] == "triage":
+            # note_retire sets are bound to their exact reviewed
+            # membership, so they never trigger or receive per-file
+            # supersession: a newer proposal for one member must not
+            # silently shrink or kill the batch awaiting approval.
             winners: dict[str, dict] = {}
             for record in new_records:
-                if record.get("status") == "pending":
+                if record.get("status") == "pending" and not _is_retire_record(record):
                     target = canonical_target(record, vault)
                     if target is not None:
                         winners[target] = record
             for index, record in enumerate(new_records):
-                if record.get("status") != "pending":
+                if record.get("status") != "pending" or _is_retire_record(record):
                     continue
                 target = canonical_target(record, vault)
                 if target is None or winners.get(target) is record:
@@ -148,7 +180,7 @@ def submit_plan(
                 superseded_by_id[str(record["id"])] = successor_id
             new_ids = {str(record["id"]) for record in new_records}
             for record in existing_records:
-                if not is_pending_triage(record):
+                if not is_pending_triage(record) or _is_retire_record(record):
                     continue
                 if str(record.get("id")) in new_ids:
                     continue

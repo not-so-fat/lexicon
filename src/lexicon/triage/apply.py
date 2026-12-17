@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import bisect
 import difflib
+import os
 import posixpath
 import re
 from typing import TYPE_CHECKING
@@ -52,6 +53,100 @@ def set_frontmatter_status(current: str, status: str) -> str:
     return current[: match.start(1)] + new_block + current[match.end(1) :]
 
 
+def retire_blocked_reason(vault: Vault | None, rel: str) -> str | None:
+    """Why ``rel`` may never be retired, or ``None`` when it may.
+
+    Checks both the submitted spelling and (with a vault) its canonical
+    form, so an in-vault symlink alias of a protected note is blocked
+    exactly like the note itself. Protected: ``Sources/Transcripts/``,
+    ``Sources/Meetings/``, any ``leader-goals.md``, top-level
+    ``Templates/``, and the whole ``Metadata/`` tree (pending records,
+    recap and review logs are registries, not notes).
+    """
+    normalized = Vault.normalize_rel(rel)
+    candidates = [normalized]
+    if vault is not None and normalized:
+        try:
+            candidates.append(vault.canonical_rel(normalized))
+        except LexiconError:
+            pass  # an escape is the caller's path_outside_vault failure
+    for cand in candidates:
+        if not cand:
+            continue
+        if cand == "Metadata" or cand.startswith("Metadata/"):
+            return f"{rel} is under Metadata/ and cannot be retired"
+        if cand == "Sources/Transcripts" or cand.startswith("Sources/Transcripts/"):
+            return f"{rel} is under Sources/Transcripts/ and cannot be retired"
+        if cand == "Sources/Meetings" or cand.startswith("Sources/Meetings/"):
+            return f"{rel} is under Sources/Meetings/ and cannot be retired"
+        if posixpath.basename(cand).lower() == "leader-goals.md":
+            return f"{rel} is a leader-goals.md note and cannot be retired"
+        if cand == "Templates" or cand.startswith("Templates/"):
+            return f"{rel} is under Templates/ and cannot be retired"
+    return None
+
+
+def retire_targets(record: dict) -> list[str]:
+    """The fixed target set of a ``note_retire`` record, in reviewed order."""
+    payload = record.get("payload") or {}
+    raw = payload.get("targets")
+    targets: list[str] = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                entry = entry.get("path")
+            if isinstance(entry, str) and entry.strip():
+                targets.append(Vault.normalize_rel(entry))
+    if not targets:
+        target = record.get("target")
+        if isinstance(target, str) and target.strip():
+            targets.append(Vault.normalize_rel(target))
+    return targets
+
+
+def retire_canonical_targets(record: dict) -> list[str]:
+    """Canonical vault paths bound to a retirement at submission, aligned
+    with :func:`retire_targets`.
+
+    Submission stores the resolved (symlink-free) location of every
+    reviewed member beside the submitted spelling. Approval must find
+    that same canonical path again: replacing a reviewed regular file
+    with a symlink to an unlisted note (even one with identical bytes,
+    so the expected revision still matches) changes the canonical
+    path, and deleting through the submitted spelling would otherwise
+    unlink the unlisted file. Records written before the binding
+    existed carry no stored canonical path; those fall back to the
+    submitted normalized spelling, which fails closed for any
+    symlinked target instead of guessing its reviewed location.
+    """
+    payload = record.get("payload") or {}
+    raw = record.get("canonical_targets")
+    if not isinstance(raw, list):
+        raw = payload.get("canonical_targets")
+    targets = retire_targets(record)
+    bound: list[str] = []
+    for index, rel in enumerate(targets):
+        entry = raw[index] if isinstance(raw, list) and index < len(raw) else None
+        if isinstance(entry, dict):
+            entry = entry.get("path")
+        if isinstance(entry, str) and entry.strip():
+            bound.append(Vault.normalize_rel(entry))
+        else:
+            bound.append(Vault.normalize_rel(rel))
+    return bound
+
+
+def _is_frozen_backlink_path(rel: str) -> bool:
+    """Whether ``rel`` is frozen audit trail never rewritten on retire."""
+    normalized = Vault.normalize_rel(rel)
+    return (
+        normalized == "Sources/Chats"
+        or normalized.startswith("Sources/Chats/")
+        or normalized == "Metadata/pending"
+        or normalized.startswith("Metadata/pending/")
+    )
+
+
 def compute_proposal(
     change_type: str, payload: dict, current: str | None, target: str
 ) -> str:
@@ -60,8 +155,11 @@ def compute_proposal(
     ``current`` is the file's present text, or ``None`` when missing.
     ``new_evidence`` appends payload lines not already present; ``idea_create``
     and the ``*_edit`` types write the payload content verbatim; ``idea_status``
-    rewrites the frontmatter ``status:``; ``decline`` proposes no change.
+    rewrites the frontmatter ``status:``; ``decline`` proposes no change;
+    ``note_retire`` proposes deletion (empty text).
     """
+    if change_type == "note_retire":
+        return ""
     if change_type == "decline":
         return current if current is not None else ""
     if change_type == "new_evidence":
@@ -100,7 +198,14 @@ def is_retired_payload(payload: dict) -> bool:
 
 
 def is_retirement(change_type, payload: dict) -> bool:
-    """Whether this change retires (deletes) an idea note."""
+    """Whether this change retires (deletes) a note.
+
+    Covers the ``idea_status`` retired payload (NOT-1148) and every
+    ``note_retire`` operation (NOT-1153): both delete files, so neither
+    may ever apply without its own explicit owner approval.
+    """
+    if change_type == "note_retire":
+        return True
     return change_type == "idea_status" and is_retired_payload(payload or {})
 
 
@@ -123,11 +228,11 @@ def _note_title(current: str, target: str) -> str:
     return stem[:-3] if stem.endswith(".md") else stem
 
 
-def _rewrite_retired_links(
-    text: str, index, target_rels: set[str], title: str
-) -> str:
-    """Replace wikilinks resolving to the retired target with ``title``.
+def _rewrite_retired_links(text: str, index, titles: dict[str, str]) -> str:
+    """Replace wikilinks resolving to a retired target with its plain title.
 
+    ``titles`` maps every resolvable spelling of every retired note
+    (submitted and canonical vault-relative paths) to that note's title.
     Resolution is exactly lint's (:class:`LinkIndex`): path links resolve
     against the vault root, bare names only when unique. Links in fenced
     blocks, HTML comments, or inline code are inert to lint, so they stay
@@ -172,54 +277,196 @@ def _rewrite_retired_links(
         if not link_target:
             return match.group(0)
         found = index.resolve_wikilink(link_target)
-        if len(found) == 1 and found[0] in target_rels:
-            return title
+        if len(found) == 1 and found[0] in titles:
+            return titles[found[0]]
         return match.group(0)
 
     return lint_mod.WIKILINK_INNER_RE.sub(replace, text)
 
 
-def _apply_retired(vault: Vault, session: WriteSession, target, current: str) -> dict:
-    """Delete a retired idea and plain-text its incoming wikilinks.
+def _retire_titles(vault: Vault, members: list[tuple[str, str]]) -> dict[str, str]:
+    """Map every resolvable spelling of each member to its plain title."""
+    titles: dict[str, str] = {}
+    for rel, current in members:
+        title = _note_title(current, rel)
+        titles[Vault.normalize_rel(rel)] = title
+        try:
+            canonical = vault.canonical_rel(rel)
+        except LexiconError:
+            canonical = ""
+        if canonical:
+            titles.setdefault(canonical, title)
+    return titles
 
-    Incoming links are resolved (and every linking file read) before the
-    target leaves disk, because resolution needs the target present.
-    ``Sources/Chats/`` transcripts and ``Metadata/pending/`` records are
-    frozen audit trail, so they are never rewritten — the approved
-    proposal record keeps its original payload and embedded references.
-    The deletion rides the caller's write session, so the post-write sync
-    stages it (``git rm`` semantics) in the same commit as the decision.
+
+def _frozen_inode_set(vault: Vault) -> set[tuple[int, int]]:
+    """``(device, inode)`` of every file under the frozen trees.
+
+    A hardlink under a writable name shares its frozen target's inode
+    while presenting an unrelated path, so path checks alone cannot
+    keep it frozen. Symlinked directories are not descended, matching
+    the vault scan.
     """
-    target_rel = Vault.normalize_rel(target)
-    target_rels = {target_rel}
+    inodes: set[tuple[int, int]] = set()
+    for base_rel in ("Sources/Chats", "Metadata/pending"):
+        stack: list[str] = [str(vault.root / base_rel)]
+        while stack:
+            base = stack.pop()
+            try:
+                entries = list(os.scandir(base))
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    stack.append(entry.path)
+                else:
+                    inodes.add((info.st_dev, info.st_ino))
+    return inodes
+
+
+def _check_member_canonical(
+    vault: Vault, rel: str, expected: str
+) -> str:
+    """Return ``rel``'s canonical path, refusing a post-review swap.
+
+    Raises ``stale`` when the file at ``rel`` now resolves somewhere
+    other than the canonical path bound at submission — deleting
+    through the submitted spelling would then unlink a file the
+    owner never reviewed.
+    """
     try:
-        canonical = vault.canonical_rel(target)
-    except LexiconError:
-        canonical = ""
-    if canonical:
-        target_rels.add(canonical)
-    title = _note_title(current, target_rel)
+        current = vault.canonical_rel(rel)
+    except LexiconError as exc:
+        raise LexiconError(exc.code, f"{rel}: {exc.message}") from exc
+    if current != expected:
+        raise LexiconError(
+            "stale",
+            f"{rel}: canonical path changed from {expected} to {current}",
+        )
+    return current
+
+
+def _apply_retired_set(
+    vault: Vault,
+    session: WriteSession,
+    members: list[tuple[str, str]],
+    expected_canonicals: list[str] | None = None,
+) -> dict:
+    """Delete every member note and plain-text all incoming wikilinks.
+
+    ``members`` is ``(submitted_rel, current_text)`` per note, already
+    validated present and eligible by the caller.
+    ``expected_canonicals`` is the submission-bound canonical path of
+    each member, aligned with ``members``; every member is rechecked
+    against it before the first mutation, and deletions go through
+    those canonical paths, never through a submitted spelling that
+    may since have been swapped for a symlink. One link index and one
+    vault scan serve the whole set: every linking file is read and every
+    rewrite computed in memory before the first deletion, because
+    resolution needs the targets present. ``Sources/Chats/`` transcripts
+    and ``Metadata/pending/`` records are frozen audit trail, so they are
+    never rewritten — the approved proposal record keeps its original
+    payload and embedded references. The frozen check applies to both
+    the iterated spelling and its canonical path, before any read:
+    an in-vault alias (``Alias/chat.md``) of a frozen file is frozen
+    exactly like the file itself, and scheduling its rewrite under
+    the canonical path means a write can never traverse an alias
+    into frozen bytes. Files reached through a symlink
+    that escapes the vault are never read or written. The deletions ride
+    the caller's write session, so the post-write sync stages them
+    (``git rm`` semantics) in the same commit as the decision.
+    """
+    if expected_canonicals is not None and len(expected_canonicals) == len(members):
+        expected = [Vault.normalize_rel(c) for c in expected_canonicals]
+    else:
+        expected = []
+        for rel, _current in members:
+            try:
+                expected.append(vault.canonical_rel(rel))
+            except LexiconError:
+                expected.append(Vault.normalize_rel(rel))
+    for (rel, _current), canonical in zip(members, expected, strict=True):
+        _check_member_canonical(vault, rel, canonical)
+    titles = _retire_titles(vault, members)
     index = lint_mod.LinkIndex(vault.root)
     rewrites: list[tuple[str, str]] = []
-    for rel in lint_mod.iter_vault_files(vault.root):
-        if not rel.endswith(".md") or rel in target_rels:
+    seen_canonical: set[str] = set()
+    # Frozen inodes (plus the retired members' own inodes, reached
+    # under a hardlink name) are never read for rewriting: a hardlink
+    # presents an innocent path and canonical form while sharing the
+    # frozen file's bytes.
+    skip_inodes = _frozen_inode_set(vault)
+    for canonical in expected:
+        try:
+            info = os.stat(vault.resolve_path(canonical))
+        except (OSError, LexiconError):
             continue
-        if rel.startswith("Sources/Chats/") or rel.startswith("Metadata/pending/"):
+        skip_inodes.add((info.st_dev, info.st_ino))
+    for rel in lint_mod.iter_vault_files(vault.root):
+        if not rel.endswith(".md") or rel in titles:
+            continue
+        if _is_frozen_backlink_path(rel):
             continue
         try:
-            text = (vault.root / rel).read_text(encoding="utf-8")
+            canonical = vault.canonical_rel(rel)
+            resolved = vault.resolve_path(rel)
+        except LexiconError:
+            continue  # escaping symlink: never read or write through it
+        if not canonical or _is_frozen_backlink_path(canonical):
+            continue
+        if canonical in titles or canonical in seen_canonical:
+            continue
+        try:
+            info = os.stat(resolved)
         except OSError:
             continue
-        rewritten = _rewrite_retired_links(text, index, target_rels, title)
+        if (info.st_dev, info.st_ino) in skip_inodes:
+            continue
+        seen_canonical.add(canonical)
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        rewritten = _rewrite_retired_links(text, index, titles)
         if rewritten != text:
-            rewrites.append((rel, rewritten))
-    session.delete(target)
+            rewrites.append((canonical, rewritten))
+    # Mutations start only now, with every read and rewrite complete.
+    # Recheck the bound canonical paths once more, immediately before
+    # deleting, so a swap during the scan deletes nothing at all.
+    for (rel, _current), canonical in zip(members, expected, strict=True):
+        _check_member_canonical(vault, rel, canonical)
+    deleted: set[str] = set()
+    for canonical in expected:
+        if canonical in deleted:
+            continue  # same file reached through an alias spelling
+        deleted.add(canonical)
+        session.delete(canonical)
     for rel, rewritten in rewrites:
         session.write_text(rel, rewritten)
-    return {
-        "applied_paths": [target] + [rel for rel, _ in rewrites],
-        "result_revision": None,
-    }
+    applied = [rel for rel, _ in members]
+    applied.extend(rel for rel, _ in rewrites if rel not in titles)
+    return {"applied_paths": applied, "result_revision": None}
+
+
+def _apply_retired(
+    vault: Vault,
+    session: WriteSession,
+    target,
+    current: str,
+    expected_canonicals: list[str] | None = None,
+) -> dict:
+    """Delete a retired idea and plain-text its incoming wikilinks."""
+    return _apply_retired_set(
+        vault, session, [(str(target), current)], expected_canonicals
+    )
 
 
 def apply_record(
@@ -230,11 +477,15 @@ def apply_record(
     Returns ``{applied_paths, result_revision}``. ``decline`` records apply
     no knowledge change and return no paths. An ``idea_status`` record with
     ``payload.status == "retired"`` deletes its target and rewrites
-    incoming wikilinks to plain text instead of editing frontmatter. That
-    deletion runs only when ``owner_approved`` is set — the direct owner
-    approval of that very record — never from submission, rejection, or a
-    released dependent. Revalidation (expected revision, prerequisites)
-    is the caller's job — submit and approve check before calling this.
+    incoming wikilinks to plain text instead of editing frontmatter. A
+    ``note_retire`` record deletes its whole fixed target set the same
+    way, with one shared link scan. That deletion runs only when
+    ``owner_approved`` is set — the direct owner approval of that very
+    record — never from submission, rejection, or a released dependent.
+    Revalidation (expected revision, prerequisites, retire protections)
+    is the caller's job — submit and approve check before calling this —
+    but every member is still resolved and read here before the first
+    mutation, so an unsafe set deletes nothing.
     """
     change_type = record.get("change_type")
     target = record.get("target")
@@ -246,12 +497,30 @@ def apply_record(
             "owner_approval_required",
             f"retiring {target} requires explicit owner approval of that record",
         )
+    if change_type == "note_retire":
+        members: list[tuple[str, str]] = []
+        bound = retire_canonical_targets(record)
+        for rel, canonical in zip(retire_targets(record), bound, strict=True):
+            blocked = retire_blocked_reason(vault, rel)
+            if blocked is not None:
+                raise LexiconError("protected_target", blocked)
+            _check_member_canonical(vault, rel, canonical)
+            path = vault.resolve_path(rel)
+            current = path.read_text(encoding="utf-8") if path.is_file() else None
+            if current is None:
+                raise LexiconError("not_found", f"no such file: {rel}")
+            members.append((rel, current))
+        if not members:
+            raise LexiconError("missing_field", "note_retire needs at least one target")
+        return _apply_retired_set(vault, session, members, bound)
     path = vault.resolve_path(target)
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if is_retirement(change_type, payload):
         if current is None:
             raise LexiconError("not_found", f"no such file: {target}")
-        return _apply_retired(vault, session, target, current)
+        bound = retire_canonical_targets(record)
+        _check_member_canonical(vault, str(target), bound[0])
+        return _apply_retired(vault, session, target, current, bound)
     proposed = compute_proposal(str(change_type), dict(payload), current, str(target))
     session.write_text(target, proposed)
     return {"applied_paths": [target], "result_revision": vault.revision(target)}

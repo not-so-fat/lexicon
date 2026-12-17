@@ -181,7 +181,16 @@ def _require_owner_tty() -> None:
 
 def _show_proposal(verb: str, record: dict) -> None:
     print(f"{verb} {record['id']} [{record.get('change_type')}]")
-    print(f"Target: {record.get('target') or '(no target)'}")
+    if record.get("change_type") == "note_retire":
+        payload = record.get("payload") or {}
+        targets = list(record.get("targets") or payload.get("targets") or [])
+        if not targets and record.get("target"):
+            targets = [record["target"]]
+        print(f"Targets ({len(targets)}):")
+        for rel in targets:
+            print(f"  {rel}")
+    else:
+        print(f"Target: {record.get('target') or '(no target)'}")
     print(f"Summary: {record.get('summary')}")
     sources = record.get("sources") or []
     if sources:
@@ -350,6 +359,8 @@ def _render_submit(result: dict) -> str:
             lines.append(f"{key} ({len(entries)}):")
             for entry in entries:
                 line = f"  {entry['id']} [{entry['change_type']}] {entry['summary']}"
+                if entry.get("change_type") == "note_retire":
+                    line += f" ({entry.get('target_count', 0)} target(s))"
                 if entry.get("superseded_by"):
                     line += f" (superseded by {entry['superseded_by']})"
                 lines.append(line)
@@ -369,6 +380,10 @@ def _render_pending(result: dict) -> str:
             f"- [{item['status']}] {item['id']} [{item['change_type']}] "
             f"{item['target'] or '(no target)'} — {item['summary']}"
         )
+        targets = item.get("targets") or []
+        if item.get("change_type") == "note_retire" and targets:
+            lines.append(f"  targets ({len(targets)}):")
+            lines.extend(f"  - {rel}" for rel in targets)
         if item.get("superseded_by"):
             lines.append(f"  superseded by: {item['superseded_by']}")
         if item.get("superseded_reason"):

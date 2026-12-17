@@ -100,6 +100,7 @@ new_evidence = "auto_approve"
 synthesis_edit = "require_approval"
 idea_create = "auto_approve"
 idea_status = "require_approval"
+note_retire = "require_approval"
 direction_edit = "require_approval"
 objectives_edit = "require_approval"
 

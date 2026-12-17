@@ -66,10 +66,11 @@ Triage plans carry typed operations. The owner sets a policy per change type in 
 | `synthesis_edit` | `Synthesis/` notes | `require_approval` |
 | `idea_create` | `Sources/Ideas/<area>/…` | `auto_approve` |
 | `idea_status` | `Sources/Ideas/<area>/…` | `require_approval` |
+| `note_retire` | Any eligible Markdown note (one or a batch under one ID) | `require_approval` (never auto-applies) |
 | `direction_edit` | `Synthesis/Direction/<area>.md` | `require_approval` |
 | `objectives_edit` | `Synthesis/Objectives.md`, `Synthesis/Objectives.evidence.md` | `require_approval` |
 
-The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is an append-only retirement log alongside the objectives note; generally `Synthesis/**/*.evidence.md` files are evidence logs). An `auto_approve` change applies after validation once its dependencies have applied; a `require_approval` change waits until you approve that specific revision with `lexicon triage approve`. Plans may also carry `decline` operations, which close a source with a reason and apply no knowledge change.
+The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is an append-only retirement log alongside the objectives note; generally `Synthesis/**/*.evidence.md` files are evidence logs). An `auto_approve` change applies after validation once its dependencies have applied; a `require_approval` change waits until you approve that specific revision with `lexicon triage approve`. Plans may also carry `decline` operations, which close a source with a reason and apply no knowledge change. A `note_retire` operation deletes one or more Markdown notes anywhere in the vault as one fixed set under one pending ID: the owner reviews every path and the count, one owner approval deletes exactly that set and rewrites resolving incoming wikilinks to plain titles, and any stale or protected member (`Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, `Metadata/`) blocks the whole set. Retirement never auto-applies.
 
 ## Provenance rules
 

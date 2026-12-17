@@ -2472,3 +2472,710 @@ def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
     record = _record(root, "op-dup")
     assert record["status"] == "superseded"
     assert record["decision"]["attestation"]["replacement_id"] == "op-applied"
+
+
+# ------------------------------------------- note retirement (NOT-1153) ---
+# One owner approval retires an exact reviewed set of Markdown notes
+# anywhere in the vault: a single note or a batch, under one pending ID
+# and one attestation. Protected trees, escaping paths, and stale
+# members leave every note intact.
+
+
+def _retire_op(vault: Vault, op_id: str, targets: list[str], **over: object) -> dict:
+    """A note_retire op: single form for one target, batch form for many."""
+    op: dict = {
+        "id": op_id,
+        "type": "note_retire",
+        "summary": "retire obsolete notes",
+        "sources": [CHAT_PATH],
+    }
+    if len(targets) == 1:
+        op["target"] = targets[0]
+        op["expected_revision"] = vault.revision(targets[0])
+    else:
+        op["targets"] = list(targets)
+        op["expected_revisions"] = [vault.revision(t) for t in targets]
+    op.update(over)
+    return op
+
+
+def _submit_retire_pending(
+    root: Path, vault: Vault, op_id: str, targets: list[str]
+) -> dict:
+    result, code = submit_plan(
+        vault, _plan(vault, [_retire_op(vault, op_id, targets)]), now=NOW
+    )
+    assert code == 0, result
+    assert [entry["id"] for entry in result["pending"]] == [op_id]
+    record = _record(root, op_id)
+    assert record["change_type"] == "note_retire"
+    assert record["payload"]["targets"] == targets
+    assert record["targets"] == targets
+    assert record["target_count"] == len(targets)
+    return record
+
+
+RETIRE_NOTE = (
+    "---\narea: acme\ncreated: 2026-11-01\ntitle: Old note\n---\n"
+    "\n# Old note\n\nObsolete body.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "root-note.md",
+        "deep/nested/note.md",
+        "Sources/Chats/openai/extra-chat.md",
+        "Archive/old.md",
+        "Clippings/clip.md",
+        "Sources/Clippings/acme/clip.md",
+        "Sources/Reference/ref.md",
+        "Evidence/acme/extra.md",
+        "Sources/Ideas/acme/extra-idea.md",
+    ],
+)
+def test_retire_parameterized_paths_become_pending(open_vault: Vault, rel: str):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, rel, RETIRE_NOTE)
+    before = (root / rel).read_bytes()
+
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-ret-1", [rel])]), now=NOW
+    )
+
+    assert code == 0
+    entry = result["pending"][0]
+    assert entry["id"] == "op-ret-1"
+    assert entry["targets"] == [rel]
+    assert entry["target_count"] == 1
+    # Pending never moves or modifies the note.
+    assert (root / rel).read_bytes() == before
+    record = _record(root, "op-ret-1")
+    assert record["status"] == "pending"
+    assert record["payload"] == {
+        "targets": [rel],
+        "expected_revisions": [open_vault.revision(rel)],
+    }
+    assert record["proposed_diff"]  # deletion diff for owner review
+    pending = list_pending(open_vault)
+    item = [i for i in pending["items"] if i["id"] == "op-ret-1"][0]
+    assert item["targets"] == [rel]
+    assert item["target_count"] == 1
+
+
+def test_retire_nonmarkdown_target_fails(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "notes.txt", "plain text\n")
+    op = _retire_op(open_vault, "op-ret-txt", ["notes.txt"])
+    result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW)
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-ret-txt"]
+    assert "bad_target" in _error_codes(_record(root, "op-ret-txt"))
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "plain text\n"
+
+
+def test_retire_rejects_escapes_and_symlink_swap(open_vault: Vault, tmp_path: Path):
+    root = open_vault.root
+    _build_vault(root)
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside sentinel\n", encoding="utf-8")
+    outside_before = outside.read_bytes()
+
+    def submit(op_id: str, target: str) -> dict:
+        op = {
+            "id": op_id,
+            "type": "note_retire",
+            "summary": "retire an escaping path",
+            "sources": [CHAT_PATH],
+            "target": target,
+            "expected_revision": "sha256:unused",
+        }
+        result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW)
+        assert code == 1, result
+        return _record(root, op_id)
+
+    # Traversal and absolute outside paths never become pending.
+    for op_id, target in (
+        ("op-ret-trav", "../outside.md"),
+        ("op-ret-abs", str(outside)),
+    ):
+        record = submit(op_id, target)
+        assert record["status"] == "invalid"
+        assert "path_outside_vault" in _error_codes(record)
+
+    # A file symlink pointing outside the vault is refused at submit.
+    (root / "link-out.md").symlink_to(outside)
+    record = submit("op-ret-links", "link-out.md")
+    assert "path_outside_vault" in _error_codes(record)
+    assert (root / "link-out.md").is_symlink()
+
+    # A directory symlink escape is refused the same way.
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "note.md").write_text("outside dir note\n", encoding="utf-8")
+    (root / "escape-dir").symlink_to(outside_dir, target_is_directory=True)
+    record = submit("op-ret-dirlink", "escape-dir/note.md")
+    assert "path_outside_vault" in _error_codes(record)
+
+    # Swap after submission: one member of a pending batch is replaced
+    # by an escaping symlink. Approval revalidates under the lock, so
+    # the whole set stays put — no partial deletion, no outside write.
+    _write(root, "Archive/keep-a.md", RETIRE_NOTE)
+    _write(root, "Archive/keep-b.md", RETIRE_NOTE)
+    keep_b_before = (root / "Archive/keep-b.md").read_bytes()
+    _submit_retire_pending(
+        root, open_vault, "op-ret-swap", ["Archive/keep-a.md", "Archive/keep-b.md"]
+    )
+    (root / "Archive/keep-a.md").unlink()
+    (root / "Archive/keep-a.md").symlink_to(outside)
+
+    result, code = approve(open_vault, "op-ret-swap", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert (root / "Archive/keep-b.md").read_bytes() == keep_b_before
+    assert (root / "Archive/keep-a.md").is_symlink()
+    assert outside.read_bytes() == outside_before
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "Sources/Transcripts/openai/call.md",
+        "Sources/Meetings/acme/kickoff.md",
+        "leader-goals.md",
+        "Synthesis/leader-goals.md",
+        "Templates/tpl.md",
+        "Metadata/recap/acme/note.md",
+    ],
+)
+def test_retire_protected_paths_rejected(open_vault: Vault, rel: str):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, rel, RETIRE_NOTE)
+    before = (root / rel).read_bytes()
+
+    result, code = submit_plan(
+        open_vault, _plan(open_vault, [_retire_op(open_vault, "op-ret-prot", [rel])]), now=NOW
+    )
+
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-ret-prot"]
+    assert "protected_target" in _error_codes(_record(root, "op-ret-prot"))
+    assert (root / rel).read_bytes() == before
+
+
+def test_retire_protected_alias_mixed_batch_and_approval_rechecks(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Sources/Meetings/acme/kickoff.md", RETIRE_NOTE)
+    _write(root, "Archive/good.md", RETIRE_NOTE)
+    good_before = (root / "Archive/good.md").read_bytes()
+
+    # An in-vault symlink alias of a protected note is protected too.
+    (root / "Alias").mkdir()
+    (root / "Alias" / "kickoff.md").symlink_to(root / "Sources/Meetings/acme/kickoff.md")
+    result, code = submit_plan(
+        open_vault,
+        _plan(open_vault, [_retire_op(open_vault, "op-ret-alias", ["Alias/kickoff.md"])]),
+        now=NOW,
+    )
+    assert code == 1
+    assert "protected_target" in _error_codes(_record(root, "op-ret-alias"))
+
+    # A mixed batch is invalid as a whole: the good member stays put.
+    result, code = submit_plan(
+        open_vault,
+        _plan(
+            open_vault,
+            [
+                _retire_op(
+                    open_vault,
+                    "op-ret-mixed",
+                    ["Archive/good.md", "Sources/Meetings/acme/kickoff.md"],
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    assert code == 1
+    assert "protected_target" in _error_codes(_record(root, "op-ret-mixed"))
+    assert (root / "Archive/good.md").read_bytes() == good_before
+
+    # Approval rechecks revisions: a stale member blocks the whole set.
+    _write(root, "Archive/good-b.md", RETIRE_NOTE)
+    _submit_retire_pending(
+        root, open_vault, "op-ret-stale", ["Archive/good.md", "Archive/good-b.md"]
+    )
+    _write(root, "Archive/good.md", RETIRE_NOTE + "Edited after submission.\n")
+    edited = (root / "Archive/good.md").read_bytes()
+    good_b_before = (root / "Archive/good-b.md").read_bytes()
+    result, code = approve(open_vault, "op-ret-stale", "owner", now=NOW)
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Archive/good.md").read_bytes() == edited
+    assert (root / "Archive/good-b.md").read_bytes() == good_b_before
+
+    # Approval rechecks protections: swapping a member for a symlink to
+    # a protected note after submission deletes nothing.
+    _write(root, "Synthesis/leader-goals.md", RETIRE_NOTE)
+    protected_before = (root / "Synthesis/leader-goals.md").read_bytes()
+    _write(root, "Archive/swap-me.md", RETIRE_NOTE)
+    _submit_retire_pending(root, open_vault, "op-ret-protswap", ["Archive/swap-me.md"])
+    (root / "Archive/swap-me.md").unlink()
+    (root / "Archive/swap-me.md").symlink_to(root / "Synthesis/leader-goals.md")
+    result, code = approve(open_vault, "op-ret-protswap", "owner", now=NOW)
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Synthesis/leader-goals.md").read_bytes() == protected_before
+    assert (root / "Archive/swap-me.md").is_symlink()
+
+
+RETIRE_TARGET = "Archive/old-note.md"
+RETIRE_LINKING_PATH = "Sources/Ideas/acme/related.md"
+RETIRE_LINKING = (
+    "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+    "\n# Related hunch\n\n"
+    "Path [[Archive/old-note]] and bare [[old-note]] and alias "
+    "[[old-note|the old note]] and headed [[old-note#Why it matters|alias]].\n"
+    "Unrelated [[log]] stays.\n"
+    "`[[old-note]]` in code stays.\n"
+)
+RETIRE_LINKING_REWRITTEN = (
+    "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+    "\n# Related hunch\n\n"
+    "Path Old note and bare [[old-note]] and alias "
+    "[[old-note|the old note]] and headed [[old-note#Why it matters|alias]].\n"
+    "Unrelated [[log]] stays.\n"
+    "`[[old-note]]` in code stays.\n"
+)
+
+
+def _lint_tuples(report: dict) -> dict[str, list[tuple]]:
+    def tuples(issues: list[dict]) -> list[tuple]:
+        return sorted(
+            (i["level"], i["path"], i["line"], i["code"], i["message"]) for i in issues
+        )
+
+    return {"errors": tuples(report["errors"]), "warnings": tuples(report["warnings"])}
+
+
+def test_retire_valid_approval_deletes_rewrites_and_preserves_lint(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    _write(root, UNTOUCHED_PATH, UNTOUCHED)
+    untouched_before = (root / UNTOUCHED_PATH).read_bytes()
+    # Two surviving basenames keep bare [[old-note]] ambiguous before
+    # and after: lint resolves it to nothing, so the rewrite leaves it
+    # (and its warning) alone and lint findings stay identical.
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    chat_before = (root / CHAT_PATH).read_bytes()
+    _write(root, CHAT_PATH, CHAT + "\nLater chat mentions [[old-note]].\n")
+    frozen_chat_before = (root / CHAT_PATH).read_bytes()
+    assert chat_before != frozen_chat_before  # fixture sanity
+    before_lint = _lint_tuples(lint_paths(Vault(root)))
+
+    _submit_retire_pending(root, open_vault, "op-ret-ok", [RETIRE_TARGET])
+    # Pending changed nothing on disk.
+    assert (root / RETIRE_TARGET).exists()
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING
+
+    result, code = approve(open_vault, "op-ret-ok", "owner", note="retired", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"][0] == RETIRE_TARGET
+    assert RETIRE_LINKING_PATH in result["applied_paths"]
+    assert not (root / RETIRE_TARGET).exists()
+    # Only the path link resolves uniquely to the target; ambiguous bare
+    # and alias links, code spans, and unrelated links stay as written.
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING_REWRITTEN
+    # Sibling idea and frozen chat transcript are byte-identical.
+    assert (root / UNTOUCHED_PATH).read_bytes() == untouched_before
+    assert (root / CHAT_PATH).read_bytes() == frozen_chat_before
+    record = _record(root, "op-ret-ok")
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+    assert record["payload"]["targets"] == [RETIRE_TARGET]
+    assert record["result"]["applied_paths"][0] == RETIRE_TARGET
+    assert record["result"]["result_revision"] is None
+    # Lint findings are identical before and after: the rewrite resolves
+    # links to text without relaxing, adding, or removing any finding.
+    assert _lint_tuples(lint_paths(Vault(root))) == before_lint
+
+    # Ordinary idea_status is unchanged: a planted status still edits
+    # frontmatter instead of deleting the idea.
+    op = _idea_status_op(open_vault, "op-plant-after", "planted")
+    result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW)
+    assert code == 0 and [e["id"] for e in result["pending"]] == ["op-plant-after"]
+    result, code = approve(open_vault, "op-plant-after", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"] == [IDEA_TARGET]
+    assert "\nstatus: planted\n" in (root / IDEA_TARGET).read_text(encoding="utf-8")
+
+
+def test_retire_reject_and_attestation_guards_leave_bytes(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    target_before = (root / RETIRE_TARGET).read_bytes()
+    linking_before = (root / RETIRE_LINKING_PATH).read_bytes()
+
+    # Rejection deletes nothing and rewrites nothing.
+    _submit_retire_pending(root, open_vault, "op-ret-reject", [RETIRE_TARGET])
+    result, code = reject(open_vault, "op-ret-reject", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert (root / RETIRE_TARGET).read_bytes() == target_before
+    assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_before
+    assert _record(root, "op-ret-reject")["status"] == "rejected"
+
+    # Applying a retire record without direct owner approval is refused
+    # before anything is written (the missing-attestation engine guard).
+    _write(root, "Archive/second.md", RETIRE_NOTE)
+    _submit_retire_pending(root, open_vault, "op-ret-no-own", ["Archive/second.md"])
+    record = _record(root, "op-ret-no-own")
+    with pytest.raises(LexiconError) as raised:
+        with write_session(open_vault, "probe") as session:
+            apply_record(open_vault, session, record)
+    assert raised.value.code == "owner_approval_required"
+    assert (root / "Archive/second.md").exists()
+
+    # A missing/invalid CLI attestation never reaches approval: an
+    # owner quote without --channel or --source exits 2 untouched.
+    before = _snapshot(root)
+    assert (
+        main([
+            "--root", str(root), "triage", "approve", "op-ret-no-own",
+            "--owner-quote", "delete it",
+        ])
+        == 2
+    )
+    assert _snapshot(root) == before
+
+    # One attestation approves one retire record; replaying its signed
+    # evidence against a different record fails and changes nothing.
+    attestation = {
+        "evidence_id": "ev-retire-once",
+        "approver": "owner",
+        "channel": "leader-chat",
+        "owner_quote": "delete the old note",
+        "owner_time": "2026-11-30T15:04:00+00:00",
+    }
+    result, code = approve(
+        open_vault, "op-ret-no-own", "owner", now=NOW, attestation=dict(attestation)
+    )
+    assert code == 0 and result["ok"] is True
+    assert not (root / "Archive/second.md").exists()
+    assert (root / RETIRE_TARGET).read_bytes() == target_before
+
+    _write(root, "Archive/third.md", RETIRE_NOTE)
+    _submit_retire_pending(root, open_vault, "op-ret-replay", ["Archive/third.md"])
+    third_before = (root / "Archive/third.md").read_bytes()
+    linking_now = (root / RETIRE_LINKING_PATH).read_bytes()
+    with pytest.raises(LexiconError) as raised:
+        approve(
+            open_vault, "op-ret-replay", "owner", now=NOW, attestation=dict(attestation)
+        )
+    assert raised.value.code == "owner_attestation_replayed"
+    assert (root / "Archive/third.md").read_bytes() == third_before
+    assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_now
+    assert _record(root, "op-ret-replay")["status"] == "pending"
+
+
+def test_retire_never_auto_applies_under_auto_policy(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/auto.md", RETIRE_NOTE)
+    vault = _set_policy(root, {"note_retire": "auto_approve"})
+    result, code = submit_plan(
+        vault, _plan(vault, [_retire_op(vault, "op-ret-auto", ["Archive/auto.md"])]), now=NOW
+    )
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-ret-auto"]
+    assert result["applied"] == []
+    assert (root / "Archive/auto.md").exists()
+
+
+def test_retire_batch_649_single_attestation(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    targets = [f"Sources/Chats/openai/batch-note-{i:03d}.md" for i in range(649)]
+    for i, rel in enumerate(targets):
+        _write(
+            root,
+            rel,
+            "---\narea: acme\ncreated: 2026-11-01\n"
+            f"title: Batch note {i}\n---\n\n# Batch note {i}\n\nSynthetic capture {i}.\n",
+        )
+    sentinel = "Sources/Chats/openai/sentinel.md"
+    _write(root, sentinel, RETIRE_NOTE)
+    sentinel_before = (root / sentinel).read_bytes()
+    linker = "Sources/Reference/linker.md"
+    _write(
+        root,
+        linker,
+        "---\narea: acme\ncreated: 2026-11-02\ntitle: Linker\n---\n\n# Linker\n\n"
+        "First [[Sources/Chats/openai/batch-note-000]] then [[batch-note-001]] "
+        "and sentinel [[sentinel]] stays.\n",
+    )
+
+    record = _submit_retire_pending(root, open_vault, "op-ret-batch", targets)
+    assert all((root / rel).exists() for rel in targets)
+
+    # The owner reviews exact membership under the one pending ID.
+    pending = list_pending(open_vault)
+    item = [i for i in pending["items"] if i["id"] == "op-ret-batch"][0]
+    assert item["target_count"] == 649
+    assert item["targets"] == targets
+    assert set(record["payload"]["targets"]) == set(targets)
+
+    attestation = {
+        "evidence_id": "ev-batch-649",
+        "approver": "owner",
+        "channel": "leader-chat",
+        "owner_quote": "delete all 649 distilled captures",
+        "owner_time": "2026-11-30T15:04:00+00:00",
+    }
+    result, code = approve(
+        open_vault, "op-ret-batch", "owner", now=NOW, attestation=dict(attestation)
+    )
+
+    assert code == 0 and result["ok"] is True
+    assert all(not (root / rel).exists() for rel in targets)
+    assert (root / sentinel).read_bytes() == sentinel_before
+    rewritten = (root / linker).read_text(encoding="utf-8")
+    assert "First Batch note 0 then Batch note 1 and sentinel [[sentinel]] stays." in rewritten
+    assert set(targets) <= set(result["applied_paths"])
+    assert linker in result["applied_paths"]
+    # The one decision is recorded on the one record, attestation bound.
+    record = _record(root, "op-ret-batch")
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+    assert record["decision"]["attestation"]["evidence_id"] == "ev-batch-649"
+    assert record["target_count"] == 649
+
+    # No per-note attestation reuse: the same evidence cannot retire the
+    # sentinel under a second proposal either.
+    _submit_retire_pending(root, open_vault, "op-ret-sentinel", [sentinel])
+    with pytest.raises(LexiconError) as raised:
+        approve(
+            open_vault, "op-ret-sentinel", "owner", now=NOW, attestation=dict(attestation)
+        )
+    assert raised.value.code == "owner_attestation_replayed"
+    assert (root / sentinel).read_bytes() == sentinel_before
+
+
+def test_retire_cli_and_mcp_submit_paths(open_vault: Vault, tmp_path: Path, capsys):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/cli-a.md", RETIRE_NOTE)
+    _write(root, "Archive/cli-b.md", RETIRE_NOTE)
+    plan = _plan(
+        open_vault,
+        [_retire_op(open_vault, "op-ret-cli", ["Archive/cli-a.md", "Archive/cli-b.md"])],
+    )
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+
+    assert main(["--root", str(root), "triage", "submit", str(plan_file)]) == 0
+    submitted = capsys.readouterr().out
+    assert "op-ret-cli" in submitted and "note_retire" in submitted
+    assert (root / "Archive/cli-a.md").exists()
+
+    assert main(["--root", str(root), "triage", "pending"]) == 0
+    pending_out = capsys.readouterr().out
+    assert "targets (2):" in pending_out
+    assert "Archive/cli-a.md" in pending_out and "Archive/cli-b.md" in pending_out
+
+    # The MCP pending tool returns the same exact set.
+    from lexicon.mcp_server import TOOL_HANDLERS
+
+    listing = TOOL_HANDLERS["lexicon_triage_pending"](open_vault, {})
+    item = [i for i in listing["items"] if i["id"] == "op-ret-cli"][0]
+    assert item["targets"] == ["Archive/cli-a.md", "Archive/cli-b.md"]
+    assert item["target_count"] == 2
+
+    # Dict-form batch targets normalize to the same stored payload.
+    _write(root, "Archive/cli-c.md", RETIRE_NOTE)
+    dict_op = {
+        "id": "op-ret-dict",
+        "type": "note_retire",
+        "summary": "retire via dict form",
+        "sources": [CHAT_PATH],
+        "targets": [
+            {"path": "Archive/cli-c.md", "revision": open_vault.revision("Archive/cli-c.md")}
+        ],
+    }
+    result, code = submit_plan(open_vault, _plan(open_vault, [dict_op]), now=NOW)
+    assert code == 0 and [e["id"] for e in result["pending"]] == ["op-ret-dict"]
+    assert _record(root, "op-ret-dict")["payload"]["targets"] == ["Archive/cli-c.md"]
+
+
+def test_retire_symlink_swap_identical_content_preserves_unlisted(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/reviewed.md", RETIRE_NOTE)
+    _write(root, "Archive/other.md", RETIRE_NOTE)
+    # An unlisted eligible note with byte-identical content: a content
+    # hash alone cannot tell it apart from the reviewed member.
+    _write(root, "Archive/unlisted.md", RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    other_before = (root / "Archive/other.md").read_bytes()
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    linking_before = (root / RETIRE_LINKING_PATH).read_bytes()
+
+    record = _submit_retire_pending(
+        root, open_vault, "op-ret-cswap", ["Archive/reviewed.md", "Archive/other.md"]
+    )
+    # The reviewed canonical identity is bound to the pending record.
+    assert record["canonical_targets"] == ["Archive/reviewed.md", "Archive/other.md"]
+
+    # Swap the reviewed path for a symlink to the unlisted note. The
+    # expected revision still matches, so only the canonical binding
+    # can stop approval from deleting the unlisted file instead.
+    (root / "Archive/reviewed.md").unlink()
+    (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(open_vault, "op-ret-cswap", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert _error_codes(_record(root, "op-ret-cswap")) or result["errors"]
+    # No partial deletion: the other member, the unlisted symlink
+    # target, and every backlink stay exactly as they were.
+    assert (root / "Archive/other.md").read_bytes() == other_before
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / "Archive/reviewed.md").is_symlink()
+    assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_before
+
+
+def test_retire_legacy_record_without_canonical_binding_fails_closed(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/reviewed.md", RETIRE_NOTE)
+    _write(root, "Archive/unlisted.md", RETIRE_NOTE)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    _submit_retire_pending(root, open_vault, "op-ret-legacy", ["Archive/reviewed.md"])
+    # Simulate a record written before canonical binding existed.
+    record_path = root / record_rel("op-ret-legacy")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("canonical_targets", None)
+    record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    (root / "Archive/reviewed.md").unlink()
+    (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(open_vault, "op-ret-legacy", "owner", now=NOW)
+
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / "Archive/reviewed.md").is_symlink()
+
+
+def test_retire_via_stable_alias_deletes_reviewed_canonical(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/real.md", RETIRE_NOTE)
+    _write(
+        root,
+        RETIRE_LINKING_PATH,
+        RETIRE_LINKING.replace("Archive/old-note", "Archive/real"),
+    )
+    (root / "Alias").mkdir()
+    (root / "Alias" / "real.md").symlink_to(root / "Archive/real.md")
+
+    record = _submit_retire_pending(root, open_vault, "op-ret-alias-ok", ["Alias/real.md"])
+    assert record["canonical_targets"] == ["Archive/real.md"]
+
+    result, code = approve(open_vault, "op-ret-alias-ok", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / "Archive/real.md").exists()
+    assert (root / "Alias/real.md").is_symlink()
+    assert "Path Old note" in (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8")
+
+
+def test_retire_backlink_alias_to_frozen_chat_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    # The frozen chat links to the retired note in its own bytes;
+    # reaching it through an alias must not make it writable.
+    _write(root, CHAT_PATH, CHAT + "\nLater chat mentions [[Archive/old-note]].\n")
+    # Duplicate basenames keep bare [[old-note]] ambiguous, matching
+    # RETIRE_LINKING_REWRITTEN (only the path link resolves).
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    frozen_before = (root / CHAT_PATH).read_bytes()
+    (root / "Alias").mkdir()
+    (root / "Alias" / "chat.md").symlink_to(root / CHAT_PATH)
+    assert (root / "Alias" / "chat.md").read_bytes() == frozen_before
+
+    _submit_retire_pending(root, open_vault, "op-ret-frozen-alias", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-frozen-alias", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    # Eligible linking file rewritten; frozen chat byte-identical
+    # through both its real path and the alias.
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING_REWRITTEN
+    assert (root / CHAT_PATH).read_bytes() == frozen_before
+    assert (root / "Alias" / "chat.md").read_bytes() == frozen_before
+
+
+def test_retire_backlink_alias_to_metadata_pending_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    # A pending audit record whose text carries a resolving wikilink,
+    # reached through a Markdown alias outside Metadata/.
+    pending_rel = "Metadata/pending/frozen-fixture.json"
+    _write(
+        root,
+        pending_rel,
+        json.dumps(
+            {"id": "frozen-fixture", "note": "see [[Archive/old-note]]", "status": "pending"}
+        )
+        + "\n",
+    )
+    frozen_before = (root / pending_rel).read_bytes()
+    (root / "Alias").mkdir()
+    (root / "Alias" / "audit.md").symlink_to(root / pending_rel)
+
+    _submit_retire_pending(root, open_vault, "op-ret-meta-alias", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-meta-alias", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING_REWRITTEN
+    assert (root / pending_rel).read_bytes() == frozen_before
+
+
+def test_retire_backlink_hardlink_to_frozen_chat_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    _write(root, CHAT_PATH, CHAT + "\nLater chat mentions [[Archive/old-note]].\n")
+    frozen_before = (root / CHAT_PATH).read_bytes()
+    # A hardlink shares the frozen file's inode under a writable name:
+    # path checks alone see an ordinary eligible linking file.
+    (root / "Alias").mkdir()
+    (root / "Alias" / "chat-hard.md").hardlink_to(root / CHAT_PATH)
+
+    _submit_retire_pending(root, open_vault, "op-ret-hardlink", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-hardlink", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    assert (root / CHAT_PATH).read_bytes() == frozen_before
+    assert (root / "Alias" / "chat-hard.md").read_bytes() == frozen_before
