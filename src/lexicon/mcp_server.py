@@ -25,7 +25,7 @@ from lexicon import guides as guides_mod
 from lexicon.lint import lint_paths
 from lexicon.note_templates import get_template, list_templates
 from lexicon.search import search_vault
-from lexicon.triage.approval import list_pending
+from lexicon.triage.approval import list_pending, withdraw
 from lexicon.triage.queue import build_queue
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import Vault
@@ -124,6 +124,7 @@ def _tool_capture(vault: Vault, args: dict) -> dict:
         source=_opt_str(args, "source"),
         url=_opt_str(args, "url"),
         date=_opt_str(args, "date"),
+        actor=_opt_str(args, "actor"),
     )
 
 
@@ -156,7 +157,17 @@ def _tool_triage_submit(vault: Vault, args: dict) -> dict:
     plan = args.get("plan")
     if not isinstance(plan, dict):
         raise LexiconError("invalid_plan", "plan must be a JSON object")
-    result, _exit_code = submit_plan(vault, plan)
+    result, _exit_code = submit_plan(vault, plan, actor=_opt_str(args, "actor"))
+    return result
+
+
+def _tool_triage_withdraw(vault: Vault, args: dict) -> dict:
+    result, _exit_code = withdraw(
+        vault,
+        _need_str(args, "id"),
+        actor=_opt_str(args, "actor"),
+        note=_opt_str(args, "note"),
+    )
     return result
 
 
@@ -286,6 +297,11 @@ TOOLS: list[dict] = [
                     ],
                     "description": "Extra redaction patterns.",
                 },
+                "actor": {
+                    "type": "string",
+                    "description": "Caller actor recorded as captured_by "
+                    "(default: LEXICON_ACTOR).",
+                },
             },
             "required": ["kind", "input"],
         },
@@ -336,14 +352,36 @@ TOOLS: list[dict] = [
                        "A note_retire operation proposes deleting one or more "
                        "Markdown notes (single target/expected_revision, or batch "
                        "targets/expected_revisions) under one pending ID; it "
-                       "always waits for owner approval.",
+                       "waits for owner approval except for an eligible "
+                       "own-capture retire under [triage.self_retire].",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "plan": {"type": "object",
                          "description": "Triage plan object."},
+                "actor": {"type": "string",
+                          "description": "Submitter actor recorded as submitted_by "
+                          "(default: LEXICON_ACTOR)."},
             },
             "required": ["plan"],
+        },
+    },
+    {
+        "name": "lexicon_triage_withdraw",
+        "description": "Withdraw your own submitted triage record without owner "
+                       "approval. Cancels the record and its waiting/pending "
+                       "dependents; never touches knowledge files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string",
+                       "description": "Approval item ID to withdraw."},
+                "actor": {"type": "string",
+                          "description": "Caller actor (default: LEXICON_ACTOR)."},
+                "note": {"type": "string",
+                         "description": "Withdrawal note for the log."},
+            },
+            "required": ["id"],
         },
     },
     {
@@ -399,6 +437,7 @@ TOOL_HANDLERS = {
     "lexicon_index": _tool_index,
     "lexicon_triage_queue": _tool_triage_queue,
     "lexicon_triage_submit": _tool_triage_submit,
+    "lexicon_triage_withdraw": _tool_triage_withdraw,
     "lexicon_triage_pending": _tool_triage_pending,
     "lexicon_template_list": _tool_template_list,
     "lexicon_template_get": _tool_template_get,

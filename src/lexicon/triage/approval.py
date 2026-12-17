@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lexicon import lint as lint_mod
+from lexicon.capture.formats import resolve_actor
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
@@ -717,6 +718,152 @@ def reject(
             "action": "reject",
             "id": op_id,
             "status": "rejected",
+            "decision": decision,
+            "applied_paths": [],
+            "cancelled": cancelled,
+            "released": [],
+            "log_path": log_path,
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }, 0
+
+
+def withdraw(
+    vault: Vault,
+    op_id: str,
+    actor: str | None = None,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict, int]:
+    """Withdraw the caller's own submitted record without owner attestation.
+
+    Allowed when the record is ``pending``/``waiting``/``invalid``/``stale``
+    and its ``submitted_by`` equals the caller's actor, or when a legacy
+    record has no ``submitted_by`` and is ``invalid``/``stale`` (such
+    records never reached the owner as decidable items and never changed
+    the vault). On success the record is ``cancelled`` with a ``withdrawn``
+    error and decision, waiting/pending dependents are cancelled
+    transitively like :func:`reject`, and one recap line is appended; no
+    knowledge file is touched. Any other case exits 1 with
+    ``not_withdrawable`` and changes nothing. Withdrawing an
+    already-withdrawn record is a no-op with exit 0. ``now`` fixes the
+    log timestamp (default: local now).
+    """
+    moment = now or datetime.now()
+    caller = resolve_actor(actor)
+    with vault_lock(vault):
+        by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        record = by_id.get(op_id)
+        if record is None:
+            raise LexiconError("not_found", f"no such approval item: {op_id}")
+        stored_decision = record.get("decision") or {}
+        stored_errors = record.get("errors") or []
+        already_withdrawn = record.get("status") == "cancelled" and (
+            stored_decision.get("action") == "withdrawn"
+            or any(
+                isinstance(entry, dict) and entry.get("code") == "withdrawn"
+                for entry in stored_errors
+            )
+        )
+        if already_withdrawn:
+            sync_result, index_result = _skipped()
+            return {
+                "ok": True,
+                "action": "withdraw",
+                "id": op_id,
+                "status": "cancelled",
+                "decision": record.get("decision"),
+                "applied_paths": [],
+                "cancelled": [],
+                "released": [],
+                "log_path": None,
+                "sync": sync_result,
+                "index": index_result,
+            }, 0
+        submitted_by = record.get("submitted_by")
+        has_submitter = isinstance(submitted_by, str) and submitted_by != ""
+        status = record.get("status")
+        if has_submitter:
+            allowed = (
+                status in ("pending", "waiting", "invalid", "stale")
+                and caller is not None
+                and submitted_by == caller
+            )
+        else:
+            allowed = status in ("invalid", "stale")
+        if not allowed:
+            sync_result, index_result = _skipped()
+            return {
+                "ok": False,
+                "action": "withdraw",
+                "id": op_id,
+                "status": status,
+                "decision": record.get("decision"),
+                "reason": "not_withdrawable",
+                "error": {
+                    "code": "not_withdrawable",
+                    "message": f"{op_id} is not withdrawable (status {status})",
+                },
+                "applied_paths": [],
+                "cancelled": [],
+                "released": [],
+                "log_path": None,
+                "sync": sync_result,
+                "index": index_result,
+            }, 1
+
+        stamped = datetime.now(timezone.utc).isoformat()
+        decided_by = caller or "agent"
+        decision = {
+            "action": "withdrawn",
+            "decision": "withdrawn",
+            "by": decided_by,
+            "actor": caller,
+            "at": stamped,
+            "note": note,
+        }
+        record["status"] = "cancelled"
+        record["decision"] = decision
+        record.setdefault("errors", []).append(
+            {"code": "withdrawn", "message": f"withdrawn by {decided_by}"}
+        )
+        record["updated_at"] = stamped
+        cancelled: list[str] = []
+        for dependent_id in _transitive_dependents(by_id, op_id):
+            dependent = by_id[dependent_id]
+            if dependent.get("status") not in DECIDABLE:
+                continue
+            dependent["status"] = "cancelled"
+            dependent.setdefault("errors", []).append(
+                {
+                    "code": "cancelled",
+                    "message": f"prerequisite {op_id} was withdrawn",
+                }
+            )
+            dependent["updated_at"] = stamped
+            cancelled.append(dependent_id)
+        stamp = moment.strftime("%Y-%m-%d %H:%M")
+        line = (
+            f"- {stamp} withdrawn {op_id} by {decided_by}: "
+            f"{_one_line(record.get('summary'))}"
+        )
+        if note:
+            line += f" — note: {_one_line(note)}"
+        if cancelled:
+            line += f" — cancelled: {', '.join(cancelled)}"
+        with write_session(vault, f"withdraw {op_id}") as session:
+            session.write_text(record_rel(op_id), dump_record(record))
+            for dependent_id in cancelled:
+                session.write_text(
+                    record_rel(dependent_id), dump_record(by_id[dependent_id])
+                )
+            log_path = _append_log_line(session, vault, record, moment, line)
+        assert session.result is not None
+        return {
+            "ok": True,
+            "action": "withdraw",
+            "id": op_id,
+            "status": "cancelled",
             "decision": decision,
             "applied_paths": [],
             "cancelled": cancelled,

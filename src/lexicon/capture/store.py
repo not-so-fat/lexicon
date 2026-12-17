@@ -124,6 +124,7 @@ def render_note(
     previous: str | None = None,
     started_at: str | None = None,
     incomplete: bool = False,
+    captured_by: str | None = None,
 ) -> str:
     """Render a capture note. All frontmatter strings are double-quoted.
 
@@ -141,6 +142,8 @@ def render_note(
     if started_at is not None:
         lines.append(f"started_at: {quote(started_at)}")
     lines.append(f"captured: {quote(captured)}")
+    if captured_by is not None:
+        lines.append(f"captured_by: {quote(captured_by)}")
     lines.append(f"content_sha256: {quote(content_sha256)}")
     lines.append(f"revision: {revision}")
     if previous is not None:
@@ -493,6 +496,7 @@ def render_simple_note(
     origin: str | None = None,
     source: str | None = None,
     url: str | None = None,
+    captured_by: str | None = None,
 ) -> str:
     """Render a meeting, idea, or clipping note from its template.
 
@@ -521,6 +525,8 @@ def render_simple_note(
         lines.append(f"origin: {quote(origin)}")
     lines.append(f"content_sha256: {quote(content_sha256)}")
     lines.append(f"captured: {quote(captured)}")
+    if captured_by is not None:
+        lines.append(f"captured_by: {quote(captured_by)}")
     lines.append("---")
     lines.append("")
     text = "\n".join(lines) + "\n" + render_simple_body(kind, title, body)

@@ -62,6 +62,12 @@ def register(subparsers) -> None:
     parser.add_argument(
         "--redact", action="append", default=None, help="Extra redaction regex."
     )
+    parser.add_argument(
+        "--actor",
+        default=None,
+        help="Caller actor recorded as captured_by "
+        "(default: LEXICON_ACTOR).",
+    )
     parser.set_defaults(func=run)
 
 
@@ -91,6 +97,7 @@ def run(args) -> tuple[dict, int]:
         source=getattr(args, "source", None),
         url=getattr(args, "url", None),
         date=getattr(args, "date", None),
+        actor=getattr(args, "actor", None),
     )
     return result, 0
 
@@ -102,6 +109,7 @@ def render(result: dict) -> str:
     lines = [
         f"{state} {result['path']}",
         f"origin: {result.get('origin') or '-'}",
+        f"captured_by: {result.get('captured_by') or '-'}",
         f"stable_id: {result['stable_id']}",
         f"content_sha256: {result['content_sha256']}",
         f"revision: {result['revision']}",

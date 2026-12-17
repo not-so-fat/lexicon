@@ -6,7 +6,7 @@ import getpass
 import sys
 
 from lexicon.errors import LexiconError
-from lexicon.triage.approval import approve, list_pending, reject, supersede
+from lexicon.triage.approval import approve, list_pending, reject, supersede, withdraw
 from lexicon.triage.dedupe import dedupe_pending
 from lexicon.triage.attestation import CHANNELS, verify_from_environment
 from lexicon.triage.source_evidence import verify_source
@@ -43,7 +43,28 @@ def register(subparsers) -> None:
     queue_parser.set_defaults(func=run_queue)
     submit_parser = nested.add_parser("submit", help="Validate and apply a plan file (or - for stdin).")
     submit_parser.add_argument("plan", help="Plan JSON file, or - for stdin.")
+    submit_parser.add_argument(
+        "--actor", default=None,
+        help="Submitter actor recorded as submitted_by "
+        "(default: LEXICON_ACTOR).",
+    )
     submit_parser.set_defaults(func=run_submit)
+    withdraw_parser = nested.add_parser(
+        "withdraw",
+        help="Withdraw your own submitted item (no owner approval).",
+        description=(
+            "Cancel your own pending, waiting, invalid, or stale record "
+            "(or a legacy invalid/stale record with no submitted_by). "
+            "No knowledge file changes."
+        ),
+    )
+    withdraw_parser.add_argument("id", help="Approval item ID.")
+    withdraw_parser.add_argument(
+        "--actor", default=None,
+        help="Caller actor (default: LEXICON_ACTOR).",
+    )
+    withdraw_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    withdraw_parser.set_defaults(func=run_withdraw)
     pending_parser = nested.add_parser(
         "pending", help="List approval items with proposed diffs and sources."
     )
@@ -156,7 +177,14 @@ def run_submit(args) -> tuple[dict, int]:
                 raw = fh.read()
         except OSError as exc:
             raise LexiconError("not_found", f"cannot read plan file: {args.plan}") from exc
-    return submit_plan(vault, parse_plan(raw))
+    return submit_plan(vault, parse_plan(raw), actor=getattr(args, "actor", None))
+
+
+def run_withdraw(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return withdraw(
+        vault, args.id, actor=getattr(args, "actor", None), note=getattr(args, "note", None)
+    )
 
 
 def run_pending(args) -> tuple[dict, int]:
@@ -363,6 +391,8 @@ def _render_submit(result: dict) -> str:
                     line += f" ({entry.get('target_count', 0)} target(s))"
                 if entry.get("superseded_by"):
                     line += f" (superseded by {entry['superseded_by']})"
+                if entry.get("self_retire_ineligible"):
+                    line += f" ({entry['self_retire_ineligible']})"
                 lines.append(line)
     if result["changed_paths"]:
         lines.append("changed:")
@@ -403,6 +433,7 @@ def _render_decision(result: dict) -> str:
     noun = {
         "reject": "rejection",
         "supersede": "supersession",
+        "withdraw": "withdrawal",
     }.get(result.get("action"), "approval")
     lines = [f"{noun} {result['id']}: {result['status']}"]
     if result.get("superseded_by"):

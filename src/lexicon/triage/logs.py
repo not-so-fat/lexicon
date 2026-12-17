@@ -46,7 +46,10 @@ def render_entry(
     if applied:
         lines.append("Applied:")
         for op in applied:
-            lines.append(f"- {op.op_id} — {op.summary} — {target_label(op)}")
+            line = f"- {op.op_id} — {op.summary} — {target_label(op)}"
+            if getattr(op, "self_retire_applied", False):
+                line += " (own capture, auto)"
+            lines.append(line)
         lines.append("")
     pending = group({"pending"})
     if pending:

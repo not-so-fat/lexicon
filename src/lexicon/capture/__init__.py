@@ -9,7 +9,7 @@ from datetime import datetime, timezone, tzinfo
 from lexicon.capture import formats, meeting_archive
 from lexicon.capture.areas import validate_area
 from lexicon.capture.fireflies_names import PACIFIC, canonical_filename, meeting_start, scan_ids
-from lexicon.capture.formats import ACCOUNT_RE, ORIGIN_RE
+from lexicon.capture.formats import ACCOUNT_RE, ACTOR_RE, ORIGIN_RE, resolve_actor
 from lexicon.capture.sanitize import (
     compile_redactions,
     hash_chat,
@@ -38,12 +38,14 @@ from lexicon.vault import Vault
 from lexicon.writes import write_session
 
 __all__ = [
+    "ACTOR_RE",
     "AUTO_FORMATS",
     "FORMATS",
     "ORIGIN_RE",
     "SIMPLE_KINDS",
     "capture",
     "parse_frontmatter",
+    "resolve_actor",
     "quote",
     "resolve_format",
     "safe_id",
@@ -144,6 +146,7 @@ def _capture_simple(
     source: str | None,
     url: str | None,
     date: str | None,
+    captured_by: str | None = None,
 ) -> dict:
     """Capture a meeting, idea, or clipping note.
 
@@ -222,6 +225,7 @@ def _capture_simple(
         origin=final_origin,
         source=final_source or None,
         url=final_url or None,
+        captured_by=captured_by,
     )
     validate_simple_frontmatter(note, kind)
 
@@ -254,6 +258,7 @@ def _capture_simple(
             "revision": 1,
             "revision_of": None,
             "origin": final_origin,
+            "captured_by": captured_by,
             "stable_id": stable_id,
             "content_sha256": content_sha256,
             "sync": session.result["sync"],
@@ -267,6 +272,7 @@ def _capture_simple(
         "revision": 1,
         "revision_of": None,
         "origin": final_origin,
+        "captured_by": captured_by,
         "stable_id": stable_id,
         "content_sha256": content_sha256,
         "sync": session.result["sync"],
@@ -299,6 +305,7 @@ def _capture_fireflies(
     area: str | None,
     started_at: str | None,
     incomplete: bool = False,
+    captured_by: str | None = None,
 ) -> dict:
     """Store a Fireflies transcript at its one canonical path.
 
@@ -358,6 +365,7 @@ def _capture_fireflies(
                     area=area,
                     started_at=started_at,
                     incomplete=incomplete,
+                    captured_by=captured_by,
                 )
                 note = _carry_front(note, old_text)
                 target = hit["rel"]
@@ -390,6 +398,7 @@ def _capture_fireflies(
                 area=area,
                 started_at=started_at,
                 incomplete=incomplete,
+                captured_by=captured_by,
             )
             session.write_text(rel, note)
     assert session.result is not None
@@ -407,6 +416,7 @@ def _capture_fireflies(
         "moved_from": moved_from,
         "link_files": link_files,
         "origin": FIREFLIES_ORIGIN,
+        "captured_by": captured_by,
         "stable_id": stable_id,
         "content_sha256": content_sha256,
         "sync": session.result["sync"],
@@ -418,8 +428,8 @@ def _capture_fireflies(
 #: (a legacy UTC ``date``, an old ``incomplete`` flag) is never carried over.
 _RECOMPUTED_KEYS = {
     "kind", "origin", "stable_id", "fireflies_id", "area", "title", "created",
-    "date", "meeting_date", "started_at", "captured", "content_sha256",
-    "revision", "previous", "incomplete",
+    "date", "meeting_date", "started_at", "captured", "captured_by",
+    "content_sha256", "revision", "previous", "incomplete",
 }
 
 
@@ -495,6 +505,7 @@ def capture(
     url: str | None = None,
     date: str | None = None,
     dedupe: str = "content",
+    actor: str | None = None,
 ) -> dict:
     """Capture an export into the vault, deduplicating by content hash.
 
@@ -505,6 +516,7 @@ def capture(
     standard content-hash dedupe and revision semantics for all existing
     callers.
     """
+    captured_by = resolve_actor(actor)
     if dedupe not in ("content", "stable_id"):
         raise LexiconError("invalid_params", f"unknown dedupe mode: {dedupe!r}")
     if kind in SIMPLE_KINDS:
@@ -528,6 +540,7 @@ def capture(
             source=source,
             url=url,
             date=date,
+            captured_by=captured_by,
         )
     if kind not in ("chat", "transcript"):
         raise LexiconError("invalid_kind", f"unknown kind: {kind}")
@@ -659,6 +672,7 @@ def capture(
             body=body,
             area=final_area,
             incomplete=parsed.incomplete,
+            captured_by=captured_by,
         )
 
     with write_session(vault, f"capture {kind} {origin} {stable_id}") as session:
@@ -706,6 +720,7 @@ def capture(
                 area=final_area,
                 previous=previous,
                 started_at=start.isoformat() if start else None,
+                captured_by=captured_by,
             )
             session.write_text(rel, note)
     assert session.result is not None
@@ -717,6 +732,7 @@ def capture(
             "revision": hit["revision"],
             "revision_of": None,
             "origin": origin,
+            "captured_by": captured_by,
             "stable_id": stable_id,
             "content_sha256": content_sha256,
             "sync": session.result["sync"],
@@ -729,6 +745,7 @@ def capture(
         "revision": revision,
         "revision_of": revision_of,
         "origin": origin,
+        "captured_by": captured_by,
         "stable_id": stable_id,
         "content_sha256": content_sha256,
         "sync": session.result["sync"],
