@@ -255,6 +255,7 @@ The submit report tells you which operations applied and which entered the appro
 | `synthesis_edit` | Rewrite a `Synthesis/` note | `require_approval` |
 | `idea_create` | Add a hypothesis under `Sources/Ideas/<area>/` | `auto_approve` |
 | `idea_status` | Change an idea's status | `require_approval` |
+| `note_retire` | Delete Markdown notes anywhere in the vault (never auto-applies) | `require_approval` |
 | `direction_edit` | Edit `Synthesis/Direction/<area>.md` | `require_approval` |
 | `objectives_edit` | Edit `Synthesis/Objectives.md` | `require_approval` |
 
@@ -264,6 +265,36 @@ Omitted change types default to `require_approval`. Review waiting items with th
 lexicon triage pending
 lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
+```
+
+To retire obsolete notes anywhere in the vault, submit a `note_retire` operation. One operation covers one note or a whole batch under a single pending ID, and one owner approval (one reply and one attestation) deletes exactly that reviewed set and rewrites incoming wikilinks to plain titles. The pending item lists every target path and the count. Revisions are bound per note (`expected_revision` for a single note, aligned `expected_revisions` for a batch) and rechecked at approval; one stale or protected member blocks the whole set. `Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, and `Metadata/` can never be retired. Retirement never auto-applies, whatever the policy says:
+
+```json
+{
+  "plan_id": "plan-retire-1",
+  "area": "acme",
+  "kind": "triage",
+  "sources": [{"path": "Synthesis/acme.md", "revision": "sha256:<current>"}],
+  "operations": [
+    {
+      "id": "op-retire-one",
+      "type": "note_retire",
+      "summary": "retire the obsolete archive note",
+      "sources": ["Synthesis/acme.md"],
+      "target": "Archive/old-note.md",
+      "expected_revision": "sha256:<current>"
+    },
+    {
+      "id": "op-retire-batch",
+      "type": "note_retire",
+      "summary": "retire distilled chat captures",
+      "sources": ["Synthesis/acme.md"],
+      "targets": ["Sources/Chats/openai/capture-1.md", "Sources/Chats/openai/capture-2.md"],
+      "expected_revisions": ["sha256:<current>", "sha256:<current>"]
+    }
+  ],
+  "unresolved": []
+}
 ```
 
 Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Targets group by their vault-resolved path, so a proposal recorded against an in-vault symlink alias counts as targeting the real file; each record keeps its original target string. Superseded IDs cannot be approved or rejected. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
