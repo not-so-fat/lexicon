@@ -159,6 +159,7 @@ class EvaluatedOp:
     expected_revision: str | None = None
     targets: list[str] = field(default_factory=list)
     expected_revisions: list[str | None] = field(default_factory=list)
+    canonical_targets: list[str] = field(default_factory=list)
     payload: dict = field(default_factory=dict)
     proposed_text: str | None = None
     diff: str = ""
@@ -343,6 +344,7 @@ def _check_retire_fields(vault: Vault, op: dict, assessed: EvaluatedOp) -> bool:
         return True
     targets: list[str] = []
     revisions: list[str | None] = []
+    canonicals: list[str] = []
     seen: set[str] = set()
     seen_canonical: set[str] = set()
     for raw_path, raw_revision in items:
@@ -389,10 +391,16 @@ def _check_retire_fields(vault: Vault, op: dict, assessed: EvaluatedOp) -> bool:
             seen_canonical.add(canonical)
         targets.append(rel)
         revisions.append(raw_revision)
+        # Bind the reviewed canonical (symlink-free) location: approval
+        # rechecks it under the write lock, so swapping a member for a
+        # symlink to an identical-content unlisted note between
+        # submission and approval retires nothing.
+        canonicals.append(canonical or rel)
     assessed.target = targets[0]
     assessed.targets = list(targets)
     assessed.expected_revision = revisions[0]
     assessed.expected_revisions = list(revisions)
+    assessed.canonical_targets = list(canonicals)
     assessed.payload = {"targets": list(targets), "expected_revisions": list(revisions)}
     return False
 
@@ -441,6 +449,10 @@ def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp)
         assessed.status = "invalid"
         return True
     assessed.target = rel
+    try:
+        assessed.canonical_targets = [vault.canonical_rel(rel)]
+    except LexiconError:
+        assessed.canonical_targets = [rel]
     expected = op.get("expected_revision", _MISSING)
     if expected is _MISSING:
         assessed.errors.append(_err("missing_field", "expected_revision is required"))

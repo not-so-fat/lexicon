@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from lexicon.triage.apply import is_retired_payload
 from lexicon.triage.dedupe import (
     canonical_target,
     is_pending_triage,
@@ -106,6 +107,14 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
         record["targets"] = list(op.targets)
         record["target_count"] = len(op.targets)
         record["expected_revisions"] = list(op.expected_revisions)
+        # Canonical paths bound at submission; approval rechecks them
+        # under the write lock so a post-review symlink swap (even to
+        # an identical-content note) retires nothing.
+        record["canonical_targets"] = list(op.canonical_targets) or list(op.targets)
+    elif op.change_type == "idea_status" and is_retired_payload(op.payload):
+        record["canonical_targets"] = list(op.canonical_targets) or (
+            [op.target] if op.target else []
+        )
     return record
 
 

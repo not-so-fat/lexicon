@@ -30,6 +30,7 @@ from lexicon.triage.apply import (
     compute_proposal,
     is_retirement,
     retire_blocked_reason,
+    retire_canonical_targets,
     retire_targets,
 )
 from lexicon.triage.dedupe import canonical_target, is_pending_triage, mark_superseded
@@ -305,10 +306,31 @@ def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict
         revisions = payload.get("expected_revisions")
         if not isinstance(revisions, list) or len(revisions) != len(targets):
             revisions = [record.get("expected_revision")] * len(targets)
-        for rel, expected in zip(targets, revisions, strict=True):
+        canonicals = retire_canonical_targets(record)
+        for rel, expected, bound in zip(targets, revisions, canonicals, strict=True):
             blocked = retire_blocked_reason(vault, rel)
             if blocked is not None:
                 errors.append({"code": "protected_target", "message": blocked})
+                continue
+            # Canonical identity bound at submission: a member swapped
+            # for a symlink to an unlisted note can still match its
+            # expected revision when the bytes are identical, so the
+            # content hash alone must never authorize the deletion.
+            try:
+                current_canonical = vault.canonical_rel(rel)
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": f"{rel}: {exc.message}"})
+                continue
+            if current_canonical != bound:
+                errors.append(
+                    {
+                        "code": "stale",
+                        "message": (
+                            f"{rel}: canonical path changed from {bound} "
+                            f"to {current_canonical}"
+                        ),
+                    }
+                )
                 continue
             try:
                 found = vault.revision(rel)
@@ -339,6 +361,28 @@ def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict
                 }
             )
             revision_ok = False
+        if is_retirement(change_type, record.get("payload") or {}):
+            # A retiring idea_status binds its canonical path exactly
+            # like note_retire: identical bytes behind a swapped
+            # symlink must never authorize deleting the unlisted file.
+            bound = retire_canonical_targets(record)
+            try:
+                current_canonical = vault.canonical_rel(str(target))
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+                revision_ok = False
+            else:
+                if bound and current_canonical != bound[0]:
+                    errors.append(
+                        {
+                            "code": "stale",
+                            "message": (
+                                f"{target}: canonical path changed from "
+                                f"{bound[0]} to {current_canonical}"
+                            ),
+                        }
+                    )
+                    revision_ok = False
         try:
             current = path.read_text(encoding="utf-8") if path.is_file() else None
         except OSError:

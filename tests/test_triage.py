@@ -3013,3 +3013,169 @@ def test_retire_cli_and_mcp_submit_paths(open_vault: Vault, tmp_path: Path, caps
     result, code = submit_plan(open_vault, _plan(open_vault, [dict_op]), now=NOW)
     assert code == 0 and [e["id"] for e in result["pending"]] == ["op-ret-dict"]
     assert _record(root, "op-ret-dict")["payload"]["targets"] == ["Archive/cli-c.md"]
+
+
+def test_retire_symlink_swap_identical_content_preserves_unlisted(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/reviewed.md", RETIRE_NOTE)
+    _write(root, "Archive/other.md", RETIRE_NOTE)
+    # An unlisted eligible note with byte-identical content: a content
+    # hash alone cannot tell it apart from the reviewed member.
+    _write(root, "Archive/unlisted.md", RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    other_before = (root / "Archive/other.md").read_bytes()
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    linking_before = (root / RETIRE_LINKING_PATH).read_bytes()
+
+    record = _submit_retire_pending(
+        root, open_vault, "op-ret-cswap", ["Archive/reviewed.md", "Archive/other.md"]
+    )
+    # The reviewed canonical identity is bound to the pending record.
+    assert record["canonical_targets"] == ["Archive/reviewed.md", "Archive/other.md"]
+
+    # Swap the reviewed path for a symlink to the unlisted note. The
+    # expected revision still matches, so only the canonical binding
+    # can stop approval from deleting the unlisted file instead.
+    (root / "Archive/reviewed.md").unlink()
+    (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(open_vault, "op-ret-cswap", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert _error_codes(_record(root, "op-ret-cswap")) or result["errors"]
+    # No partial deletion: the other member, the unlisted symlink
+    # target, and every backlink stay exactly as they were.
+    assert (root / "Archive/other.md").read_bytes() == other_before
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / "Archive/reviewed.md").is_symlink()
+    assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_before
+
+
+def test_retire_legacy_record_without_canonical_binding_fails_closed(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/reviewed.md", RETIRE_NOTE)
+    _write(root, "Archive/unlisted.md", RETIRE_NOTE)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    _submit_retire_pending(root, open_vault, "op-ret-legacy", ["Archive/reviewed.md"])
+    # Simulate a record written before canonical binding existed.
+    record_path = root / record_rel("op-ret-legacy")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("canonical_targets", None)
+    record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    (root / "Archive/reviewed.md").unlink()
+    (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(open_vault, "op-ret-legacy", "owner", now=NOW)
+
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / "Archive/reviewed.md").is_symlink()
+
+
+def test_retire_via_stable_alias_deletes_reviewed_canonical(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, "Archive/real.md", RETIRE_NOTE)
+    _write(
+        root,
+        RETIRE_LINKING_PATH,
+        RETIRE_LINKING.replace("Archive/old-note", "Archive/real"),
+    )
+    (root / "Alias").mkdir()
+    (root / "Alias" / "real.md").symlink_to(root / "Archive/real.md")
+
+    record = _submit_retire_pending(root, open_vault, "op-ret-alias-ok", ["Alias/real.md"])
+    assert record["canonical_targets"] == ["Archive/real.md"]
+
+    result, code = approve(open_vault, "op-ret-alias-ok", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / "Archive/real.md").exists()
+    assert (root / "Alias/real.md").is_symlink()
+    assert "Path Old note" in (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8")
+
+
+def test_retire_backlink_alias_to_frozen_chat_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    # The frozen chat links to the retired note in its own bytes;
+    # reaching it through an alias must not make it writable.
+    _write(root, CHAT_PATH, CHAT + "\nLater chat mentions [[Archive/old-note]].\n")
+    # Duplicate basenames keep bare [[old-note]] ambiguous, matching
+    # RETIRE_LINKING_REWRITTEN (only the path link resolves).
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    frozen_before = (root / CHAT_PATH).read_bytes()
+    (root / "Alias").mkdir()
+    (root / "Alias" / "chat.md").symlink_to(root / CHAT_PATH)
+    assert (root / "Alias" / "chat.md").read_bytes() == frozen_before
+
+    _submit_retire_pending(root, open_vault, "op-ret-frozen-alias", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-frozen-alias", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    # Eligible linking file rewritten; frozen chat byte-identical
+    # through both its real path and the alias.
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING_REWRITTEN
+    assert (root / CHAT_PATH).read_bytes() == frozen_before
+    assert (root / "Alias" / "chat.md").read_bytes() == frozen_before
+
+
+def test_retire_backlink_alias_to_metadata_pending_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, RETIRE_LINKING_PATH, RETIRE_LINKING)
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    # A pending audit record whose text carries a resolving wikilink,
+    # reached through a Markdown alias outside Metadata/.
+    pending_rel = "Metadata/pending/frozen-fixture.json"
+    _write(
+        root,
+        pending_rel,
+        json.dumps(
+            {"id": "frozen-fixture", "note": "see [[Archive/old-note]]", "status": "pending"}
+        )
+        + "\n",
+    )
+    frozen_before = (root / pending_rel).read_bytes()
+    (root / "Alias").mkdir()
+    (root / "Alias" / "audit.md").symlink_to(root / pending_rel)
+
+    _submit_retire_pending(root, open_vault, "op-ret-meta-alias", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-meta-alias", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    assert (root / RETIRE_LINKING_PATH).read_text(encoding="utf-8") == RETIRE_LINKING_REWRITTEN
+    assert (root / pending_rel).read_bytes() == frozen_before
+
+
+def test_retire_backlink_hardlink_to_frozen_chat_not_rewritten(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, RETIRE_TARGET, RETIRE_NOTE)
+    _write(root, "Evidence/acme/old-note.md", "# Other old note\n")
+    _write(root, "Sources/Reference/old-note.md", RETIRE_NOTE)
+    _write(root, CHAT_PATH, CHAT + "\nLater chat mentions [[Archive/old-note]].\n")
+    frozen_before = (root / CHAT_PATH).read_bytes()
+    # A hardlink shares the frozen file's inode under a writable name:
+    # path checks alone see an ordinary eligible linking file.
+    (root / "Alias").mkdir()
+    (root / "Alias" / "chat-hard.md").hardlink_to(root / CHAT_PATH)
+
+    _submit_retire_pending(root, open_vault, "op-ret-hardlink", [RETIRE_TARGET])
+    result, code = approve(open_vault, "op-ret-hardlink", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / RETIRE_TARGET).exists()
+    assert (root / CHAT_PATH).read_bytes() == frozen_before
+    assert (root / "Alias" / "chat-hard.md").read_bytes() == frozen_before
