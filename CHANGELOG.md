@@ -109,6 +109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.4.3] - 2026-12-17
+
+Approving an idea's retirement now deletes the idea note and rewrites incoming wikilinks (NOT-1148)
+
+- acae006 NOT-1148: Delete the idea note and rewrite incoming wikilinks when its owner approves retirement (#61)
+- 1c065d7 Bind explicit triage supersession to a verified applied replacement (#60)
+
 ## [0.4.2] - 2026-12-16
 
 One plain owner approval now covers every proposal ID in a saved ask (NOT-1127), and newer triage proposals supersede older pending duplicates for the same file (NOT-1128)
