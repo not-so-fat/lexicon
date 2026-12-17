@@ -608,6 +608,11 @@ LINKING_REWRITTEN = (
     "Unrelated [[log]] stays.\n"
     "`[[seed]]` in code stays.\n"
 )
+UNTOUCHED_PATH = "Sources/Ideas/acme/other.md"
+UNTOUCHED = (
+    "---\narea: acme\ncreated: 2026-11-07\nstatus: planted\ntitle: Other hunch\n---\n"
+    "\n# Other hunch\n\nThe other widget may carry half the quarter.\n"
+)
 
 
 def _idea_status_op(vault: Vault, op_id: str, status: str) -> dict:
@@ -645,6 +650,8 @@ def test_approve_retired_idea_deletes_rewrites_links_and_skips_frozen(open_vault
     root = open_vault.root
     _build_vault(root)
     _write(root, LINKING_PATH, LINKING)
+    _write(root, UNTOUCHED_PATH, UNTOUCHED)
+    untouched_before = (root / UNTOUCHED_PATH).read_bytes()
     _write(
         root,
         CHAT_PATH,
@@ -668,6 +675,8 @@ def test_approve_retired_idea_deletes_rewrites_links_and_skips_frozen(open_vault
     assert LINKING_PATH in result["applied_paths"]
     assert not (root / IDEA_TARGET).exists()
     assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    # A separate idea with another status stays byte-for-byte unchanged.
+    assert (root / UNTOUCHED_PATH).read_bytes() == untouched_before
     # Frozen audit trail: chat transcripts and pending JSON keep their
     # embedded references byte for byte.
     assert (root / CHAT_PATH).read_bytes() == chat_before
@@ -683,6 +692,25 @@ def test_approve_retired_idea_deletes_rewrites_links_and_skips_frozen(open_vault
     assert record["result"]["result_revision"] is None
     assert "+status: retired" in record["proposed_diff"]
     assert _unresolved_links(root) - before == set()
+
+
+def test_approve_retired_idea_leaves_sibling_idea_with_other_status_untouched(
+    open_vault: Vault,
+):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    _write(root, UNTOUCHED_PATH, UNTOUCHED)
+    untouched_before = (root / UNTOUCHED_PATH).read_bytes()
+    _submit_retired_pending(root, open_vault)
+
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    assert (root / UNTOUCHED_PATH).read_bytes() == untouched_before
+    assert "\nstatus: planted\n" in (root / UNTOUCHED_PATH).read_text(encoding="utf-8")
 
 
 def test_approve_retired_idea_single_git_commit(open_vault: Vault, monkeypatch):
