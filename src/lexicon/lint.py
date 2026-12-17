@@ -22,7 +22,10 @@ Plus, on every linted note: ``unresolved_link`` (a ``[[wikilink]]`` or
 relative Markdown link that resolves to no file) and, on area synthesis
 files, ``no_evidence_link`` (nothing linked under ``Evidence/`` or
 ``Sources/``). Content under retired top-level roots reports
-``legacy_path``.
+``legacy_path``. ``unresolved_link`` is the one check skipped under
+``Sources/Chats/``: chat transcripts are frozen and stay byte-identical,
+so their links are never rewritten and never warn; every other check
+still applies there.
 
 Caps come from ``[lint]`` in ``.lexicon.toml`` only. ``README.md``,
 ``index.md`` and dotfiles are skipped, and ``Metadata/`` is never linted.
@@ -405,6 +408,22 @@ def _iter_vault_files(root: Path):
                 stack.append(entry)
             elif entry.is_file():
                 yield entry.relative_to(root).as_posix()
+
+
+# Public names for link resolution outside this module (triage retirement
+# rewriting in ``lexicon.triage.apply``); the underscore names above are
+# the implementation lint itself uses.
+LinkIndex = _LinkIndex
+"""Vault file lookup for link resolution (Obsidian rules)."""
+
+iter_vault_files = _iter_vault_files
+"""Yield vault-relative posix paths of every live file (dotfiles/dirs skipped)."""
+
+wikilink_target = _wikilink_target
+"""Normalize a ``[[...]]`` body: drop ``|alias`` and ``#heading``."""
+
+unfenced_indexed = _unfenced_indexed
+"""``(lineno, line)`` pairs with fenced code blocks dropped."""
 
 
 def _iter_md_files(root: Path, base: Path) -> list[str]:
@@ -830,7 +849,7 @@ def _lint_content(vault: Vault, rel: str, text: str, index: _LinkIndex) -> list[
             else index.resolve_relative(rel, target)
         )
         resolved.extend(found)
-        if not found:
+        if not found and not rel.startswith("Sources/Chats/"):
             issues.append(
                 _issue(
                     "warning",

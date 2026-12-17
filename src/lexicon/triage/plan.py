@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from lexicon import lint as lint_mod
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
-from lexicon.triage.apply import compute_proposal, proposed_diff
+from lexicon.triage.apply import compute_proposal, is_retirement, proposed_diff
 from lexicon.triage.records import payload_matches
 from lexicon.vault import Vault
 
@@ -491,7 +491,11 @@ def _evaluate_one(
 
     dep_statuses = {dep: by_id[dep].status for dep in assessed.prerequisites}
     if all(status == "applied" for status in dep_statuses.values()):
-        if policy_mod.policy_for(vault.config, str(assessed.change_type)) == policy_mod.AUTO_APPROVE:
+        if (
+            policy_mod.policy_for(vault.config, str(assessed.change_type))
+            == policy_mod.AUTO_APPROVE
+            and not is_retirement(assessed.change_type, assessed.payload)
+        ):
             assessed.status = "applied"
             result_revision = state.stage(target, proposed)
             assessed.result = {"applied_paths": [target], "result_revision": result_revision}

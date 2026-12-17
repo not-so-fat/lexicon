@@ -465,6 +465,31 @@ def test_unresolved_markdown_link_is_a_warning(open_vault: Vault):
     assert len(found) == 1 and found[0]["level"] == "warning"
 
 
+def test_chat_transcripts_skip_unresolved_link(vault: Path, open_vault: Vault):
+    chat = (
+        "---\narea: acme\ncreated: 2026-07-01\ntitle: Chat\n---\n"
+        "\n# Chat\n\nSee [[Nope]].\n"
+    )
+    assert (
+        _by_code(lint_text(open_vault, "Sources/Chats/openai/chat1.md", chat), "unresolved_link")
+        == []
+    )
+    note = "---\narea: acme\nsynthesized: 2026-07-20\n---\n# Acme\n\nSee [[Nope]].\n"
+    found = _by_code(lint_text(open_vault, "Synthesis/acme.md", note), "unresolved_link")
+    assert len(found) == 1 and found[0]["level"] == "warning"
+    # Every other check still applies to chat files.
+    bare = "# Chat\n\nSee [[Nope]].\n"
+    issues = lint_text(open_vault, "Sources/Chats/openai/chat1.md", bare)
+    assert _by_code(issues, "missing_frontmatter")
+    assert _by_code(issues, "unresolved_link") == []
+
+    _write(vault, "Sources/Chats/openai/chat1.md", chat)
+    _write(vault, "Synthesis/acme.md", note)
+    report = lint_paths(open_vault)
+    found = _by_code([*report["errors"], *report["warnings"]], "unresolved_link")
+    assert {i["path"] for i in found} == {"Synthesis/acme.md"}
+
+
 def test_link_resolution_forms(vault: Path, open_vault: Vault):
     _write(vault, "Evidence/acme/log.md", EVIDENCE_LOG)
     _write(vault, "Sources/Meetings/acme/Kickoff.md", KICKOFF)

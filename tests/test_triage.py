@@ -18,6 +18,7 @@ import pytest
 
 from lexicon.cli import main
 from lexicon.errors import LexiconError
+from lexicon.lint import lint_paths
 from lexicon.triage import (
     apply_record,
     approve,
@@ -585,6 +586,419 @@ def test_idea_status_sets_frontmatter(open_vault: Vault):
     updated = (root / target).read_text(encoding="utf-8")
     assert "\nstatus: planted\n" in updated
     assert "title: Widget hunch" in updated
+
+
+# ------------------------------------------- retired ideas (NOT-1148) ---
+
+IDEA_TARGET = "Sources/Ideas/acme/seed.md"
+LINKING_PATH = "Sources/Ideas/acme/related.md"
+LINKING = (
+    "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+    "\n# Related hunch\n\n"
+    "Path [[Sources/Ideas/acme/seed]] and bare [[seed]] and alias "
+    "[[seed|the widget hunch]] and headed [[seed#Why it matters|alias]].\n"
+    "Unrelated [[log]] stays.\n"
+    "`[[seed]]` in code stays.\n"
+)
+LINKING_REWRITTEN = (
+    "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+    "\n# Related hunch\n\n"
+    "Path Widget hunch and bare Widget hunch and alias "
+    "Widget hunch and headed Widget hunch.\n"
+    "Unrelated [[log]] stays.\n"
+    "`[[seed]]` in code stays.\n"
+)
+UNTOUCHED_PATH = "Sources/Ideas/acme/other.md"
+UNTOUCHED = (
+    "---\narea: acme\ncreated: 2026-11-07\nstatus: planted\ntitle: Other hunch\n---\n"
+    "\n# Other hunch\n\nThe other widget may carry half the quarter.\n"
+)
+
+
+def _idea_status_op(vault: Vault, op_id: str, status: str) -> dict:
+    return {
+        "id": op_id,
+        "type": "idea_status",
+        "summary": f"set the seed idea {status}",
+        "sources": [CHAT_PATH],
+        "target": IDEA_TARGET,
+        "expected_revision": vault.revision(IDEA_TARGET),
+        "status": status,
+    }
+
+
+def _submit_retired_pending(root: Path, vault: Vault, op_id: str = "op-retire-1") -> None:
+    result, code = submit_plan(
+        vault, _plan(vault, [_idea_status_op(vault, op_id, "retired")]), now=NOW
+    )
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == [op_id]
+    # Submission alone never deletes: the target is untouched while pending.
+    assert "\nstatus: seed\n" in (root / IDEA_TARGET).read_text(encoding="utf-8")
+
+
+def _unresolved_links(root: Path) -> set[tuple]:
+    report = lint_paths(Vault(root))
+    return {
+        (issue["path"], issue["line"], issue["code"], issue["message"])
+        for issue in report["errors"] + report["warnings"]
+        if issue["code"] == "unresolved_link"
+    }
+
+
+def test_approve_retired_idea_deletes_rewrites_links_and_skips_frozen(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    _write(root, UNTOUCHED_PATH, UNTOUCHED)
+    untouched_before = (root / UNTOUCHED_PATH).read_bytes()
+    _write(
+        root,
+        CHAT_PATH,
+        CHAT + "\nLater chat mentions [[seed]] and [[Sources/Ideas/acme/seed|alias]].\n",
+    )
+    chat_before = (root / CHAT_PATH).read_bytes()
+    _submit_retired_pending(root, open_vault)
+    _write(
+        root,
+        "Metadata/pending/op-other-1.json",
+        '{"id": "op-other-1", "status": "pending", "note": "[[seed]]"}\n',
+    )
+    other_before = (root / "Metadata/pending/op-other-1.json").read_bytes()
+    before = _unresolved_links(root)
+
+    result, code = approve(open_vault, "op-retire-1", "owner", note="retired", now=NOW)
+
+    assert code == 0
+    assert result["ok"] is True
+    assert result["applied_paths"][0] == IDEA_TARGET
+    assert LINKING_PATH in result["applied_paths"]
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    # A separate idea with another status stays byte-for-byte unchanged.
+    assert (root / UNTOUCHED_PATH).read_bytes() == untouched_before
+    # Frozen audit trail: chat transcripts and pending JSON keep their
+    # embedded references byte for byte.
+    assert (root / CHAT_PATH).read_bytes() == chat_before
+    assert (root / "Metadata/pending/op-other-1.json").read_bytes() == other_before
+    # The proposal itself stays in Metadata/pending as the audit trail,
+    # with its original payload and the normal applied decision.
+    record = _record(root, "op-retire-1")
+    assert record["id"] == "op-retire-1"
+    assert record["payload"] == {"status": "retired"}
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+    assert record["result"]["applied_paths"][0] == IDEA_TARGET
+    assert record["result"]["result_revision"] is None
+    assert "+status: retired" in record["proposed_diff"]
+    assert _unresolved_links(root) - before == set()
+
+
+def test_approve_retired_idea_leaves_sibling_idea_with_other_status_untouched(
+    open_vault: Vault,
+):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    _write(root, UNTOUCHED_PATH, UNTOUCHED)
+    untouched_before = (root / UNTOUCHED_PATH).read_bytes()
+    _submit_retired_pending(root, open_vault)
+
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    assert (root / UNTOUCHED_PATH).read_bytes() == untouched_before
+    assert "\nstatus: planted\n" in (root / UNTOUCHED_PATH).read_text(encoding="utf-8")
+
+
+def test_approve_retired_idea_single_git_commit(open_vault: Vault, monkeypatch):
+    git = shutil.which("git")
+    if git is None:  # pragma: no cover - CI always has git
+        pytest.skip("git is not installed")
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    subprocess.run([git, "init", "-q"], cwd=root, check=True)
+    subprocess.run([git, "add", "-A"], cwd=root, check=True)
+    subprocess.run(
+        [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "baseline"],
+        cwd=root,
+        check=True,
+    )
+
+    from lexicon import sync as sync_hooks
+
+    def committing_post_write(vault, changed, message):
+        status = subprocess.run(
+            [git, "status", "--porcelain"], cwd=root, check=True, text=True, capture_output=True
+        ).stdout.strip()
+        if not status:
+            return {"status": "skipped", "reason": "no_changes"}
+        subprocess.run([git, "add", "-A"], cwd=root, check=True)
+        subprocess.run(
+            [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message],
+            cwd=root,
+            check=True,
+        )
+        return {"status": "committed", "message": message}
+
+    monkeypatch.setattr(sync_hooks, "post_write", committing_post_write)
+
+    def _count() -> int:
+        return int(
+            subprocess.run(
+                [git, "rev-list", "--count", "HEAD"],
+                cwd=root,
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+        )
+
+    _submit_retired_pending(root, open_vault)
+    before_count = _count()
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert _count() == before_count + 1
+    diff = subprocess.run(
+        [git, "diff", "--name-status", "HEAD^", "HEAD"],
+        cwd=root,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.splitlines()
+    assert f"D\t{IDEA_TARGET}" in diff
+    assert f"M\t{record_rel('op-retire-1')}" in diff
+    assert f"M\t{LINKING_PATH}" in diff
+    committed = json.loads(
+        subprocess.run(
+            [git, "show", f"HEAD:{record_rel('op-retire-1')}"],
+            cwd=root,
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout
+    )
+    assert committed["id"] == "op-retire-1"
+    assert committed["payload"] == {"status": "retired"}
+    assert committed["status"] == "applied"
+    assert committed["decision"]["decision"] == "approved"
+
+
+def test_approve_retired_idea_ambiguous_bare_link_stays(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    # A second file with the same basename makes bare [[seed]] ambiguous;
+    # lint semantics resolve it to nothing, so it must not be rewritten.
+    _write(root, "Evidence/acme/seed.md", "# Other seed\n")
+    _write(
+        root,
+        LINKING_PATH,
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "Path [[Sources/Ideas/acme/seed]] rewrites, bare [[seed]] stays, "
+        "alias [[seed|alias]] stays.\n",
+    )
+    _submit_retired_pending(root, open_vault)
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+    assert code == 0
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / "Evidence/acme/seed.md").read_text(encoding="utf-8") == "# Other seed\n"
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == (
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "Path Widget hunch rewrites, bare [[seed]] stays, alias [[seed|alias]] stays.\n"
+    )
+
+
+def test_approve_retired_idea_title_falls_back_to_heading(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(
+        root,
+        IDEA_TARGET,
+        "---\narea: acme\ncreated: 2026-11-05\nstatus: seed\n---\n"
+        "\n# Heading-only hunch\n\nBody.\n",
+    )
+    _write(
+        root,
+        LINKING_PATH,
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\nSee [[seed]].\n",
+    )
+    vault = Vault(root)
+    _submit_retired_pending(root, vault)
+    result, code = approve(vault, "op-retire-1", "owner", now=NOW)
+    assert code == 0
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8").endswith("See Heading-only hunch.\n")
+
+
+def test_approve_retired_idea_rewrites_link_after_commented_fence(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    # Lint masks HTML comments before fence and inline-code detection, so a
+    # fence marker (or backtick) inside a comment is inert: the link below
+    # the commented fence is live and must be rewritten, while the link in
+    # inline code after a commented backtick stays inert.
+    _write(
+        root,
+        LINKING_PATH,
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "`<!-- ` --> [[seed]] in code after a commented backtick stays.`\n"
+        "<!--\n```\n-->\n"
+        "See [[seed]].\n"
+        "<!-- [[seed]] in a comment stays. -->\n"
+        "```\n[[seed]] in a fence stays.\n```\n",
+    )
+    _submit_retired_pending(root, open_vault)
+    before = _unresolved_links(root)
+
+    result, code = approve(open_vault, "op-retire-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert LINKING_PATH in result["applied_paths"]
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == (
+        "---\narea: acme\ncreated: 2026-11-06\nstatus: seed\ntitle: Related hunch\n---\n"
+        "\n# Related hunch\n\n"
+        "`<!-- ` --> [[seed]] in code after a commented backtick stays.`\n"
+        "<!--\n```\n-->\n"
+        "See Widget hunch.\n"
+        "<!-- [[seed]] in a comment stays. -->\n"
+        "```\n[[seed]] in a fence stays.\n```\n"
+    )
+    assert _unresolved_links(root) - before == set()
+
+
+def test_approve_nonretired_idea_status_still_edits_frontmatter(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    linking_before = (root / LINKING_PATH).read_bytes()
+    op = _idea_status_op(open_vault, "op-plant-1", "planted")
+    result, code = submit_plan(open_vault, _plan(open_vault, [op]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-plant-1"]
+
+    result, code = approve(open_vault, "op-plant-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"] == [IDEA_TARGET]
+    updated = (root / IDEA_TARGET).read_text(encoding="utf-8")
+    assert "\nstatus: planted\n" in updated
+    assert "title: Widget hunch" in updated
+    assert (root / LINKING_PATH).read_bytes() == linking_before
+    record = _record(root, "op-plant-1")
+    assert record["payload"] == {"status": "planted"}
+    assert record["status"] == "applied"
+    assert record["result"]["result_revision"] is not None
+
+
+def test_reject_retired_idea_deletes_nothing(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    linking_before = (root / LINKING_PATH).read_bytes()
+    _submit_retired_pending(root, open_vault)
+
+    result, code = reject(open_vault, "op-retire-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert (root / IDEA_TARGET).read_text(encoding="utf-8") == IDEA_SEED
+    assert (root / LINKING_PATH).read_bytes() == linking_before
+    record = _record(root, "op-retire-1")
+    assert record["status"] == "rejected"
+    assert record["payload"] == {"status": "retired"}
+
+
+def test_waiting_retirement_released_under_auto_approve_waits_for_own_approval(
+    open_vault: Vault, monkeypatch
+):
+    git = shutil.which("git")
+    if git is None:  # pragma: no cover - CI always has git
+        pytest.skip("git is not installed")
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    vault = _set_policy(root, {"idea_status": "auto_approve"})
+    subprocess.run([git, "init", "-q"], cwd=root, check=True)
+    subprocess.run([git, "add", "-A"], cwd=root, check=True)
+    subprocess.run(
+        [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "baseline"],
+        cwd=root,
+        check=True,
+    )
+
+    from lexicon import sync as sync_hooks
+
+    def committing_post_write(vault, changed, message):
+        status = subprocess.run(
+            [git, "status", "--porcelain"], cwd=root, check=True, text=True, capture_output=True
+        ).stdout.strip()
+        if not status:
+            return {"status": "skipped", "reason": "no_changes"}
+        subprocess.run([git, "add", "-A"], cwd=root, check=True)
+        subprocess.run(
+            [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message],
+            cwd=root,
+            check=True,
+        )
+        return {"status": "committed", "message": message}
+
+    monkeypatch.setattr(sync_hooks, "post_write", committing_post_write)
+
+    def _count() -> int:
+        return int(
+            subprocess.run(
+                [git, "rev-list", "--count", "HEAD"],
+                cwd=root,
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+        )
+
+    prereq = _synthesis_op(vault)
+    retire = _idea_status_op(vault, "op-retire-1", "retired")
+    retire["depends_on"] = ["op-syn-1"]
+    result, code = submit_plan(vault, _plan(vault, [prereq, retire]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-syn-1"]
+    assert [entry["id"] for entry in result["waiting"]] == ["op-retire-1"]
+    before_links = _unresolved_links(root)
+
+    # Approving the prerequisite releases the retirement under auto_approve,
+    # but release alone never deletes: it waits for its own owner approval.
+    result, code = approve(vault, "op-syn-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert "op-retire-1" in result["released"]
+    assert _record(root, "op-retire-1")["status"] == "pending"
+    assert (root / IDEA_TARGET).exists()
+
+    before_count = _count()
+    result, code = approve(vault, "op-retire-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert _count() == before_count + 1
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    record = _record(root, "op-retire-1")
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+    assert record["payload"] == {"status": "retired"}
+    diff = subprocess.run(
+        [git, "diff", "--name-status", "HEAD^", "HEAD"],
+        cwd=root,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.splitlines()
+    assert f"D\t{IDEA_TARGET}" in diff
+    assert f"M\t{record_rel('op-retire-1')}" in diff
+    assert _unresolved_links(root) - before_links == set()
 
 
 def test_unknown_dependency_and_cycle_are_invalid(open_vault: Vault):
