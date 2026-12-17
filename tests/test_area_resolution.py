@@ -131,12 +131,18 @@ def test_lint_area_filter_includes_hinted_chat(vault: Path, capsys):
         vault, "--kind", "chat", "--origin", "claude-code", "--area", "acme",
         "--input", str(FIXTURES / "claude.jsonl"), capsys=capsys,
     )
-    (vault / result["path"]).write_text(
-        (vault / result["path"]).read_text(encoding="utf-8") + "\n[[missing-note]]\n",
-        encoding="utf-8",
+    # Unresolved links never warn under Sources/Chats/, so drop the chat's
+    # date line instead: the missing_date error proves the area sweep
+    # linted the hinted chat file.
+    text = (vault / result["path"]).read_text(encoding="utf-8")
+    text = "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if not line.startswith(("created:", "date:", "published:"))
     )
+    (vault / result["path"]).write_text(text, encoding="utf-8")
     report = lint_paths(Vault(vault), area="acme")
-    assert result["path"] in {issue["path"] for issue in report["warnings"]}
+    assert result["path"] in {issue["path"] for issue in report["errors"]}
 
     other = lint_paths(Vault(vault), area="other")
-    assert result["path"] not in {issue["path"] for issue in other["warnings"]}
+    assert result["path"] not in {issue["path"] for issue in other["errors"]}

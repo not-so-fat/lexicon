@@ -637,7 +637,7 @@ def _unresolved_links(root: Path) -> set[tuple]:
     return {
         (issue["path"], issue["line"], issue["code"], issue["message"])
         for issue in report["errors"] + report["warnings"]
-        if issue["code"] == "unresolved_link" and not issue["path"].startswith("Sources/Chats/")
+        if issue["code"] == "unresolved_link"
     }
 
 
@@ -847,6 +847,92 @@ def test_reject_retired_idea_deletes_nothing(open_vault: Vault):
     record = _record(root, "op-retire-1")
     assert record["status"] == "rejected"
     assert record["payload"] == {"status": "retired"}
+
+
+def test_waiting_retirement_released_under_auto_approve_waits_for_own_approval(
+    open_vault: Vault, monkeypatch
+):
+    git = shutil.which("git")
+    if git is None:  # pragma: no cover - CI always has git
+        pytest.skip("git is not installed")
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, LINKING_PATH, LINKING)
+    vault = _set_policy(root, {"idea_status": "auto_approve"})
+    subprocess.run([git, "init", "-q"], cwd=root, check=True)
+    subprocess.run([git, "add", "-A"], cwd=root, check=True)
+    subprocess.run(
+        [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "baseline"],
+        cwd=root,
+        check=True,
+    )
+
+    from lexicon import sync as sync_hooks
+
+    def committing_post_write(vault, changed, message):
+        status = subprocess.run(
+            [git, "status", "--porcelain"], cwd=root, check=True, text=True, capture_output=True
+        ).stdout.strip()
+        if not status:
+            return {"status": "skipped", "reason": "no_changes"}
+        subprocess.run([git, "add", "-A"], cwd=root, check=True)
+        subprocess.run(
+            [git, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", message],
+            cwd=root,
+            check=True,
+        )
+        return {"status": "committed", "message": message}
+
+    monkeypatch.setattr(sync_hooks, "post_write", committing_post_write)
+
+    def _count() -> int:
+        return int(
+            subprocess.run(
+                [git, "rev-list", "--count", "HEAD"],
+                cwd=root,
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+        )
+
+    prereq = _synthesis_op(vault)
+    retire = _idea_status_op(vault, "op-retire-1", "retired")
+    retire["depends_on"] = ["op-syn-1"]
+    result, code = submit_plan(vault, _plan(vault, [prereq, retire]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-syn-1"]
+    assert [entry["id"] for entry in result["waiting"]] == ["op-retire-1"]
+    before_links = _unresolved_links(root)
+
+    # Approving the prerequisite releases the retirement under auto_approve,
+    # but release alone never deletes: it waits for its own owner approval.
+    result, code = approve(vault, "op-syn-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert "op-retire-1" in result["released"]
+    assert _record(root, "op-retire-1")["status"] == "pending"
+    assert (root / IDEA_TARGET).exists()
+
+    before_count = _count()
+    result, code = approve(vault, "op-retire-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert _count() == before_count + 1
+    assert not (root / IDEA_TARGET).exists()
+    assert (root / LINKING_PATH).read_text(encoding="utf-8") == LINKING_REWRITTEN
+    record = _record(root, "op-retire-1")
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+    assert record["payload"] == {"status": "retired"}
+    diff = subprocess.run(
+        [git, "diff", "--name-status", "HEAD^", "HEAD"],
+        cwd=root,
+        check=True,
+        text=True,
+        capture_output=True,
+    ).stdout.splitlines()
+    assert f"D\t{IDEA_TARGET}" in diff
+    assert f"M\t{record_rel('op-retire-1')}" in diff
+    assert _unresolved_links(root) - before_links == set()
 
 
 def test_unknown_dependency_and_cycle_are_invalid(open_vault: Vault):
