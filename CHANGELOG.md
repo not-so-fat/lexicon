@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.5.0] - 2026-12-17
+
+Agents retire their own fresh, unreviewed notes without an owner approval, and lexicon triage withdraw cleans up stale pending records (NOT-1169)
+
+- 167a7c4 NOT-1169: Auto-apply note_retire when an agent retires its own fresh, unreviewed capture (#65)
+
 ## [0.4.4] - 2026-12-17
 
 Retire Markdown notes anywhere in the vault with one owner approval per batch (NOT-1153)
