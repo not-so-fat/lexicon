@@ -26,7 +26,7 @@ concurrency:
 jobs:
   tests:
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 15
     strategy:
       matrix:
@@ -48,7 +48,7 @@ jobs:
 
   build:
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 15
     steps:
       # Cheap scope step: on docs-only PRs every later step is skipped and the
@@ -95,7 +95,7 @@ jobs:
 
   qmd:
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 20
     steps:
       # Cheap scope step: on docs-only PRs every later step is skipped and the

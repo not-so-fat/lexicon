@@ -27,7 +27,8 @@ jobs:
     name: fresh install (${{ matrix.os }})
     # Draft PRs skip; ready_for_review starts the run.
     if: github.event.pull_request.draft != true
-    runs-on: ${{ matrix.os }}
+    # The ubuntu-latest matrix value only names the check; Linux runs on Ubicloud.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubicloud-standard-2' || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
