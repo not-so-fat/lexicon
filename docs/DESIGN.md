@@ -32,6 +32,7 @@ The `lexicon` engine owns path resolution, validation, reads, writes, and tier r
 | `lexicon capture --kind <kind> --input <file-or-stdin>` | `lexicon_capture` | Validate and store a source record. Return its path and whether it was newly captured. |
 | `lexicon lint [<path>]` | `lexicon_lint` | Report schema, provenance, and link issues for a note or vault. |
 | `lexicon sync` | `lexicon_sync` | Commit vault changes, pull with rebase, and push. Report sync status and conflicts. |
+| `lexicon lock [--timeout <seconds>] -- <command> [<arg> ...]` | — | Run one command while holding the vault write lock; exit with the command's exit code. |
 | `lexicon index` | `lexicon_index` | Refresh the derived search index and return its status. |
 | `lexicon triage queue [--area <area>]` / `lexicon triage submit <plan>` | `lexicon_triage_queue` / `lexicon_triage_submit` | List pending sources or submit a structured plan for policy evaluation. |
 | `lexicon triage pending` | `lexicon_triage_pending` | List approval items with proposed diffs and source links. |
@@ -53,6 +54,12 @@ Lexicon runs Git as the vault's only sync path. `lexicon sync` stages and commit
 Run `lexicon sync` on every machine with a systemd user timer on Linux, including VPS hosts, or launchd on macOS. Set the interval with `sync.interval_minutes` in `.lexicon.toml`. The default is 3 minutes. The timer runs whether or not Obsidian is open. Human edits can wait up to one timer interval for the next sync attempt.
 
 Engine writes, including captures, triage applies, and approvals, commit immediately and then sync. Serialize engine writes and sync operations per vault so a timer run and an engine-triggered sync cannot overlap.
+
+A tool outside the engine that writes or commits in the vault joins the same serialization with `lexicon lock`: it waits for the vault write lock (`--timeout`, default 60 seconds), runs one command with the lock held, and releases it when the command exits, so the command never lands between an engine write's commit and its `git pull --rebase`. The exit code is the command's own; a lock timeout exits 2 with `lock_timeout` and does not start the command. SIGTERM is forwarded to the command and the lock is held until it exits. The command must not run Lexicon writes on the same vault, which would wait on the lock it holds.
+
+```bash
+lexicon lock --timeout 900 -- git commit --only -m "brief" Sources/Ideas/leaders/brief.md
+```
 
 Obsidian is an optional viewer and editor. Disable the Obsidian Git plugin's automatic commit, push, and pull, or remove the plugin, so Lexicon controls Git operations. Keep Obsidian Sync and other folder sync services disabled for the same vault. Git-ignore per-device `.obsidian/` state such as `workspace.json`, `workspace-mobile.json`, and plugin caches. Keep shared Obsidian configuration tracked.
 
