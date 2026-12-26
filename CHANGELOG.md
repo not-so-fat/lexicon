@@ -109,6 +109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.5.1] - 2026-12-26
+
+Add `lexicon lock` so tools outside the engine (agent-box's morning brief) can run a command under the vault write lock instead of copying its lock file path
+
+- e63df69 Add `lexicon lock`: run a command under the vault write lock (#69)
+- 26cadd3 NOT-1190: Audit lexicon CI time and coverage (#67)
+
 ## [0.5.0] - 2026-12-17
 
 Agents retire their own fresh, unreviewed notes without an owner approval, and lexicon triage withdraw cleans up stale pending records (NOT-1169)
