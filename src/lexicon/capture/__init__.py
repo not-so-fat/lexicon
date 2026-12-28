@@ -8,6 +8,12 @@ from datetime import datetime, timezone, tzinfo
 
 from lexicon.capture import formats, meeting_archive
 from lexicon.capture.areas import validate_area
+from lexicon.capture.meeting_links import (
+    find_matching_meeting,
+    is_transcript_derived_meeting,
+    require_vps_writer,
+    transcript_stems,
+)
 from lexicon.capture.fireflies_names import PACIFIC, canonical_filename, meeting_start, scan_ids
 from lexicon.capture.formats import ACCOUNT_RE, ACTOR_RE, ORIGIN_RE, resolve_actor
 from lexicon.capture.sanitize import (
@@ -147,6 +153,8 @@ def _capture_simple(
     url: str | None,
     date: str | None,
     captured_by: str | None = None,
+    transcript_path: str | None = None,
+    transcript_stable_id: str | None = None,
 ) -> dict:
     """Capture a meeting, idea, or clipping note.
 
@@ -168,6 +176,19 @@ def _capture_simple(
         raise LexiconError("invalid_origin", f"invalid origin: {origin!r}")
     else:
         final_origin = origin
+
+    # Transcript-derived meeting notes (a transcript wikilink, a HiDock
+    # signature, or a Fireflies/HiDock origin) are written only by the
+    # VPS meeting-notes runner. Refuse before any validation write or
+    # generation downstream; unrelated manual notes carry none of those
+    # markers and stay usable everywhere.
+    if kind == "meeting" and is_transcript_derived_meeting(
+        kind=kind,
+        origin=final_origin,
+        raw=raw,
+        stems=transcript_stems(vault) if "[[" in raw else None,
+    ):
+        require_vps_writer()
 
     final_title = _one_line(title) if isinstance(title, str) else ""
     if not final_title:
@@ -237,10 +258,35 @@ def _capture_simple(
     ) as session:
         existing = scan_simple_existing(vault, dir_rel, include_archive=kind == "meeting")
         hit = None
-        for item in existing:
-            if item["content_sha256"] == content_sha256:
-                hit = item
-                break
+        if kind == "meeting" and transcript_path:
+            # Recheck under the write lock: a note for this transcript in
+            # any area/archive (linked with or without .md, by unique
+            # basename, or by HiDock signature) wins byte-for-byte, even
+            # when regenerated content differs — never a second file.
+            link_origin = final_origin
+            if link_origin is None:
+                lowered = transcript_path.lower()
+                for folder, name in (
+                    ("fireflies", "transcripts/fireflies/"),
+                    ("hidock", "transcripts/hidock/"),
+                    ("manual", "transcripts/manual/"),
+                ):
+                    if name in lowered:
+                        link_origin = folder
+                        break
+            matched_rel = find_matching_meeting(
+                vault,
+                transcript_rel=transcript_path,
+                stable_id=transcript_stable_id,
+                origin=link_origin,
+            )
+            if matched_rel is not None:
+                hit = {"rel": matched_rel, "content_sha256": content_sha256}
+        if hit is None:
+            for item in existing:
+                if item["content_sha256"] == content_sha256:
+                    hit = item
+                    break
         rel = None
         if hit is None:
             destination = dir_rel
@@ -506,6 +552,8 @@ def capture(
     date: str | None = None,
     dedupe: str = "content",
     actor: str | None = None,
+    transcript_path: str | None = None,
+    transcript_stable_id: str | None = None,
 ) -> dict:
     """Capture an export into the vault, deduplicating by content hash.
 
@@ -517,6 +565,10 @@ def capture(
     callers.
     """
     captured_by = resolve_actor(actor)
+    if transcript_path is not None and kind != "meeting":
+        raise LexiconError(
+            "invalid_params", "transcript_path only supports --kind meeting"
+        )
     if dedupe not in ("content", "stable_id"):
         raise LexiconError("invalid_params", f"unknown dedupe mode: {dedupe!r}")
     if kind in SIMPLE_KINDS:
@@ -541,6 +593,8 @@ def capture(
             url=url,
             date=date,
             captured_by=captured_by,
+            transcript_path=transcript_path,
+            transcript_stable_id=transcript_stable_id,
         )
     if kind not in ("chat", "transcript"):
         raise LexiconError("invalid_kind", f"unknown kind: {kind}")
