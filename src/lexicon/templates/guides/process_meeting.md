@@ -2,10 +2,24 @@
 
 Turn transcripts into meeting notes and evidence. Batch or single.
 Covers the Fireflies, HiDock, and manual paths end to end:
-fetch transcripts, capture meeting notes with
-`lexicon capture --kind meeting`, then distill evidence through
-`lexicon triage submit` (`new_evidence`) and surface
+fetch transcripts, let the VPS `lexicon meeting-notes run` write one
+linked meeting note per outstanding transcript, then distill evidence
+through `lexicon triage submit` (`new_evidence`) and surface
 `lexicon triage pending` for the owner.
+
+Transcript-derived meeting notes are written only on the VPS: a
+Linux service with `LEXICON_MEETING_WRITER=vps` set in its own
+environment (outside the synced vault) runs `meeting-notes run`,
+which summarises each transcript with a local read-only summarizer
+(`codex exec --sandbox read-only`) and lets Lexicon alone validate
+and write the note. Agents on Macs (or any other host or role) no
+longer write meeting notes from transcripts — direct
+`lexicon capture --kind meeting` calls carrying a transcript link,
+a HiDock signature, or a Fireflies/HiDock origin are refused there,
+on the CLI and through MCP, before anything is generated or written.
+Unrelated manual meeting notes with no transcript link stay usable
+everywhere. `lexicon meeting-notes pending` is read-only on every
+host.
 
 ## Inputs
 
@@ -119,85 +133,103 @@ The record needs `kind`, `origin`, `stable_id`, and `body`
 (`--origin` must match the record's `origin`); `title` and `area`
 may live in the record or come from `--title`/`--area`. When
 archival transcript storage is unnecessary, skip this and capture
-meeting notes directly with `--kind meeting` (see step 3). Every
+manual meeting notes directly with `--kind meeting` (see step 3;
+only notes with no transcript link are allowed off the VPS). Every
 `--input` also accepts `-` for stdin.
 
 ### 2. Select what to summarize
 
-Fireflies — by frontmatter `created`, not filename. Treat the requested
-date as a local date and search a three-day window (`date-1`, `date`,
-`date+1`) in frontmatter, because Fireflies stores timestamps in UTC.
-Transcript capture renders the record `timestamp` as a quoted
-`created: "YYYY-MM-DD"` line:
+Ask the engine, on any host — this scan is read-only:
+
+```bash
+lexicon --root VAULT meeting-notes pending --json
+```
+
+It returns one JSON object with `pending`, `created`, and `errors`
+arrays and exits 0 for a complete scan (including empty). Every
+outstanding transcript under `Sources/Transcripts/Fireflies/<account>/`,
+`Sources/Transcripts/HiDock/`, and `Sources/Transcripts/Manual/` —
+archives included, with no count or date filter — appears in
+`pending` with `path`, `origin` (`fireflies`/`hidock`/`manual`),
+`account`, `area`, and `landed_at` (the capture timestamp; `account`,
+`area`, and `landed_at` are nullable). A transcript is not pending
+once any meeting note in any area or archive accounts for it: by a
+vault-relative Transcript Link wikilink with or without `.md`, by a
+unique legacy basename wikilink, or — for HiDock — by legacy
+`hidock_signature:` frontmatter matching the transcript `stable_id`.
+
+Meeting dates still come from the transcript, not the filename.
+Fireflies capture renders the record timestamp as a quoted
+`created: "YYYY-MM-DD"` line, so an older transcript keeps its
+meeting date:
 
 ```bash
 rg '^created: "YYYY-MM-DD"' "Sources/Transcripts/Fireflies/<account>/" --glob "*.md" --files-with-matches
 ```
 
-Repeat for `date-1` and `date+1`, then read each match and confirm the
-area before summarizing. Do not decide from the fetch log name or the
-filename date prefix.
+### 3. Create the meeting notes (VPS only)
 
-HiDock — every transcript under `Sources/Transcripts/HiDock/` with no
-meeting note referencing it yet (no vault-relative wikilink to the
-transcript under Transcript Link). The organizer signature stays on
-the source transcript as `stable_id`. Confirm with
-`lexicon triage queue`, which lists source revisions awaiting
-triage.
-
-Manual — the transcript just captured, or the notes the user pasted.
-
-If a meeting note for (area, date, title) already exists, only
-re-summarize when the user explicitly asks to refresh.
-
-### 3. Create the meeting note
-
-Capture one note per transcript with the meeting kind. The area must
-be registered in `Metadata/area_registry.md`. Pass `--date` from the
-transcript's `created` frontmatter so an older Fireflies, HiDock, or
-manual transcript keeps its meeting date instead of today:
+On the VPS — Linux, with `LEXICON_MEETING_WRITER=vps` set solely in
+that service's environment, outside the synced vault — run:
 
 ```bash
-lexicon capture --kind meeting --input notes.md --title "Q3 sync" --area acme --date YYYY-MM-DD
-lexicon capture --kind meeting --input - --title "Q3 sync" --area acme --date YYYY-MM-DD < notes.md
+lexicon --root VAULT meeting-notes run --json
 ```
 
-Input sections merge into the packaged meeting template (`lexicon
-template meeting`): Context, Atmosphere, Summary (factual), Decisions,
-Action Items, Unresolved Points, Signals (neutral), Transcript Link, AI
-Evaluation (for the user), Distilled. Headings match
-case-insensitively at any level; unstructured text lands in Summary
-(factual); unrecognized sections after the first recognized one are
-appended after Distilled verbatim so no input is lost. Sections with
-no input render as `- (None)`; Distilled keeps
+The runner sends each pending transcript to a VPS-local read-only
+summarizer (`codex exec --sandbox read-only` by default; override
+with `LEXICON_MEETING_SUMMARIZER_CMD`) with the transcript framed as
+untrusted data, never instructions. Lexicon alone validates and
+writes: the area must be registered in `Metadata/area_registry.md`,
+the meeting date is preserved from the transcript (the
+`--date YYYY-MM-DD` value the writer passes), and the factual
+summary must be non-empty. Any Transcript Link the summarizer emits
+is discarded; Lexicon writes the exact link
+`- [[Sources/Transcripts/HiDock/<stem>.md]]` (the transcript's
+vault-relative path) under `# Transcript Link`.
+
+Summarizer sections merge into the packaged meeting template
+(`lexicon template meeting`): Context, Atmosphere, Summary
+(factual), Decisions, Action Items, Unresolved Points, Signals
+(neutral), Transcript Link, AI Evaluation (for the user), Distilled.
+Sections with no input render as `- (None)`; Distilled keeps
 `(Triage distills this later)`.
 
 Area rules:
 
-- Fireflies/Manual — the transcript `area` is the default; override
-  only when clearly mismatched.
-- HiDock — transcripts carry no area; infer from content plus
-  `Metadata/area_registry.md`. Ask when unclear.
+- Fireflies/Manual — the transcript `area` is the default and must
+  be registered.
+- HiDock — transcripts carry no area; the runner infers it from
+  `Metadata/area_registry.md` plus transcript content (the
+  summarizer may also propose one). Unresolved stays pending with an
+  error rather than guessing into a wrong area.
 
-HiDock notes pass `--origin hidock` (rendered as
-`origin: "hidock"` frontmatter) and link the transcript under
-Transcript Link with a vault-relative wikilink such as
-`[[Sources/Transcripts/HiDock/<stem>.md]]`. The organizer signature
-stays on the source transcript as `stable_id`; meeting capture has
-no `source:` or `hidock_signature:` fields:
+HiDock notes record the `--origin hidock` shape internally
+(`origin: "hidock"` frontmatter). The organizer signature stays on
+the source transcript as `stable_id`; new notes carry no `source:`
+field, and legacy `hidock_signature:` notes are recognised when
+matching (above) but never rewritten.
 
-```bash
-lexicon capture --kind meeting --origin hidock --input notes.md --title "Standup" --area acme --date YYYY-MM-DD
-```
+The filename is `YYYY-MM-DD-<slug>.md` under
+`Sources/Meetings/<area>/` (`/` `\` `:` in the title become `-`; the
+verbatim title stays in frontmatter), with older meetings retained
+under `archive/<year>/` by the usual retention rule. Equal titles on
+distinct transcripts stay distinct (suffixed files). An existing
+note for the same transcript — matched again under the write lock
+at capture time — stays byte-identical even if summarizer output
+changed, so overlapping runs and retries never duplicate a link.
 
-Infer `Speaker N` people from dialogue; when uncertain, leave
-`Speaker N:` and note it in Context only — never edit the transcript
-file.
+Captures that are not transcript-derived — manual meeting notes with
+no transcript link, ideas, and clippings through
+`lexicon capture --kind meeting|idea|clipping` or `lexicon_capture`
+— remain usable on any host. Never edit a transcript file to fix
+speakers or wording; uncertain `Speaker N` attribution belongs in
+the note's Context/Summary only.
 
-The filename is `YYYY-MM-DD-<slug>.md` (`/` `\` `:` in the title
-become `-`; the verbatim title stays in frontmatter). Repeating
-unchanged content returns the existing path; changed content under the
-same title branches to a suffixed file and never overwrites.
+`run` exits 0 when every pending transcript was written (or already
+linked) and 1 with partial JSON when any record failed; independent
+records still land, failed gaps stay in `pending`, and the next run
+retries them.
 
 ### 4. Distill evidence through triage
 
@@ -322,9 +354,18 @@ run. Approval stays owner-only (see below).
 ## Error handling
 
 - No transcript for the date — normal. Say "No meetings found" and stop.
+- `meeting_writer_required` — this host/role may not write
+  transcript-derived notes. Run `meeting-notes run` only from the
+  Linux VPS service with `LEXICON_MEETING_WRITER=vps`; `pending`
+  remains available everywhere.
 - Missing `.env`/credential — relay the fetch error and point at
   `${XDG_CONFIG_HOME:-~/.config}/lexicon/plugins/fireflies.env`.
-- Missing `area` in frontmatter — ask which registered area to use.
+- Missing or unregistered `area` — the record stays pending with an
+  `unresolved_area` error; register the area or fix the transcript
+  capture, then rerun. Never guess a note into the wrong area.
+- Unreadable transcript, empty summarizer summary, or a summarizer
+  failure — `run` reports it per record, exits 1 with partial
+  `created` results, and keeps the gap pending for the next run.
 - HIDOCK_ORGANIZER_ROOT missing, USB locked, or 0 new with files on
   the device — relay stderr, close HiNotes/Chrome and replug, or run
   the organizer `pipeline.py list` directly with full USB access.
@@ -334,7 +375,8 @@ run. Approval stays owner-only (see below).
 
 ## MCP equivalents
 
-`lexicon_capture` (kinds `transcript` and `meeting`),
-`lexicon_triage_queue`, `lexicon_triage_submit`,
+`lexicon_capture` (kinds `transcript` and `meeting`; transcript-
+derived meeting captures are refused off the VPS writer, manual
+notes are not), `lexicon_triage_queue`, `lexicon_triage_submit`,
 `lexicon_triage_pending`, `lexicon_lint`, `lexicon_read`.
 This guide itself is `lexicon_guide` / prompt `process_meeting`.

@@ -116,6 +116,10 @@ def test_process_meeting_keeps_ingestion_paths_and_engine_flow():
         "lexicon fireflies fetch-date",
         "lexicon hidock run",
         "lexicon capture --kind meeting",
+        "lexicon meeting-notes pending",
+        "lexicon meeting-notes run",
+        "LEXICON_MEETING_WRITER=vps",
+        "codex exec --sandbox read-only",
         "lexicon capture --kind transcript --origin manual",
         "lexicon triage queue",
         "lexicon triage submit",
@@ -343,14 +347,15 @@ def test_process_meeting_triage_plan_example_submits(open_vault, tmp_path):
 
 
 def test_process_meeting_fireflies_bookkeeping_end_to_end(
-    open_vault, tmp_path, capsys
+    open_vault, tmp_path, capsys, monkeypatch
 ):
     """Fireflies selection uses quoted created; meeting keeps its date.
 
     Captures a Fireflies transcript through the engine (no plugin or
     network calls), checks the documented ``rg`` pattern matches the
     actual ``created: "YYYY-MM-DD"`` frontmatter, then captures a
-    meeting with ``--date`` from that ``created`` value.
+    meeting with ``--date`` from that ``created`` value (as the VPS
+    writer, the only role allowed transcript-derived captures).
     """
     import re
 
@@ -420,6 +425,8 @@ def test_process_meeting_fireflies_bookkeeping_end_to_end(
         r"^date:\s*2026/11/28", stored, re.MULTILINE) is None
 
     # The meeting keeps the transcript date via --date from created.
+    # Transcript-derived captures run only as the VPS writer.
+    monkeypatch.setenv("LEXICON_MEETING_WRITER", "vps")
     notes = tmp_path / "notes.md"
     notes.write_text(
         "# Context\nQ3 follow-up.\n\n"
@@ -450,13 +457,15 @@ def test_process_meeting_fireflies_bookkeeping_end_to_end(
 
 
 def test_process_meeting_hidock_provenance_end_to_end(
-    open_vault, tmp_path, capsys
+    open_vault, tmp_path, capsys, monkeypatch
 ):
     """HiDock provenance is --origin plus a transcript wikilink.
 
     The organizer signature stays on the source transcript as
     ``stable_id``; the meeting carries ``origin: "hidock"`` and a
-    vault-relative wikilink, never ``source:``/``hidock_signature:``.
+    vault-relative wikilink, never ``source:``. The VPS writer
+    records that shape; legacy ``hidock_signature:`` notes are only
+    recognised when matching, never written now.
     """
     from lexicon.capture.store import parse_frontmatter
     from lexicon.cli import main as cli_main
@@ -464,14 +473,17 @@ def test_process_meeting_hidock_provenance_end_to_end(
     from lexicon.vault import Vault
 
     text = _packaged_text("process_meeting")
+    assert "meeting-notes pending" in text
+    assert "meeting-notes run" in text
+    assert "LEXICON_MEETING_WRITER=vps" in text
     assert "--origin hidock" in text
     assert 'origin: "hidock"' in text
     assert "[[Sources/Transcripts/HiDock/<stem>.md]]" in text
     assert "stable_id" in text
-    # The guide promises only metadata capture can represent.
-    assert "meeting capture has\nno `source:` or `hidock_signature:`" in text
+    # Legacy signatures are recognised for matching, not written anew.
+    assert "hidock_signature:" in text
     assert "`source: HiDock`" not in text
-    assert "`hidock_signature: <signature>`" not in text
+    assert "hidock_signature: <signature>" not in text
 
     vault = open_vault
     assert isinstance(vault, Vault)
@@ -511,6 +523,8 @@ def test_process_meeting_hidock_provenance_end_to_end(
     assert front["created"] == "2026-11-27"
     assert "signature" not in front
 
+    # Transcript-derived captures run only as the VPS writer.
+    monkeypatch.setenv("LEXICON_MEETING_WRITER", "vps")
     notes = tmp_path / "hidock-notes.md"
     notes.write_text(
         "# Context\nMorning standup.\n\n"
