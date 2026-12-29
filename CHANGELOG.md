@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
 
+## [0.5.2] - 2026-12-29
+
+Lint accepts dated event sections in area history.md, so installed Lexicon recognizes area history
+
+- c59bdbc Lint dated area history events separately from synthesis summaries (#71)
+
 ## [0.5.1] - 2026-12-26
 
 Add `lexicon lock` so tools outside the engine (agent-box's morning brief) can run a command under the vault write lock instead of copying its lock file path
