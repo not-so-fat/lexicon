@@ -167,6 +167,17 @@ def test_evidence_missing_source_is_an_error(open_vault: Vault):
 # ------------------------------------------------------------- Synthesis ---
 
 
+def test_area_history_requires_dated_events_and_keeps_link_checks(open_vault: Vault):
+    rel = "Synthesis/acme/history.md"
+    event = "## 2026-12-24 · Answer — acme/item\n\n^answer-123\n"
+    text = event + "\n" * (open_vault.config.lint["synthesis_cap"] + 1)
+    assert lint_text(open_vault, rel, text) == []
+    assert _by_code(lint_text(open_vault, rel, "## Undated\n"), "disallowed_section")
+    assert _by_code(lint_text(open_vault, rel, event + "[[missing]]"), "unresolved_link")
+    for path in ("Synthesis/acme.md", "Synthesis/acme/other/history.md", "Synthesis/Direction/history.md"):
+        assert _by_code(lint_text(open_vault, path, event), "disallowed_section")
+
+
 def test_synthesis_missing_synthesized_is_an_error(open_vault: Vault):
     found = _by_code(
         lint_text(open_vault, "Synthesis/acme.md", "# Acme\n\nNo stamp.\n"),
