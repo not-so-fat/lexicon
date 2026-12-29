@@ -252,6 +252,7 @@ The submit report tells you which operations applied and which entered the appro
 | Change type | What it does | Fresh-vault policy |
 | --- | --- | --- |
 | `new_evidence` | Append dated statements to `Evidence/<area>/` | `auto_approve` |
+| `evidence_source_repair` | Add only the missing `Source:` link to existing uncited bullets in `Evidence/<area>/` | `require_approval` |
 | `synthesis_edit` | Rewrite a `Synthesis/` note | `require_approval` |
 | `idea_create` | Add a hypothesis under `Sources/Ideas/<area>/` | `auto_approve` |
 | `idea_status` | Change an idea's status | `require_approval` |
@@ -260,6 +261,25 @@ The submit report tells you which operations applied and which entered the appro
 | `objectives_edit` | Edit `Synthesis/Objectives.md` | `require_approval` |
 
 Omitted change types default to `require_approval`. Review waiting items with their diffs, then approve or reject each one as the owner:
+
+To cite an existing Evidence bullet that has no source yet, submit an `evidence_source_repair` operation instead of appending a corrected copy (which would leave the uncited original in place). Each entry in `repairs` names the exact uncited bullet line and one supplied source link; the link must resolve uniquely to one of the operation's `sources`. Submission records a pending proposal whose diff adds only ` — Source: <link>` to that line, in place; approval applies exactly that diff, preserving the claim, date, order, and bullet count. A match that is absent, duplicated, already cited, or stale at approval writes nothing, and a repair never auto-applies whatever the policy says.
+
+```json
+{
+  "id": "op-repair-1",
+  "type": "evidence_source_repair",
+  "summary": "cite the pilot decision bullet",
+  "sources": ["Sources/Chats/claude-code/<session>.md"],
+  "target": "Evidence/acme/log.md",
+  "expected_revision": "<revision from the queue>",
+  "repairs": [
+    {
+      "match": "- 2026-11-20 — decided to pilot the widget",
+      "source_link": "[[<session>]]"
+    }
+  ]
+}
+```
 
 ```bash
 lexicon triage pending

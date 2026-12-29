@@ -105,6 +105,7 @@ The owner sets a policy for each change type in `.lexicon.toml`. Omitted types d
 ```toml
 [triage.approval]
 new_evidence = "auto_approve"
+evidence_source_repair = "require_approval"
 synthesis_edit = "require_approval"
 idea_create = "auto_approve"
 idea_status = "require_approval"
@@ -123,6 +124,8 @@ interval_minutes = 3
 The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is the append-only objectives retirement log; generally `Synthesis/**/*.evidence.md` files are evidence logs). Both default to `require_approval`.
 
 An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains blocked until the owner approves that specific revision. Store pending items in the engine-managed queue described below. Dependent changes wait and independent changes can proceed.
+
+One exception edits append-only history in place: `evidence_source_repair` adds only a missing `Source:` link to existing `Evidence/<area>/` bullets. Each repair names the exact uncited bullet line and one supplied source link, which must resolve uniquely to one of the operation's declared sources. Submission records the in-place diff as a pending proposal and approval appends only that suffix — the claim, date, order, and bullet count never change, and an ambiguous, already-cited, or stale match is rejected without writing. The policy setting never auto-applies a repair; it always waits for its own owner approval, like a retirement.
 
 Caller identity is one optional actor string (`--actor` or MCP `actor`, falling back to `LEXICON_ACTOR`; explicit wins). Capture stamps it as frontmatter `captured_by` and triage submit stores it as `submitted_by` on new records; both are omitted when no actor is supplied, and `captured_by` never enters the content hash. The `[triage.self_retire]` table (`enabled` default `true`, `window_hours` default `24`) adds one narrow exception to the approval policy above: a `note_retire` auto-applies at submit time only when every target is a fresh own capture — canonical path under `Sources/`, a `captured` timestamp whose `captured_by` exactly equals the submitter, no resolving link from `Synthesis/` or `Evidence/` and no decided/applied/declined record naming it, and a capture age within `window_hours`. One failing target keeps the whole set pending with a `self_retire_ineligible: <path>: <check>` reason; an auto-applied retire uses the approval apply path with decision `policy:self_retire` and no attestation. `[triage.approval] note_retire = "auto_approve"` still never auto-applies arbitrary retirements. Agents withdraw their own records (and legacy invalid/stale records without `submitted_by`) through `lexicon triage withdraw` / `lexicon_triage_withdraw` with no attestation; withdrawal cancels dependents and never touches knowledge files.
 

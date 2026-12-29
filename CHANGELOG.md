@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `evidence_source_repair` triage operations cite existing uncited
+  Evidence bullets in place: each repair names the exact bullet line and
+  one source link resolving to a declared operation source, submission
+  shows the one-line diff as a pending proposal, and owner approval
+  appends only the missing `Source:` suffix (claim, date, order, and
+  bullet count preserved). Ambiguous, already-cited, or stale matches
+  are rejected without writing, and repairs never auto-apply (NOT-1744).
+
 - A new pending triage proposal supersedes older pending triage proposals
   for the same file, so exactly one proposal per file stays actionable;
   superseded records are retained with `superseded_by` and cannot be
