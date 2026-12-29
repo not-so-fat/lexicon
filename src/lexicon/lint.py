@@ -15,6 +15,7 @@ The tier IS the directory, so every check routes by path:
                 carry their required sections and fit the lens cap.
   Synthesis/Objectives.md — cap, WIG, required fields, area link, and every
                 ``Evidence:`` path exists.
+  Synthesis/<area>/history.md — dated event headings and link checks.
   Synthesis/**/*.evidence.md — append-only evidence logs: link checks only,
                 no area-summary or direction rules.
 
@@ -572,6 +573,22 @@ def _sections(text: str) -> list[str]:
     ]
 
 
+def _lint_history(rel: str, text: str) -> list[dict]:
+    """Append-only area history has dated events, with no summary cap or stamp."""
+    issues = []
+    for name in _sections(text):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} · .+", name):
+            issues.append(
+                _issue(
+                    "error",
+                    rel,
+                    "disallowed_section",
+                    f"section `## {name}` must follow `## YYYY-MM-DD · Event`",
+                )
+            )
+    return issues
+
+
 def _lint_synthesis_area(vault: Vault, rel: str, text: str, resolved: list[str]) -> list[dict]:
     issues: list[dict] = []
     fm = frontmatter_block(text)
@@ -833,6 +850,8 @@ def _route(rel: str) -> str:
             return "light"
         if len(parts) >= 2 and parts[-2] == "decisions":
             return "decisions"
+        if len(parts) == 3 and parts[2] == "history.md":
+            return "history"
         return "area"
     return "other"
 
@@ -865,6 +884,8 @@ def _lint_content(vault: Vault, rel: str, text: str, index: _LinkIndex) -> list[
         issues.extend(_lint_source(rel, text))
     elif route == "evidence":
         issues.extend(_lint_evidence(rel, text))
+    elif route == "history":
+        issues.extend(_lint_history(rel, text))
     elif route == "area":
         issues.extend(_lint_synthesis_area(vault, rel, text, resolved))
     elif route == "decisions":
