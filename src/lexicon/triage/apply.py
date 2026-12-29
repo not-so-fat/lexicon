@@ -270,13 +270,21 @@ def source_link_error(
 def apply_source_repairs(current: str, raw_repairs: object) -> str:
     """Return ``current`` with each repair's Source suffix appended in place.
 
-    Repairs apply sequentially against the evolving lines. A match with
-    zero hits raises ``repair_not_found`` (stale or already repaired), more
-    than one raises ``ambiguous_repair``, and a matched line that already
-    carries a ``Source:`` label raises ``already_has_source`` — in every
-    case nothing is returned and nothing is written. The matched line's
-    own text (date and claim) is kept byte-for-byte apart from trailing
-    whitespace; order and bullet count never change.
+    Repairs apply sequentially against the evolving lines. Only lines
+    lint itself recognizes as uncited Evidence bullets can match — the
+    1-based ``missing_source`` line numbers from
+    :func:`lexicon.lint.missing_source_linenos` — so a dated-looking
+    line inside YAML frontmatter or an HTML comment, which lint skips
+    and never reported, can never receive a suffix; and an inert copy
+    of a bullet does not make the one live copy ambiguous. A match with
+    no lint-recognized uncited bullet raises ``repair_not_found``
+    (stale, already repaired, or never reported by lint), more than one
+    lint-recognized match raises ``ambiguous_repair``, and a matched
+    line that already carries a ``Source:`` label raises
+    ``already_has_source`` — in every case nothing is returned and
+    nothing is written. The matched line's own text (date and claim) is
+    kept byte-for-byte apart from trailing whitespace; order and bullet
+    count never change.
     """
     repairs = normalize_repairs(raw_repairs)
     lines = current.splitlines(keepends=True)
@@ -287,16 +295,31 @@ def apply_source_repairs(current: str, raw_repairs: object) -> str:
             for index, line in enumerate(lines)
             if line.rstrip("\r\n").rstrip() == match
         ]
-        if not hits:
+        # Restrict to lines lint actually flagged missing_source. Lint
+        # skips frontmatter and HTML comments, so raw hits there are not
+        # evidence bullets at all and must not be matched or counted
+        # toward ambiguity.
+        missing = lint_mod.missing_source_linenos("".join(lines))
+        lint_hits = [index for index in hits if index + 1 in missing]
+        if not lint_hits:
+            if len(hits) == 1 and lint_mod.SOURCE_KEY_RE.search(
+                lines[hits[0]].rstrip("\r\n").rstrip()
+            ):
+                raise LexiconError(
+                    "already_has_source",
+                    f"evidence bullet already has a Source: {match}",
+                )
             raise LexiconError(
-                "repair_not_found", f"no evidence bullet matches: {match}"
+                "repair_not_found",
+                f"no uncited evidence bullet recognized by lint matches: {match}",
             )
-        if len(hits) > 1:
+        if len(lint_hits) > 1:
             raise LexiconError(
                 "ambiguous_repair",
-                f"evidence bullet matches {len(hits)} lines, refusing to guess: {match}",
+                f"evidence bullet matches {len(lint_hits)} uncited evidence bullets, "
+                f"refusing to guess: {match}",
             )
-        index = hits[0]
+        index = lint_hits[0]
         ending = "\r\n" if lines[index].endswith("\r\n") else ("\n" if lines[index].endswith("\n") else "")
         content = lines[index].rstrip("\r\n").rstrip()
         if lint_mod.SOURCE_KEY_RE.search(content):

@@ -3851,6 +3851,80 @@ def test_evidence_source_repair_ambiguous_match_rejected_without_write(open_vaul
     assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == log
 
 
+@pytest.mark.parametrize(
+    "log",
+    [
+        # The dated line sits inside YAML frontmatter: lint skips the
+        # frontmatter block, so it never reported missing_source for it.
+        "---\ntitle: Acme log\n"
+        + UNCITED_LINE
+        + "\n---\n# Evidence (append-only)\n"
+        "- 2026-11-10 — kickoff held — Source: [[chat1]]\n",
+        # The dated line sits inside a multi-line HTML comment: lint
+        # treats commented-out content as inert.
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n- 2026-11-10 — kickoff held — Source: [[chat1]]\n",
+    ],
+    ids=["frontmatter", "html_comment"],
+)
+def test_evidence_source_repair_rejects_line_lint_never_reported(
+    open_vault: Vault, log: str
+):
+    """A dated-looking line lint skips (frontmatter / HTML comment) is not
+    a lint-recognized missing_source bullet: the repair is invalid and
+    writes nothing, even though the exact line is present in the file."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+    # Lint never flagged this line.
+    assert _missing_source_count(vault) == 0
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    assert "repair_not_found" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == log
+
+
+def test_evidence_source_repair_ignores_inert_copy_and_repairs_live_bullet(
+    open_vault: Vault,
+):
+    """The same exact line in a comment does not make the one live uncited
+    bullet ambiguous: only the lint-recognized bullet is repaired, and
+    the commented copy stays byte-identical."""
+    root = open_vault.root
+    _build_vault(root)
+    log = (
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n"
+        + UNCITED_LINE
+        + "\n"
+    )
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+    assert _missing_source_count(vault) == 1
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+
+    result, code = approve(vault, "op-repair-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    expected = (
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n"
+        + REPAIRED_LINE
+        + "\n"
+    )
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+    assert _missing_source_count(Vault(root)) == 0
+
+
 def test_evidence_source_repair_not_found_is_invalid_without_write(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
@@ -3967,16 +4041,33 @@ def test_evidence_source_repair_fixture_167_to_30(open_vault: Vault):
 
     repairs = [{"match": line, "source_link": "[[chat1]]"} for line in uncited]
     op = _repair_op(vault, op_id="op-repair-batch", repairs=repairs)
-    result, code = submit_plan(
+    # Capture the submit/approve outcomes without asserting them yet: the
+    # lint assertions right after approval are this criterion's evidence,
+    # so they come first. On a tree without the repair operation the
+    # submission is refused, approval never runs, and the failure lands
+    # on the lint counts below (137 missing_source still reported, 167
+    # total) — demonstrating the lint defect itself, not merely that the
+    # new change type is unregistered.
+    submit_result, submit_code = submit_plan(
         vault, _plan(vault, [op], plan_id="plan-repair-batch"), now=NOW
     )
-    assert code == 0
-    assert [entry["id"] for entry in result["pending"]] == ["op-repair-batch"]
-    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == log
-    assert len(lint_paths(Vault(root))["errors"]) == 167
+    text_after_submit = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
+    errors_after_submit = len(lint_paths(Vault(root))["errors"])
+    approve_result, approve_code = None, None
+    if submit_code == 0:
+        approve_result, approve_code = approve(vault, "op-repair-batch", "owner", now=NOW)
 
-    result, code = approve(vault, "op-repair-batch", "owner", now=NOW)
-    assert code == 0 and result["ok"] is True
+    after = lint_paths(Vault(root))
+    assert sum(1 for i in after["errors"] if i["code"] == "missing_source") == 0
+    assert len(after["errors"]) == 30
+    assert sum(1 for i in after["errors"] if i["code"] == "undated_bullet") == 30
+
+    # Mechanism assertions for the same run, now that lint has passed.
+    assert submit_code == 0
+    assert [entry["id"] for entry in submit_result["pending"]] == ["op-repair-batch"]
+    assert text_after_submit == log
+    assert errors_after_submit == 167
+    assert approve_code == 0 and approve_result["ok"] is True
 
     after_text = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
     after_lines = after_text.splitlines()
@@ -3987,11 +4078,6 @@ def test_evidence_source_repair_fixture_167_to_30(open_vault: Vault):
     for index, line in enumerate(uncited):
         assert after_lines[1 + index] == line + " — Source: [[chat1]]"
     assert after_lines[138:] == unrelated
-
-    after = lint_paths(Vault(root))
-    assert len(after["errors"]) == 30
-    assert sum(1 for i in after["errors"] if i["code"] == "missing_source") == 0
-    assert sum(1 for i in after["errors"] if i["code"] == "undated_bullet") == 30
 
     # Replay under the same ID is a no-op: no duplicate bullets or suffixes.
     result, code = approve(Vault(root), "op-repair-batch", "owner", now=NOW)
