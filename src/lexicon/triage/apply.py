@@ -136,6 +136,177 @@ def retire_canonical_targets(record: dict) -> list[str]:
     return bound
 
 
+#: Change type that adds only a missing ``Source:`` link to existing
+#: Evidence bullets (NOT-1744). It never rewrites a claim: each repair
+#: names one exact, currently uncited bullet line and the single link to
+#: append to it, in place.
+EVIDENCE_SOURCE_REPAIR = "evidence_source_repair"
+
+_WIKILINK_ONLY_RE = re.compile(r"^\[\[([^\]\n]+)\]\]$")
+_MD_LINK_ONLY_RE = re.compile(r"^\[[^\]\n]*\]\(([^)\n]+)\)$")
+_REPAIRED_SUFFIX_RE = re.compile(r"^(?P<base>.*?)\s*[—-]\s*Source:\s*(?P<link>.+)$")
+
+
+def parse_source_link(link: object) -> tuple[str, str] | None:
+    """Parse exactly one wikilink or Markdown link, or ``None``.
+
+    Returns ``("wikilink", inner)`` or ``("link", raw_target)``. Anything
+    else — plain text, two links, a ``Source:`` prefix, or a multi-line
+    value — is not a usable supplied source.
+    """
+    if not isinstance(link, str):
+        return None
+    text = link.strip()
+    match = _WIKILINK_ONLY_RE.match(text)
+    if match:
+        return ("wikilink", match.group(1))
+    match = _MD_LINK_ONLY_RE.match(text)
+    if match:
+        return ("link", match.group(1))
+    return None
+
+
+def normalize_repairs(raw: object) -> list[dict]:
+    """Validate and canonicalize repair entries to ``{match, source_link}``.
+
+    Each entry names the exact existing bullet line (``match``; also
+    accepted as ``existing``/``line``) and exactly one supplied source
+    link (``source_link``; also ``source``/``link``). An entry may instead
+    carry the full ``repaired`` line, which must be the match plus only a
+    ``— Source: <link>`` suffix; the suffix link is what gets stored, so
+    approval can only ever append that suffix. Raises :class:`LexiconError`
+    (``bad_repair``/``bad_source_link``) on any other shape.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise LexiconError(
+            "bad_repair", "evidence_source_repair needs a non-empty repairs list"
+        )
+    repairs: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise LexiconError("bad_repair", "each repair must be an object")
+        match = entry.get("match", entry.get("existing", entry.get("line")))
+        if (
+            not isinstance(match, str)
+            or not match.strip()
+            or "\n" in match
+            or "\r" in match
+        ):
+            raise LexiconError(
+                "bad_repair", "each repair needs a one-line match (the exact existing bullet)"
+            )
+        match = match.rstrip()
+        if not lint_mod.DATED_BULLET_RE.match(match):
+            raise LexiconError(
+                "bad_repair", f"repair match is not a dated evidence bullet: {match}"
+            )
+        if match in seen:
+            raise LexiconError("bad_repair", f"duplicate repair match: {match}")
+        seen.add(match)
+        link = entry.get("source_link", entry.get("source", entry.get("link")))
+        repaired = entry.get("repaired", entry.get("replacement"))
+        if link is None and isinstance(repaired, str):
+            suffix = _REPAIRED_SUFFIX_RE.match(repaired.rstrip())
+            if suffix is None or suffix.group("base").rstrip() != match:
+                raise LexiconError(
+                    "bad_repair",
+                    "repaired line must be the matched bullet plus only a Source suffix",
+                )
+            link = suffix.group("link")
+        if link is None:
+            raise LexiconError(
+                "bad_repair", "each repair needs exactly one supplied source link"
+            )
+        if parse_source_link(link) is None:
+            raise LexiconError(
+                "bad_source_link",
+                f"source_link must be exactly one wikilink or Markdown link: {link!r}",
+            )
+        repairs.append({"match": match, "source_link": str(link).strip()})
+    return repairs
+
+
+def source_link_error(
+    vault: Vault, target: str, source_link: str, sources: list[str]
+) -> str | None:
+    """Why ``source_link`` is not a validated source for ``target``, or ``None``.
+
+    The link must parse as one wikilink/Markdown link, resolve uniquely
+    under lint's own rules, and resolve to one of the operation's declared
+    ``sources`` — a citation is never accepted from outside the provenance
+    the operation itself carries.
+    """
+    parsed = parse_source_link(source_link)
+    if parsed is None:
+        return f"source_link must be exactly one wikilink or Markdown link: {source_link!r}"
+    kind, raw_target = parsed
+    index = lint_mod.LinkIndex(vault.root)
+    if kind == "wikilink":
+        wikilink_target = lint_mod.wikilink_target(raw_target)
+        if not wikilink_target:
+            return f"source_link has no target: {source_link!r}"
+        resolved = index.resolve_wikilink(wikilink_target)
+    else:
+        md_target = lint_mod._md_target(raw_target)
+        if md_target is None:
+            return f"source_link target is out of scope: {source_link!r}"
+        resolved = index.resolve_relative(target, md_target)
+    if len(resolved) != 1:
+        return f"source_link does not resolve uniquely: {source_link!r}"
+
+    def canonical(rel: str) -> str:
+        try:
+            return vault.canonical_rel(rel) or rel
+        except LexiconError:
+            return rel
+
+    allowed = {canonical(Vault.normalize_rel(source)) for source in sources}
+    if canonical(resolved[0]) not in allowed:
+        return f"source_link is not one of the operation sources: {source_link!r}"
+    return None
+
+
+def apply_source_repairs(current: str, raw_repairs: object) -> str:
+    """Return ``current`` with each repair's Source suffix appended in place.
+
+    Repairs apply sequentially against the evolving lines. A match with
+    zero hits raises ``repair_not_found`` (stale or already repaired), more
+    than one raises ``ambiguous_repair``, and a matched line that already
+    carries a ``Source:`` label raises ``already_has_source`` — in every
+    case nothing is returned and nothing is written. The matched line's
+    own text (date and claim) is kept byte-for-byte apart from trailing
+    whitespace; order and bullet count never change.
+    """
+    repairs = normalize_repairs(raw_repairs)
+    lines = current.splitlines(keepends=True)
+    for repair in repairs:
+        match = repair["match"]
+        hits = [
+            index
+            for index, line in enumerate(lines)
+            if line.rstrip("\r\n").rstrip() == match
+        ]
+        if not hits:
+            raise LexiconError(
+                "repair_not_found", f"no evidence bullet matches: {match}"
+            )
+        if len(hits) > 1:
+            raise LexiconError(
+                "ambiguous_repair",
+                f"evidence bullet matches {len(hits)} lines, refusing to guess: {match}",
+            )
+        index = hits[0]
+        ending = "\r\n" if lines[index].endswith("\r\n") else ("\n" if lines[index].endswith("\n") else "")
+        content = lines[index].rstrip("\r\n").rstrip()
+        if lint_mod.SOURCE_KEY_RE.search(content):
+            raise LexiconError(
+                "already_has_source", f"evidence bullet already has a Source: {match}"
+            )
+        lines[index] = f"{content} — Source: {repair['source_link']}{ending}"
+    return "".join(lines)
+
+
 def _is_frozen_backlink_path(rel: str) -> bool:
     """Whether ``rel`` is frozen audit trail never rewritten on retire."""
     normalized = Vault.normalize_rel(rel)
@@ -153,7 +324,9 @@ def compute_proposal(
     """Compute the full proposed text for a change.
 
     ``current`` is the file's present text, or ``None`` when missing.
-    ``new_evidence`` appends payload lines not already present; ``idea_create``
+    ``new_evidence`` appends payload lines not already present;
+    ``evidence_source_repair`` appends only a missing ``Source:`` link to
+    each uniquely matched existing bullet, in place; ``idea_create``
     and the ``*_edit`` types write the payload content verbatim; ``idea_status``
     rewrites the frontmatter ``status:``; ``decline`` proposes no change;
     ``note_retire`` proposes deletion (empty text).
@@ -162,6 +335,10 @@ def compute_proposal(
         return ""
     if change_type == "decline":
         return current if current is not None else ""
+    if change_type == EVIDENCE_SOURCE_REPAIR:
+        if current is None:
+            raise LexiconError("missing_target", f"no such file: {target}")
+        return apply_source_repairs(current, payload.get("repairs"))
     if change_type == "new_evidence":
         lines = list(payload.get("append", []))
         existing = set((current or "").splitlines())
@@ -195,6 +372,16 @@ def proposed_diff(target: str, current: str | None, proposed: str) -> str:
 def is_retired_payload(payload: dict) -> bool:
     """Whether an ``idea_status`` payload retires its note."""
     return str(payload.get("status", "")).strip().lower() == RETIRED_STATUS
+
+
+def is_evidence_repair(change_type) -> bool:
+    """Whether this change repairs existing Evidence bullets in place.
+
+    A repair edits an append-only log, so it always waits for its own
+    owner approval: neither an ``auto_approve`` policy nor release from a
+    prerequisite may apply it.
+    """
+    return change_type == EVIDENCE_SOURCE_REPAIR
 
 
 def is_retirement(change_type, payload: dict) -> bool:
@@ -496,6 +683,11 @@ def apply_record(
         raise LexiconError(
             "owner_approval_required",
             f"retiring {target} requires explicit owner approval of that record",
+        )
+    if is_evidence_repair(change_type) and not owner_approved:
+        raise LexiconError(
+            "owner_approval_required",
+            f"repairing evidence in {target} requires explicit owner approval of that record",
         )
     if change_type == "note_retire":
         members: list[tuple[str, str]] = []

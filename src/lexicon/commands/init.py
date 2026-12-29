@@ -70,6 +70,7 @@ def _marker_text(vault_id: str) -> str:
         "\n"
         "[triage.approval]\n"
         'new_evidence = "auto_approve"\n'
+        'evidence_source_repair = "require_approval"\n'
         'synthesis_edit = "require_approval"\n'
         'idea_create = "auto_approve"\n'
         'idea_status = "require_approval"\n'
