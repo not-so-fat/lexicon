@@ -3727,3 +3727,482 @@ def test_withdraw_already_withdrawn_is_noop(open_vault: Vault, monkeypatch):
 
     assert code == 0 and second["ok"] is True
     assert (root / record_rel("retire-wd-twice")).read_bytes() == after_first
+
+
+# --------------------------------------- evidence source repair (NOT-1744) ---
+# A narrowly scoped repair adds only the missing ``— Source: [[...]]`` suffix
+# to one uniquely matched, currently uncited Evidence bullet, in place. The
+# claim, date, order, and bullet count never change; submission only records
+# a pending proposal with a diff, and approval applies exactly that diff.
+
+UNCITED_LINE = "- 2026-11-12 — held the follow-up review"
+REPAIRED_LINE = UNCITED_LINE + " — Source: [[chat1]]"
+REPAIR_LOG = (
+    "# Evidence (append-only)\n"
+    "- 2026-11-10 — kickoff held — Source: [[chat1]]\n"
+    f"{UNCITED_LINE}\n"
+    "- 2026-11-14 — named the next owner — Source: [[chat1]]\n"
+)
+
+
+def _repair_op(
+    vault: Vault,
+    op_id: str = "op-repair-1",
+    repairs: list[dict] | None = None,
+    **over: object,
+) -> dict:
+    op: dict = {
+        "id": op_id,
+        "type": "evidence_source_repair",
+        "summary": "cite the follow-up review source",
+        "sources": [CHAT_PATH],
+        "target": EVIDENCE_PATH,
+        "expected_revision": vault.revision(EVIDENCE_PATH),
+        "repairs": repairs
+        if repairs is not None
+        else [{"match": UNCITED_LINE, "source_link": "[[chat1]]"}],
+    }
+    op.update(over)
+    return op
+
+
+def _missing_source_count(vault: Vault) -> int:
+    report = lint_paths(vault)
+    return sum(1 for issue in report["errors"] if issue["code"] == "missing_source")
+
+
+def test_evidence_source_repair_submission_pending_diff_and_approval(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = Vault(root)
+    assert _missing_source_count(vault) == 1
+
+    plan = _plan(vault, [_repair_op(vault)])
+    result, code = submit_plan(vault, plan, now=NOW)
+
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    # Submission alone writes no knowledge change.
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
+    record = _record(root, "op-repair-1")
+    assert record["status"] == "pending"
+    assert record["change_type"] == "evidence_source_repair"
+    assert record["payload"] == {
+        "repairs": [{"match": UNCITED_LINE, "source_link": "[[chat1]]"}]
+    }
+    # The reviewed diff is exactly the one-line in-place suffix change.
+    assert f"-{UNCITED_LINE}" in record["proposed_diff"]
+    assert f"+{REPAIRED_LINE}" in record["proposed_diff"]
+    # No other bullet is a removed/added line in the diff (context only).
+    assert "\n- - 2026-11-10" not in record["proposed_diff"]
+    assert "\n- - 2026-11-14" not in record["proposed_diff"]
+
+    result, code = approve(vault, "op-repair-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"] == [EVIDENCE_PATH]
+    text = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
+    expected = REPAIR_LOG.replace(UNCITED_LINE + "\n", REPAIRED_LINE + "\n")
+    assert text == expected
+    # Claim, date, order, and bullet count are preserved; nothing appended.
+    bullets = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(bullets) == 3
+    assert bullets[1].startswith("- 2026-11-12 — held the follow-up review")
+    assert _missing_source_count(Vault(root)) == 0
+    record = _record(root, "op-repair-1")
+    assert record["status"] == "applied"
+    assert record["decision"]["decision"] == "approved"
+
+    # Replay is a no-op: re-approving and resubmitting the same operation
+    # add no second Source suffix and append no duplicate bullet.
+    result, code = approve(vault, "op-repair-1", "owner", now=NOW)
+    assert code == 0 and result["status"] == "applied"
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+    resubmitted, code = submit_plan(Vault(root), plan, now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in resubmitted["applied"]] == ["op-repair-1"]
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+
+    # A fresh operation repeating the same repair finds no uncited match
+    # anymore and writes nothing (no duplicate on replay under a new ID).
+    replay = _repair_op(Vault(root), op_id="op-repair-2")
+    replay_result, replay_code = submit_plan(
+        Vault(root), _plan(Vault(root), [replay], plan_id="plan-replay"), now=NOW
+    )
+    assert replay_code == 1
+    assert [entry["id"] for entry in replay_result["invalid"]] == ["op-repair-2"]
+    assert "repair_not_found" in _error_codes(_record(root, "op-repair-2"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+
+
+def test_evidence_source_repair_ambiguous_match_rejected_without_write(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    log = f"# Evidence (append-only)\n{UNCITED_LINE}\n{UNCITED_LINE}\n"
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    assert "ambiguous_repair" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == log
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        # The dated line sits inside YAML frontmatter: lint skips the
+        # frontmatter block, so it never reported missing_source for it.
+        "---\ntitle: Acme log\n"
+        + UNCITED_LINE
+        + "\n---\n# Evidence (append-only)\n"
+        "- 2026-11-10 — kickoff held — Source: [[chat1]]\n",
+        # The dated line sits inside a multi-line HTML comment: lint
+        # treats commented-out content as inert.
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n- 2026-11-10 — kickoff held — Source: [[chat1]]\n",
+    ],
+    ids=["frontmatter", "html_comment"],
+)
+def test_evidence_source_repair_rejects_line_lint_never_reported(
+    open_vault: Vault, log: str
+):
+    """A dated-looking line lint skips (frontmatter / HTML comment) is not
+    a lint-recognized missing_source bullet: the repair is invalid and
+    writes nothing, even though the exact line is present in the file."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+    # Lint never flagged this line.
+    assert _missing_source_count(vault) == 0
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    assert "repair_not_found" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == log
+
+
+def test_evidence_source_repair_ignores_inert_copy_and_repairs_live_bullet(
+    open_vault: Vault,
+):
+    """The same exact line in a comment does not make the one live uncited
+    bullet ambiguous: only the lint-recognized bullet is repaired, and
+    the commented copy stays byte-identical."""
+    root = open_vault.root
+    _build_vault(root)
+    log = (
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n"
+        + UNCITED_LINE
+        + "\n"
+    )
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+    assert _missing_source_count(vault) == 1
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+
+    result, code = approve(vault, "op-repair-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    expected = (
+        "# Evidence (append-only)\n<!--\n"
+        + UNCITED_LINE
+        + "\n-->\n"
+        + REPAIRED_LINE
+        + "\n"
+    )
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+    assert _missing_source_count(Vault(root)) == 0
+
+
+def test_evidence_source_repair_not_found_is_invalid_without_write(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = Vault(root)
+    repairs = [{"match": "- 2026-11-12 — a claim that is not there", "source_link": "[[chat1]]"}]
+
+    result, code = submit_plan(
+        vault, _plan(vault, [_repair_op(vault, repairs=repairs)]), now=NOW
+    )
+
+    assert code == 1
+    assert "repair_not_found" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
+
+
+@pytest.mark.parametrize(
+    "source_link",
+    ["[[missing-note]]", "[[seed]]", "not a link", "[[chat1]] [[chat1]]"],
+    ids=["unresolved", "not_in_sources", "plain_text", "two_links"],
+)
+def test_evidence_source_repair_rejects_invalid_supplied_source(
+    open_vault: Vault, source_link: str
+):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = Vault(root)
+    repairs = [{"match": UNCITED_LINE, "source_link": source_link}]
+
+    result, code = submit_plan(
+        vault, _plan(vault, [_repair_op(vault, repairs=repairs)]), now=NOW
+    )
+
+    assert code == 1
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    codes = _error_codes(_record(root, "op-repair-1"))
+    assert "bad_source_link" in codes or "bad_repair" in codes
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
+
+
+def test_evidence_source_repair_stale_at_approval_writes_nothing(open_vault: Vault):
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = Vault(root)
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+
+    # The evidence file moves after submission: approval must go stale and
+    # leave the newer bytes untouched (no Source suffix added).
+    moved = REPAIR_LOG + "- 2026-11-15 — owners meet again\n"
+    _write(root, EVIDENCE_PATH, moved)
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == moved
+    assert _record(root, "op-repair-1")["status"] == "stale"
+
+
+def test_evidence_source_repair_never_auto_applies(open_vault: Vault):
+    """Even an auto_approve policy cannot skip review for a repair."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = _set_policy(root, {"evidence_source_repair": "auto_approve"})
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
+
+
+def test_uncited_control_bullet_still_fails_lint(open_vault: Vault):
+    """Negative control: without an approved repair, lint still errors."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    vault = Vault(root)
+    assert _missing_source_count(vault) == 1
+
+    # A repair naming no source link is invalid and changes nothing.
+    repairs = [{"match": UNCITED_LINE}]
+    result, code = submit_plan(
+        vault, _plan(vault, [_repair_op(vault, repairs=repairs)]), now=NOW
+    )
+    assert code == 1
+    assert "bad_repair" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
+    assert _missing_source_count(Vault(root)) == 1
+
+
+def test_evidence_source_repair_fixture_167_to_30(open_vault: Vault):
+    """Mirror of the reported vault: 137 repairs clear 137 missing_source
+    errors; the 30 unrelated undated-bullet errors remain."""
+    root = open_vault.root
+    _write(root, CHAT_PATH, CHAT)
+    uncited = [f"- 2026-11-10 — supported claim {index:03d}" for index in range(137)]
+    unrelated = [
+        f"- unrelated claim {index:03d} — Source: [[chat1]]" for index in range(30)
+    ]
+    log = "# Evidence (append-only)\n" + "\n".join(uncited + unrelated) + "\n"
+    _write(root, EVIDENCE_PATH, log)
+    vault = Vault(root)
+
+    before = lint_paths(vault)
+    assert len(before["errors"]) == 167
+    assert sum(1 for i in before["errors"] if i["code"] == "missing_source") == 137
+    assert sum(1 for i in before["errors"] if i["code"] == "undated_bullet") == 30
+
+    repairs = [{"match": line, "source_link": "[[chat1]]"} for line in uncited]
+    op = _repair_op(vault, op_id="op-repair-batch", repairs=repairs)
+    # Capture the submit/approve outcomes without asserting them yet: the
+    # lint assertions right after approval are this criterion's evidence,
+    # so they come first. On a tree without the repair operation the
+    # submission is refused, approval never runs, and the failure lands
+    # on the lint counts below (137 missing_source still reported, 167
+    # total) — demonstrating the lint defect itself, not merely that the
+    # new change type is unregistered.
+    submit_result, submit_code = submit_plan(
+        vault, _plan(vault, [op], plan_id="plan-repair-batch"), now=NOW
+    )
+    text_after_submit = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
+    errors_after_submit = len(lint_paths(Vault(root))["errors"])
+    approve_result, approve_code = None, None
+    if submit_code == 0:
+        approve_result, approve_code = approve(vault, "op-repair-batch", "owner", now=NOW)
+
+    after = lint_paths(Vault(root))
+    assert sum(1 for i in after["errors"] if i["code"] == "missing_source") == 0
+    assert len(after["errors"]) == 30
+    assert sum(1 for i in after["errors"] if i["code"] == "undated_bullet") == 30
+
+    # Mechanism assertions for the same run, now that lint has passed.
+    assert submit_code == 0
+    assert [entry["id"] for entry in submit_result["pending"]] == ["op-repair-batch"]
+    assert text_after_submit == log
+    assert errors_after_submit == 167
+    assert approve_code == 0 and approve_result["ok"] is True
+
+    after_text = (root / EVIDENCE_PATH).read_text(encoding="utf-8")
+    after_lines = after_text.splitlines()
+    # Bullet count, order, claim, and date are preserved for every bullet;
+    # each repaired bullet gained exactly one Source suffix, in place.
+    assert after_lines[0] == "# Evidence (append-only)"
+    assert len([line for line in after_lines if line.startswith("- ")]) == 167
+    for index, line in enumerate(uncited):
+        assert after_lines[1 + index] == line + " — Source: [[chat1]]"
+    assert after_lines[138:] == unrelated
+
+    # Replay under the same ID is a no-op: no duplicate bullets or suffixes.
+    result, code = approve(Vault(root), "op-repair-batch", "owner", now=NOW)
+    assert code == 0
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == after_text
+
+
+@pytest.mark.parametrize(
+    "outside_rel",
+    ["Archive/outside.md", "Evidence/other/log.md", "Sources/Reference/outside.md"],
+    ids=["outside_evidence", "other_area", "sources"],
+)
+def test_evidence_source_repair_symlink_outside_evidence_area_rejected(
+    open_vault: Vault, outside_rel: str
+):
+    """An Evidence path that is a symlink to a file outside Evidence/<area>/
+    is not a reviewed Evidence file: submission is invalid and the outside
+    file is never written, even though the lexical path and the revision
+    (read through the symlink) look right."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, outside_rel, REPAIR_LOG)
+    outside_before = (root / outside_rel).read_bytes()
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / outside_rel)
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    assert "bad_target" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / outside_rel).read_bytes() == outside_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+
+
+def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval(
+    open_vault: Vault,
+):
+    """The pending record binds the reviewed canonical Evidence path.
+    Swapping the Evidence path for a symlink to an unlisted file with
+    byte-identical content (so the expected revision still matches)
+    makes approval stale and leaves the unlisted file untouched."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    _write(root, "Archive/unlisted.md", REPAIR_LOG)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    record = _record(root, "op-repair-1")
+    assert record["canonical_targets"] == [EVIDENCE_PATH]
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert "stale" in _error_codes(_record(root, "op-repair-1")) or any(
+        e["code"] == "stale" for e in result.get("errors", [])
+    )
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+    assert _record(root, "op-repair-1")["status"] == "stale"
+
+
+def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
+    open_vault: Vault,
+):
+    """A repair record written before canonical binding existed falls back
+    to the submitted spelling, so a symlinked target fails closed at
+    approval instead of guessing its reviewed location."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    _write(root, "Archive/unlisted.md", REPAIR_LOG)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    vault = Vault(root)
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+
+    record_path = root / record_rel("op-repair-1")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("canonical_targets", None)
+    record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+
+
+def test_evidence_source_repair_stable_alias_inside_evidence_area_approves(
+    open_vault: Vault,
+):
+    """A symlink alias whose canonical target stays inside the same
+    Evidence/<area>/ is the reviewed file: the canonical path is bound
+    at submission and approval repairs that real file in place."""
+    root = open_vault.root
+    _build_vault(root)
+    real_rel = "Evidence/acme/real-log.md"
+    _write(root, real_rel, REPAIR_LOG)
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / real_rel)
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    assert _record(root, "op-repair-1")["canonical_targets"] == [real_rel]
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"] == [EVIDENCE_PATH]
+    expected = REPAIR_LOG.replace(UNCITED_LINE + "\n", REPAIRED_LINE + "\n")
+    assert (root / real_rel).read_text(encoding="utf-8") == expected
+    assert (root / EVIDENCE_PATH).is_symlink()
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected

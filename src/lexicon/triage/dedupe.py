@@ -85,9 +85,13 @@ def pending_triage_groups(
     for record in records:
         if not is_pending_triage(record):
             continue
-        if record.get("change_type") == "note_retire":
+        if record.get("change_type") in ("note_retire", "evidence_source_repair"):
             # A retire set is bound to its exact reviewed membership;
-            # per-file supersession must never shrink or kill it.
+            # per-file supersession must never shrink or kill it. An
+            # evidence source repair is likewise bound to its exact
+            # reviewed bullets against one expected revision: several
+            # repair batches for one log may pend at once, and approval
+            # (not supersession) decides which are stale.
             continue
         target = canonical_target(record, vault)
         if target is not None:

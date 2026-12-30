@@ -28,11 +28,17 @@ from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import (
     apply_record,
+    check_repair_canonical,
     compute_proposal,
+    is_evidence_repair,
     is_retirement,
+    normalize_repairs,
+    repair_area,
+    repair_canonical_targets,
     retire_blocked_reason,
     retire_canonical_targets,
     retire_targets,
+    source_link_error,
 )
 from lexicon.triage.dedupe import canonical_target, is_pending_triage, mark_superseded
 from lexicon.triage.logs import log_rel
@@ -384,20 +390,59 @@ def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict
                         }
                     )
                     revision_ok = False
+        if is_evidence_repair(change_type):
+            # A repair binds its canonical Evidence path exactly like a
+            # retirement binds its members: identical bytes behind a
+            # swapped symlink must never authorize writing the unlisted
+            # file, and the bound path must stay inside Evidence/<area>/.
+            bound = repair_canonical_targets(record)
+            try:
+                check_repair_canonical(
+                    vault,
+                    str(target),
+                    bound[0] if bound else "",
+                    repair_area(record),
+                )
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+                revision_ok = False
         try:
             current = path.read_text(encoding="utf-8") if path.is_file() else None
         except OSError:
             current = None
     if target is not None and revision_ok and change_type not in (None, "decline"):
-        try:
-            proposed = compute_proposal(
-                str(change_type), dict(record.get("payload") or {}), current, str(target)
-            )
-        except LexiconError as exc:
-            errors.append({"code": exc.code, "message": exc.message})
-            proposed = None
+        proposed = None
+        source_ok = True
+        if is_evidence_repair(change_type):
+            # Revalidate the supplied source at approval time, exactly as
+            # submission did: the link must still resolve uniquely to one
+            # of this record's declared sources.
+            try:
+                repairs = normalize_repairs((record.get("payload") or {}).get("repairs"))
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+                source_ok = False
+            else:
+                for repair in repairs:
+                    problem = source_link_error(
+                        vault,
+                        str(target),
+                        repair["source_link"],
+                        list(record.get("sources") or []),
+                    )
+                    if problem is not None:
+                        errors.append({"code": "bad_source_link", "message": problem})
+                        source_ok = False
+        if source_ok:
+            try:
+                proposed = compute_proposal(
+                    str(change_type), dict(record.get("payload") or {}), current, str(target)
+                )
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+                proposed = None
         if proposed is not None:
-            if change_type == "new_evidence":
+            if change_type in ("new_evidence", "evidence_source_repair"):
                 issues = _new_errors(vault, str(target), current, proposed)
             else:
                 issues = [
@@ -573,6 +618,7 @@ def approve(
                         and not is_retirement(
                             candidate.get("change_type"), candidate.get("payload") or {}
                         )
+                        and not is_evidence_repair(candidate.get("change_type"))
                     ):
                         release_errors = _revalidate(vault, candidate, by_id)
                         if release_errors:

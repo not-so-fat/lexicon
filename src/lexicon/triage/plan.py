@@ -20,10 +20,15 @@ from lexicon.capture.store import parse_frontmatter, parse_instant
 from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage.apply import (
+    EVIDENCE_SOURCE_REPAIR,
+    check_repair_canonical,
     compute_proposal,
+    is_evidence_repair,
     is_retirement,
+    normalize_repairs,
     proposed_diff,
     retire_blocked_reason,
+    source_link_error,
 )
 from lexicon.triage.records import payload_matches
 from lexicon.vault import Vault
@@ -34,6 +39,7 @@ AREA_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 CHANGE_TYPES = (
     "new_evidence",
+    EVIDENCE_SOURCE_REPAIR,
     "synthesis_edit",
     "idea_create",
     "idea_status",
@@ -195,7 +201,7 @@ def _check_target_root(area: str, change_type: str, target: str) -> str | None:
         # vault. Eligibility is the protected-set check in
         # ``_check_retire_fields``, not a root restriction.
         return None
-    if change_type == "new_evidence":
+    if change_type in ("new_evidence", EVIDENCE_SOURCE_REPAIR):
         if not target.startswith(f"Evidence/{area}/"):
             return f"target {target} is outside Evidence/{area}/"
     elif change_type in ("idea_create", "idea_status"):
@@ -458,10 +464,25 @@ def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp)
         assessed.status = "invalid"
         return True
     assessed.target = rel
-    try:
-        assessed.canonical_targets = [vault.canonical_rel(rel)]
-    except LexiconError:
-        assessed.canonical_targets = [rel]
+    if change_type == EVIDENCE_SOURCE_REPAIR:
+        # Bind the reviewed canonical (symlink-free) Evidence location:
+        # the lexical Evidence/<area>/ check above is not enough, since
+        # an in-vault symlink at that path can resolve to a file outside
+        # the area. Approval rechecks this binding under the write lock,
+        # so a post-review symlink swap (even to identical bytes)
+        # repairs nothing.
+        try:
+            canonical = check_repair_canonical(vault, rel, "", area)
+        except LexiconError as exc:
+            assessed.errors.append(_err(exc.code, exc.message))
+            assessed.status = "invalid"
+            return True
+        assessed.canonical_targets = [canonical]
+    else:
+        try:
+            assessed.canonical_targets = [vault.canonical_rel(rel)]
+        except LexiconError:
+            assessed.canonical_targets = [rel]
     expected = op.get("expected_revision", _MISSING)
     if expected is _MISSING:
         assessed.errors.append(_err("missing_field", "expected_revision is required"))
@@ -474,7 +495,35 @@ def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp)
         assessed.status = "invalid"
         return True
     assessed.expected_revision = expected
-    if change_type == "new_evidence":
+    if change_type == EVIDENCE_SOURCE_REPAIR:
+        raw_repairs = op.get("repairs", _MISSING)
+        if raw_repairs is _MISSING:
+            # Single-repair shorthand: match/source_link at operation level.
+            shorthand = {
+                key: op[key]
+                for key in (
+                    "match", "existing", "line", "source_link", "source",
+                    "link", "repaired", "replacement",
+                )
+                if key in op
+            }
+            raw_repairs = [shorthand] if shorthand else _MISSING
+        try:
+            repairs = normalize_repairs(raw_repairs)
+        except LexiconError as exc:
+            assessed.errors.append(_err(exc.code, exc.message))
+            assessed.status = "invalid"
+            return True
+        for repair in repairs:
+            problem = source_link_error(
+                vault, rel, repair["source_link"], assessed.sources
+            )
+            if problem is not None:
+                assessed.errors.append(_err("bad_source_link", problem))
+                assessed.status = "invalid"
+                return True
+        assessed.payload = {"repairs": repairs}
+    elif change_type == "new_evidence":
         append = op.get("append", _MISSING)
         if not isinstance(append, list) or not append:
             assessed.errors.append(
@@ -734,7 +783,7 @@ def _evaluate_one(
         assessed.errors.append(_err("target_exists", f"target already exists: {target}"))
         assessed.status = "invalid"
         return assessed
-    if assessed.change_type == "idea_status" and current is None:
+    if assessed.change_type in ("idea_status", EVIDENCE_SOURCE_REPAIR) and current is None:
         assessed.errors.append(_err("missing_target", f"target does not exist: {target}"))
         assessed.status = "invalid"
         return assessed
@@ -802,7 +851,7 @@ def _evaluate_one(
         # no lint finding can block the proposal; the diff shows every
         # member leaving the vault.
         problems = []
-    elif assessed.change_type == "new_evidence":
+    elif assessed.change_type in ("new_evidence", EVIDENCE_SOURCE_REPAIR):
         problems = _lint_new_errors(vault, target, current, proposed)
     else:
         problems = [
@@ -831,6 +880,7 @@ def _evaluate_one(
             policy_mod.policy_for(vault.config, str(assessed.change_type))
             == policy_mod.AUTO_APPROVE
             and not is_retirement(assessed.change_type, assessed.payload)
+            and not is_evidence_repair(assessed.change_type)
         ):
             assessed.status = "applied"
             result_revision = state.stage(target, proposed)

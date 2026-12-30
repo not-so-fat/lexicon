@@ -16,6 +16,7 @@ SCHEMA_VERSION = 1
 
 CHANGE_TYPES = (
     "new_evidence",
+    "evidence_source_repair",
     "synthesis_edit",
     "idea_create",
     "idea_status",

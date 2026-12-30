@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from lexicon.capture.formats import resolve_actor
-from lexicon.triage.apply import apply_record, is_retired_payload
+from lexicon.triage.apply import EVIDENCE_SOURCE_REPAIR, apply_record, is_retired_payload
 from lexicon.triage.dedupe import (
     canonical_target,
     is_pending_triage,
@@ -38,8 +38,16 @@ from lexicon.writes import vault_lock, write_session
 _NO_CHANGE = {"status": "skipped", "reason": "no_changes"}
 
 
-def _is_retire_record(record: dict) -> bool:
-    return record.get("change_type") == "note_retire"
+def _supersession_exempt(record: dict) -> bool:
+    """Records per-file supersession must never trigger or receive.
+
+    Retire sets are bound to their exact reviewed membership. Evidence
+    source repairs are bound to their exact reviewed bullets against one
+    expected revision, so several repair batches for one log may pend at
+    once; approval revalidation, not supersession, marks a moved-on
+    batch stale.
+    """
+    return record.get("change_type") in ("note_retire", "evidence_source_repair")
 
 
 def _result_entry(op: EvaluatedOp) -> dict:
@@ -125,6 +133,14 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
         record["canonical_targets"] = list(op.canonical_targets) or (
             [op.target] if op.target else []
         )
+    elif op.change_type == EVIDENCE_SOURCE_REPAIR:
+        # Canonical Evidence path bound at submission; approval
+        # rechecks it under the write lock so a post-review symlink
+        # swap (even to an identical-content file outside the area)
+        # repairs nothing.
+        record["canonical_targets"] = list(op.canonical_targets) or (
+            [op.target] if op.target else []
+        )
     return record
 
 
@@ -187,12 +203,12 @@ def submit_plan(
             # silently shrink or kill the batch awaiting approval.
             winners: dict[str, dict] = {}
             for record in new_records:
-                if record.get("status") == "pending" and not _is_retire_record(record):
+                if record.get("status") == "pending" and not _supersession_exempt(record):
                     target = canonical_target(record, vault)
                     if target is not None:
                         winners[target] = record
             for index, record in enumerate(new_records):
-                if record.get("status") != "pending" or _is_retire_record(record):
+                if record.get("status") != "pending" or _supersession_exempt(record):
                     continue
                 target = canonical_target(record, vault)
                 if target is None or winners.get(target) is record:
@@ -202,7 +218,7 @@ def submit_plan(
                 superseded_by_id[str(record["id"])] = successor_id
             new_ids = {str(record["id"]) for record in new_records}
             for record in existing_records:
-                if not is_pending_triage(record) or _is_retire_record(record):
+                if not is_pending_triage(record) or _supersession_exempt(record):
                     continue
                 if str(record.get("id")) in new_ids:
                     continue

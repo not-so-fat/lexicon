@@ -563,6 +563,24 @@ def _lint_evidence(rel: str, text: str) -> list[dict]:
     return issues
 
 
+def missing_source_linenos(text: str) -> set[int]:
+    """1-based line numbers ``_lint_evidence`` reports ``missing_source`` for.
+
+    This is the exact set of lines lint recognizes as uncited dated
+    Evidence bullets: lines in YAML frontmatter are skipped (the body
+    starts after the frontmatter block), and lines inside HTML comments
+    are inert. Callers that repair a reported bullet (triage
+    ``evidence_source_repair``) must match against this set, never
+    against every raw line, so a dated-looking line lint never flagged
+    can never be rewritten.
+    """
+    return {
+        issue["line"]
+        for issue in _lint_evidence("", text)
+        if issue["code"] == "missing_source" and issue["line"] is not None
+    }
+
+
 # -------------------------------------------------------------- Synthesis ---
 
 
