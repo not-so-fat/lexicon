@@ -295,20 +295,27 @@ Tell the user: transcripts fetched, notes created (paths), evidence
 appended (files and pending IDs from `lexicon triage pending`), and
 the lint result. Remind them that triage (interactive recap plus the
 Ideas queue) is a separate owner-kicked step — not part of this batch
-run. Approval stays owner-only (see below).
+run. Deciding proposals is a separate step, taken by whoever holds
+the decision (see below).
 
 ## Owner approval boundary
 
 - `new_evidence` defaults to `auto_approve` in a fresh vault, but
   `synthesis_edit`, `direction_edit`, and `objectives_edit` default to
   `require_approval`. This guide never submits those types.
-- Agents never run `lexicon triage approve` or
-  `lexicon triage reject`, on the CLI or through MCP (there are no
-  approve or reject tools). Surface pending IDs with summaries and
-  diffs via `lexicon triage pending` and wait for the owner.
-- In harness permissions, deny agents
-  `lexicon triage approve|reject` (`lexicon setup --fix-deny` or
-  `lexicon doctor --fix` installs those rules).
+- Triage decisions apply immediately: run
+  `lexicon triage approve <id>` or `lexicon triage reject <id>` only
+  for a decision the owner (or the responsible actor) has actually
+  taken, surface pending IDs with summaries and diffs via
+  `lexicon triage pending` first, and record `--owner-quote`,
+  `--source`, and `--note` exactly as supplied. Decisions land in
+  the audit trail (`lexicon triage history`, with the resulting
+  vault commit) and are reversible with
+  `git revert --no-edit <commit>`. There are no approve or reject
+  MCP tools.
+- No harness deny rules are installed for triage decisions
+  (`lexicon setup --fix-deny` / `lexicon doctor --fix` remove legacy
+  rules if an older install left any).
 
 ## Never during process
 

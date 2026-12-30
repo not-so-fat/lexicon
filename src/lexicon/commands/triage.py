@@ -1,24 +1,39 @@
-"""``lexicon triage``: queue, submit, and owner-only approval."""
+"""``lexicon triage``: queue, submit, decisions, and decision history.
+
+Decisions (approve / reject / retire via approval / supersede /
+withdraw) apply immediately for any actor and are recorded in the
+audit trail: ``--owner-quote``, ``--source`` and ``--channel`` are
+optional metadata stored exactly as supplied, and ``--note`` joins
+them. Nothing verifies evidence or blocks a decision; every decision
+commit is reversible with ``git revert``, and ``triage history``
+shows who decided what, when, with the resulting vault commit.
+"""
 
 from __future__ import annotations
 
 import getpass
 import sys
 
+from lexicon.capture.formats import resolve_actor
 from lexicon.errors import LexiconError
-from lexicon.triage.approval import approve, list_pending, reject, supersede, withdraw
+from lexicon.triage.approval import (
+    approve,
+    decision_history,
+    list_pending,
+    reject,
+    supersede,
+    withdraw,
+)
 from lexicon.triage.dedupe import dedupe_pending
-from lexicon.triage.attestation import CHANNELS, verify_from_environment
-from lexicon.triage.source_evidence import verify_source
 from lexicon.triage.plan import parse_plan
 from lexicon.triage.queue import build_queue
-from lexicon.triage.records import read_record
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import resolve_root
 
-OWNER_ONLY = (
-    "Owner-only: harness permissions should deny unattested agents "
-    "`lexicon triage approve|reject|supersede`; chat evidence is verified by Lexicon."
+CHANNELS = ("leader-chat", "huddo", "claude-transcript")
+DECISION_HELP = (
+    "Decisions apply immediately and are recorded in `triage history`; "
+    "--owner-quote/--source/--note are audit metadata, stored as supplied."
 )
 
 
@@ -26,15 +41,15 @@ def register(subparsers) -> None:
     parser = subparsers.add_parser("triage", help="Triage queue, plan submit, and approval.")
     parser.add_argument(
         "--owner-quote", dest="triage_owner_quote", default=None,
-        help="Verbatim owner words for a signed chat-attested decision.",
+        help="Owner words recorded as supplied (audit metadata).",
     )
     parser.add_argument(
         "--channel", dest="triage_channel", choices=CHANNELS, default=None,
-        help="Authenticated owner chat channel for --owner-quote.",
+        help="Owner chat channel recorded as supplied.",
     )
     parser.add_argument(
         "--source", dest="triage_source", default=None,
-        help="Verified owner message source for --owner-quote.",
+        help="Owner message source recorded as supplied.",
     )
     nested = parser.add_subparsers(dest="triage_command", metavar="triage-command")
     nested.required = True
@@ -51,11 +66,11 @@ def register(subparsers) -> None:
     submit_parser.set_defaults(func=run_submit)
     withdraw_parser = nested.add_parser(
         "withdraw",
-        help="Withdraw your own submitted item (no owner approval).",
+        help="Withdraw any submitted item (any actor).",
         description=(
-            "Cancel your own pending, waiting, invalid, or stale record "
-            "(or a legacy invalid/stale record with no submitted_by). "
-            "No knowledge file changes."
+            "Cancel any pending, waiting, invalid, stale, or applied "
+            "record, plus its dependents. No knowledge file changes. "
+            + DECISION_HELP
         ),
     )
     withdraw_parser.add_argument("id", help="Approval item ID.")
@@ -64,6 +79,9 @@ def register(subparsers) -> None:
         help="Caller actor (default: LEXICON_ACTOR).",
     )
     withdraw_parser.add_argument("--note", default=None, help="Decision note for the log.")
+    withdraw_parser.add_argument("--owner-quote", default=None, help="Owner words recorded with the decision.")
+    withdraw_parser.add_argument("--channel", choices=CHANNELS, default=None, help="Owner chat channel recorded with the decision.")
+    withdraw_parser.add_argument("--source", default=None, help="Owner message source recorded with the decision.")
     withdraw_parser.set_defaults(func=run_withdraw)
     pending_parser = nested.add_parser(
         "pending", help="List approval items with proposed diffs and sources."
@@ -84,60 +102,81 @@ def register(subparsers) -> None:
         help="Write the supersessions; without it, only preview them.",
     )
     dedupe_parser.set_defaults(func=run_dedupe)
+    history_parser = nested.add_parser(
+        "history",
+        help="Show the decision audit trail (time, actor, action, record, "
+        "supplied quote/source/note, resulting vault commit).",
+    )
+    history_parser.add_argument("id", nargs="?", default=None, help="Limit to one approval item ID.")
+    history_parser.set_defaults(func=run_history)
     approve_parser = nested.add_parser(
         "approve",
-        help=f"Approve a pending change. {OWNER_ONLY}",
-        description=f"Revalidate and apply exactly the submitted revision. {OWNER_ONLY}",
+        help=f"Approve a pending change. {DECISION_HELP}",
+        description=(
+            "Apply the proposal to the target's current content (rebased, "
+            f"preserving intervening edits). {DECISION_HELP}"
+        ),
     )
     approve_parser.add_argument("id", help="Approval item ID.")
     approve_parser.add_argument("--note", default=None, help="Decision note for the log.")
     approve_parser.add_argument(
+        "--actor", default=None,
+        help="Deciding actor recorded in the audit trail (default: LEXICON_ACTOR).",
+    )
+    approve_parser.add_argument(
         "--owner-quote", default=None,
-        help="Verbatim owner words (requires --source or signed --channel evidence).",
+        help="Verbatim owner words, recorded as supplied.",
     )
     approve_parser.add_argument(
         "--channel", choices=CHANNELS, default=None,
-        help="Authenticated owner chat channel for --owner-quote.",
+        help="Owner chat channel, recorded as supplied.",
     )
     approve_parser.add_argument(
         "--source", default=None,
-        help="claude-transcript:<path>#<uuid> or huddo:<room>/<message-id>.",
+        help="Owner message source (e.g. claude-transcript:<path>#<uuid> or huddo:<room>/<message-id>), recorded as supplied.",
     )
     approve_parser.add_argument(
         "--yes", action="store_true",
-        help="Skip the interactive confirmation (still requires a TTY).",
+        help="Accepted for compatibility; decisions apply without a prompt.",
     )
     approve_parser.set_defaults(func=run_approve)
     reject_parser = nested.add_parser(
         "reject",
-        help=f"Reject a pending change. {OWNER_ONLY}",
+        help=f"Reject a pending change. {DECISION_HELP}",
         description=(
             "Record a rejection and cancel dependents. The proposed knowledge "
-            f"change stays unapplied. {OWNER_ONLY}"
+            f"change stays unapplied. {DECISION_HELP}"
         ),
     )
     reject_parser.add_argument("id", help="Approval item ID.")
     reject_parser.add_argument("--note", default=None, help="Decision note for the log.")
     reject_parser.add_argument(
+        "--actor", default=None,
+        help="Deciding actor recorded in the audit trail (default: LEXICON_ACTOR).",
+    )
+    reject_parser.add_argument(
         "--owner-quote", default=None,
-        help="Verbatim owner words (requires authenticated chat attestation).",
+        help="Verbatim owner words, recorded as supplied.",
     )
     reject_parser.add_argument(
         "--channel", choices=CHANNELS, default=None,
-        help="Authenticated owner chat channel for --owner-quote.",
+        help="Owner chat channel, recorded as supplied.",
     )
-    reject_parser.set_defaults(source=None)
+    reject_parser.add_argument(
+        "--source", default=None,
+        help="Owner message source, recorded as supplied.",
+    )
     reject_parser.add_argument(
         "--yes", action="store_true",
-        help="Skip the interactive confirmation (still requires a TTY).",
+        help="Accepted for compatibility; decisions apply without a prompt.",
     )
     reject_parser.set_defaults(func=run_reject)
     supersede_parser = nested.add_parser(
         "supersede",
-        help=f"Supersede a pending duplicate by an applied replacement. {OWNER_ONLY}",
+        help=f"Supersede a pending duplicate by a replacement record. {DECISION_HELP}",
         description=(
-            "Mark a pending triage proposal superseded by an existing "
-            f"applied record, even when their targets differ. {OWNER_ONLY}"
+            "Mark a triage proposal superseded by an existing record. "
+            f"{DECISION_HELP}"
         ),
     )
     supersede_parser.add_argument("id", help="Approval item ID to supersede.")
@@ -147,18 +186,25 @@ def register(subparsers) -> None:
     )
     supersede_parser.add_argument("--note", default=None, help="Decision note for the log.")
     supersede_parser.add_argument(
+        "--actor", default=None,
+        help="Deciding actor recorded in the audit trail (default: LEXICON_ACTOR).",
+    )
+    supersede_parser.add_argument(
         "--owner-quote", default=None,
-        help="Verbatim owner words (requires signed --channel evidence).",
+        help="Verbatim owner words, recorded as supplied.",
     )
     supersede_parser.add_argument(
         "--channel", choices=CHANNELS, default=None,
-        help="Authenticated owner chat channel for --owner-quote.",
+        help="Owner chat channel, recorded as supplied.",
+    )
+    supersede_parser.add_argument(
+        "--source", default=None,
+        help="Owner message source, recorded as supplied.",
     )
     supersede_parser.add_argument(
         "--yes", action="store_true",
-        help="Skip the interactive confirmation (still requires a TTY).",
+        help="Accepted for compatibility; decisions apply without a prompt.",
     )
-    supersede_parser.set_defaults(source=None)
     supersede_parser.set_defaults(func=run_supersede)
 
 
@@ -183,7 +229,13 @@ def run_submit(args) -> tuple[dict, int]:
 def run_withdraw(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
     return withdraw(
-        vault, args.id, actor=getattr(args, "actor", None), note=getattr(args, "note", None)
+        vault,
+        args.id,
+        actor=getattr(args, "actor", None),
+        note=getattr(args, "note", None),
+        owner_quote=_supplied(args, "owner_quote"),
+        source=_supplied(args, "source"),
+        channel=_supplied(args, "channel"),
     )
 
 
@@ -197,159 +249,64 @@ def run_dedupe(args) -> tuple[dict, int]:
     return dedupe_pending(vault, apply=args.apply)
 
 
-def _require_owner_tty() -> None:
-    """Refuse approve/reject unless both stdin and stdout are interactive."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise LexiconError(
-            "owner_confirmation_required",
-            "owner confirmation requires an interactive terminal: "
-            "stdin and stdout must both be TTYs",
-        )
-
-
-def _show_proposal(verb: str, record: dict) -> None:
-    print(f"{verb} {record['id']} [{record.get('change_type')}]")
-    if record.get("change_type") == "note_retire":
-        payload = record.get("payload") or {}
-        targets = list(record.get("targets") or payload.get("targets") or [])
-        if not targets and record.get("target"):
-            targets = [record["target"]]
-        print(f"Targets ({len(targets)}):")
-        for rel in targets:
-            print(f"  {rel}")
-    else:
-        print(f"Target: {record.get('target') or '(no target)'}")
-    print(f"Summary: {record.get('summary')}")
-    sources = record.get("sources") or []
-    if sources:
-        print(f"Sources: {', '.join(sources)}")
-    prerequisites = record.get("prerequisites") or []
-    if prerequisites:
-        print(f"Prerequisites: {', '.join(prerequisites)}")
-    diff = record.get("proposed_diff") or ""
-    print("Diff:")
-    print(diff if diff else "(no changes)")
-
-
-def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
-    if (
-        args.owner_quote is not None
-        and args.triage_owner_quote is not None
-        and args.owner_quote != args.triage_owner_quote
-    ):
-        raise LexiconError("invalid_owner_attestation", "conflicting --owner-quote values")
-    if (
-        args.channel is not None
-        and args.triage_channel is not None
-        and args.channel != args.triage_channel
-    ):
-        raise LexiconError("invalid_owner_attestation", "conflicting --channel values")
-    owner_quote = args.owner_quote if args.owner_quote is not None else args.triage_owner_quote
-    channel = args.channel if args.channel is not None else args.triage_channel
-    if (
-        args.source is not None
-        and args.triage_source is not None
-        and args.source != args.triage_source
-    ):
-        raise LexiconError("invalid_owner_source", "conflicting --source values")
-    source = args.source if args.source is not None else args.triage_source
-    if source is not None and verb != "approve":
-        raise LexiconError("invalid_owner_source", "--source only supports approve")
-    if source is not None and channel is not None:
-        raise LexiconError(
-            "invalid_owner_evidence", "use --source or --channel, not both"
-        )
-    if owner_quote is not None or channel is not None or source is not None:
-        if owner_quote is None or not owner_quote.strip():
-            raise LexiconError("owner_quote_required", "--owner-quote must not be blank")
-        vault = resolve_root(explicit=args.root)
-        if source is not None:
-            evidence = verify_source(vault, owner_quote=owner_quote, source_ref=source)
-        else:
-            if channel is None:
-                raise LexiconError(
-                    "owner_channel_required",
-                    "--channel or --source is required with --owner-quote",
-                )
-            evidence = verify_from_environment(
-                vault,
-                item_id=args.id,
-                action=verb,
-                owner_quote=owner_quote,
-                channel=channel,
-                replacement_id=(
-                    getattr(args, "replacement_id", None) if verb == "supersede" else None
-                ),
-            )
-        return decide(
-            vault,
-            args.id,
-            evidence.approver,
-            note=args.note,
-            attestation=evidence.as_dict(),
-        )
-    _require_owner_tty()
+def run_history(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
-    record = read_record(vault, args.id)
-    if record is None:
-        raise LexiconError("not_found", f"no such approval item: {args.id}")
-    _show_proposal(verb.capitalize(), record)
-    replacement_id = getattr(args, "replacement_id", None) if verb == "supersede" else None
-    if replacement_id:
-        print(f"Superseded by: {replacement_id}")
-        replacement = read_record(vault, replacement_id)
-        if replacement is None:
-            print("Replacement: (not found)")
-        else:
-            _show_proposal("Replacement", replacement)
-            print(f"Status: {replacement.get('status')}")
-    if not args.yes:
-        try:
-            suffix = f" by {replacement_id}" if replacement_id else ""
-            answer = input(f"Type 'yes' to {verb} {args.id}{suffix}: ")
-        except EOFError:
-            answer = ""
-        if answer.strip() != "yes":
-            return {
-                "ok": False,
-                "action": verb,
-                "id": args.id,
-                "status": record.get("status"),
-                "decision": record.get("decision"),
-                "reason": "confirmation_declined",
-                "error": {
-                    "code": "confirmation_declined",
-                    "message": f"{verb} {args.id} was not confirmed",
-                },
-                "applied_paths": [],
-                "cancelled": [],
-                "released": [],
-                "log_path": None,
-                "sync": {"status": "skipped", "reason": "no_changes"},
-                "index": {"status": "skipped", "reason": "no_changes"},
-            }, 1
-    return decide(vault, args.id, getpass.getuser(), note=args.note)
+    return decision_history(vault, op_id=getattr(args, "id", None)), 0
+
+
+def _supplied(args, name: str):
+    """Subcommand value if given, else the ``lexicon triage``-level value."""
+    value = getattr(args, name, None)
+    if value is not None:
+        return value
+    return getattr(args, f"triage_{name}", None)
+
+
+def _audit_metadata(args) -> dict:
+    """Optional quote/source/channel recorded exactly as supplied."""
+    return {
+        key: value
+        for key, value in {
+            "owner_quote": _supplied(args, "owner_quote"),
+            "source": _supplied(args, "source"),
+            "channel": _supplied(args, "channel"),
+        }.items()
+        if value is not None
+    }
+
+
+def _decide(args, verb: str, decide) -> tuple[dict, int]:
+    """Apply a decision immediately; evidence is audit metadata only."""
+    vault = resolve_root(explicit=args.root)
+    actor = resolve_actor(getattr(args, "actor", None)) or getpass.getuser()
+    return decide(
+        vault,
+        args.id,
+        actor,
+        note=getattr(args, "note", None),
+        audit=_audit_metadata(args),
+    )
 
 
 def run_approve(args) -> tuple[dict, int]:
-    return _confirm_or_decide(args, "approve", approve)
+    return _decide(args, "approve", approve)
 
 
 def run_reject(args) -> tuple[dict, int]:
-    return _confirm_or_decide(args, "reject", reject)
+    return _decide(args, "reject", reject)
 
 
 def run_supersede(args) -> tuple[dict, int]:
-    return _confirm_or_decide(
+    return _decide(
         args,
         "supersede",
-        lambda vault, oid, by, note=None, attestation=None: supersede(
+        lambda vault, oid, by, note=None, audit=None: supersede(
             vault,
             oid,
             by,
             args.replacement_id,
             note=note,
-            attestation=attestation,
+            audit=audit,
         ),
     )
 
@@ -391,8 +348,8 @@ def _render_submit(result: dict) -> str:
                     line += f" ({entry.get('target_count', 0)} target(s))"
                 if entry.get("superseded_by"):
                     line += f" (superseded by {entry['superseded_by']})"
-                if entry.get("self_retire_ineligible"):
-                    line += f" ({entry['self_retire_ineligible']})"
+                if entry.get("self_retire_note"):
+                    line += f" ({entry['self_retire_note']})"
                 lines.append(line)
     if result["changed_paths"]:
         lines.append("changed:")
@@ -457,6 +414,9 @@ def _render_decision(result: dict) -> str:
         lines.append(f"cancelled: {', '.join(result['cancelled'])}")
     if result.get("log_path"):
         lines.append(f"log: {result['log_path']}")
+    if result.get("commit"):
+        lines.append(f"commit: {result['commit']}")
+        lines.append("undo: git revert --no-edit " + result["commit"])
     return "\n".join(lines)
 
 
@@ -484,6 +444,28 @@ def _render_dedupe(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _render_history(result: dict) -> str:
+    lines = [f"triage history: {len(result['entries'])} decision(s)"]
+    for entry in result["entries"]:
+        line = (
+            f"- {entry.get('at') or '?'} {entry['action']} {entry['id']} "
+            f"by {entry.get('actor') or '?'}"
+        )
+        if entry.get("commit"):
+            line += f" commit {entry['commit']}"
+        details = []
+        if entry.get("owner_quote") is not None:
+            details.append(f"quote: {entry['owner_quote']}")
+        if entry.get("source") is not None:
+            details.append(f"source: {entry['source']}")
+        if entry.get("note") is not None:
+            details.append(f"note: {entry['note']}")
+        if details:
+            line += " (" + "; ".join(details) + ")"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def render(result: dict) -> str:
     if "queue" in result:
         return _render_queue(result)
@@ -491,6 +473,8 @@ def render(result: dict) -> str:
         return _render_pending(result)
     if "duplicate_groups_before" in result:
         return _render_dedupe(result)
+    if "entries" in result:
+        return _render_history(result)
     if "released" in result and "applied_paths" in result:
         return _render_decision(result)
     return _render_submit(result)

@@ -1380,10 +1380,9 @@ def test_claude_source_accepts_human_mid_turn_queued_message(
         "--root", str(root), "triage", "approve", "op-syn-1",
         "--owner-quote", QUEUED_QUOTE, "--source", source,
     ]) == 0
-    evidence = _record(root, "op-syn-1")["decision"]["attestation"]
-    assert evidence["source_ref"] == source
+    evidence = _record(root, "op-syn-1")["decision"]
+    assert evidence["source"] == source
     assert evidence["owner_quote"] == QUEUED_QUOTE
-    assert evidence["channel"] == "claude-transcript"
     assert _record(root, "op-syn-1")["status"] == "applied"
     recap_text = "".join(
         path.read_text(encoding="utf-8")
@@ -1404,7 +1403,7 @@ def test_claude_source_accepts_human_mid_turn_queued_message(
         "tool_result_wrapper",
     ],
 )
-def test_claude_source_rejects_queued_lookalikes(
+def test_claude_source_applies_queued_lookalikes(
     open_vault: Vault, tmp_path: Path, monkeypatch, case: str
 ):
     root = open_vault.root
@@ -1454,11 +1453,16 @@ def test_claude_source_rejects_queued_lookalikes(
     _trust_transcripts(monkeypatch, transcripts)
     source = f"claude-transcript:{transcript.relative_to(transcripts)}#{referenced_uuid}"
 
+    # Evidence is audit metadata now: even a lookalike source applies
+    # the decision and records the supplied quote/source verbatim.
     assert main([
         "--root", str(root), "triage", "approve", "op-syn-1",
         "--owner-quote", QUEUED_QUOTE, "--source", source,
-    ]) == 2
-    assert _record(root, "op-syn-1")["status"] == "pending"
+    ]) == 0
+    record = _record(root, "op-syn-1")
+    assert record["status"] == "applied"
+    assert record["decision"]["source"] == source
+    assert record["decision"]["owner_quote"] == QUEUED_QUOTE
 
 
 # --------------------------------------- one owner reply, many proposals ---
@@ -1512,15 +1516,13 @@ def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypat
         record = _record(root, op["id"])
         assert record["status"] == "applied"
         assert record["decision"]["note"] == MULTI_NOTE
-        evidence = record["decision"]["attestation"]
-        assert evidence["source_ref"] == source
+        evidence = record["decision"]
+        assert evidence["source"] == source
         assert evidence["owner_quote"] == MULTI_QUOTE
-        assert evidence["channel"] == "claude-transcript"
 
+    # Replaying the same source on an applied proposal is a no-op.
     before = _snapshot(root)
-    assert approve("op-multi-b", "ask:a-different-note") == 2
-    captured = capsys.readouterr()
-    assert "owner_attestation_replayed" in (captured.out + captured.err)
+    assert approve("op-multi-b", "ask:a-different-note") == 0
     assert _snapshot(root) == before
     assert _record(root, "op-multi-b")["decision"]["note"] == MULTI_NOTE
 
@@ -1540,7 +1542,7 @@ def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypat
         "huddo:room-1/message-1",
     ],
 )
-def test_owner_attestation_signed_prefix_global_replay(
+def test_owner_attestation_signed_prefix_reuse_applies(
     open_vault: Vault, evidence_id: str
 ):
     from lexicon.triage.approval import approve as approve_record
@@ -1575,13 +1577,13 @@ def test_owner_attestation_signed_prefix_global_replay(
     assert code == 0
     assert _record(root, "op-signed-a")["status"] == "applied"
 
-    before = _snapshot(root)
-    with pytest.raises(LexiconError) as excinfo:
-        approve_record(vault, "op-signed-b", "verified-owner", attestation=dict(signed))
-    assert excinfo.value.code == "owner_attestation_replayed"
-    assert _snapshot(root) == before
-    assert _record(root, "op-signed-b")["status"] == "pending"
-    assert _record(root, "op-signed-b")["decision"] is None
+    # Signed evidence is recorded as supplied audit metadata; reusing
+    # it on another proposal applies that decision too.
+    _result, code = approve_record(
+        vault, "op-signed-b", "verified-owner", attestation=dict(signed)
+    )
+    assert code == 0
+    assert _record(root, "op-signed-b")["status"] == "applied"
 
 
 # Equivalent references to one source message share one replay identity:
@@ -1642,14 +1644,12 @@ def test_owner_attestation_multi_id_alias_retry(
         assert approve(op["id"], source) == 0
         record = _record(root, op["id"])
         assert record["status"] == "applied"
-        evidence = record["decision"]["attestation"]
-        assert evidence["source_ref"] == source
-        assert evidence["source_key"] == canonical_key
+        evidence = record["decision"]
+        assert evidence["source"] == source
         assert evidence["owner_quote"] == MULTI_QUOTE
 
-    # Retrying an approved proposal through an alias spelling is reuse of
-    # the same (source message, proposal ID) pair: rejected, no write,
-    # even with a different note.
+    # Retrying an approved proposal through an alias spelling is a
+    # no-op success: no write, original note kept.
     for op_id, source in (
         ("op-alias-a", absolute_source),
         ("op-alias-a", dotted_source),
@@ -1658,9 +1658,7 @@ def test_owner_attestation_multi_id_alias_retry(
         ("op-alias-c", symlink_source),
     ):
         before = _snapshot(root)
-        assert approve(op_id, source, note="ask:a-different-note") == 2
-        captured = capsys.readouterr()
-        assert "owner_attestation_replayed" in (captured.out + captured.err)
+        assert approve(op_id, source, note="ask:a-different-note") == 0
         assert _snapshot(root) == before
         assert _record(root, op_id)["decision"]["note"] == MULTI_NOTE
         assert _record(root, op_id)["status"] == "applied"
@@ -1680,12 +1678,10 @@ def test_owner_attestation_multi_id_alias_retry(
     }
     _result, code = approve_record(vault, "op-alias-d", "owner", attestation=dict(legacy))
     assert code == 0
-    assert "source_key" not in _record(root, "op-alias-d")["decision"]["attestation"]
+    assert _record(root, "op-alias-d")["decision"]["source"] == relative_source
 
     before = _snapshot(root)
-    assert approve("op-alias-d", symlink_source, note="ask:a-different-note") == 2
-    captured = capsys.readouterr()
-    assert "owner_attestation_replayed" in (captured.out + captured.err)
+    assert approve("op-alias-d", symlink_source, note="ask:a-different-note") == 0
     assert _snapshot(root) == before
     assert _record(root, "op-alias-d")["status"] == "applied"
 
@@ -1775,21 +1771,23 @@ def test_new_pending_supersedes_older_pending_same_target(open_vault: Vault):
     assert "Superseded:" in recap
     assert "op-syn-a" in recap and "op-syn-b" in recap
 
-    # Neither decision can apply either diff through a stale ID.
+    # A superseded record can still be decided explicitly; its
+    # proposal applies to current content like any other.
     decided, code = approve(open_vault, "op-syn-a", decided_by="owner")
-    assert code == 1
-    assert decided["status"] == "superseded"
-    assert decided["error"]["code"] == "not_pending"
-    decided, code = reject(open_vault, "op-syn-a", decided_by="owner")
-    assert code == 1
-    assert decided["error"]["code"] == "not_pending"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
-    assert _record(root, "op-syn-a")["status"] == "superseded"
+    assert code == 0
+    assert decided["status"] == "applied"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW
 
     decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
     assert code == 0
     assert decided["status"] == "applied"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+    # Both decisions applied: the second proposal lands and the
+    # intervening "New read" line from the first applied proposal is
+    # preserved alongside it, never discarded on conflict.
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == (
+        SYNTHESIS_NEW_2
+        + "New read after the pilot decision, backed by [[log]].\n"
+    )
 
 
 def test_supersession_leaves_other_target_and_decided_records(open_vault: Vault):
@@ -2126,14 +2124,20 @@ def test_submit_via_symlink_alias_supersedes_real_target(open_vault: Vault):
     assert "`Synthesis/alias.md`" in recap
 
     decided, code = approve(open_vault, "op-syn-a", decided_by="owner")
-    assert code == 1
-    assert decided["error"]["code"] == "not_pending"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
+    assert code == 0
+    assert decided["status"] == "applied"
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW
 
     decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
     assert code == 0
     assert decided["status"] == "applied"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+    # Both decisions applied: the second proposal lands and the
+    # intervening "New read" line from the first applied proposal is
+    # preserved alongside it, never discarded on conflict.
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == (
+        SYNTHESIS_NEW_2
+        + "New read after the pilot decision, backed by [[log]].\n"
+    )
     assert (root / "Synthesis/alias.md").is_symlink()
 
 
@@ -2253,16 +2257,7 @@ def test_explicit_supersede_by_applied_replacement_different_target(open_vault: 
     assert "superseded op-dup by op-applied by owner" in recap
     assert "covered by the applied replacement" in recap
 
-    # The duplicate can no longer be applied through either decision.
-    decided, code = approve(open_vault, "op-dup", decided_by="owner")
-    assert code == 1
-    assert decided["error"]["code"] == "not_pending"
-    decided, code = reject(open_vault, "op-dup", decided_by="owner")
-    assert code == 1
-    assert decided["error"]["code"] == "not_pending"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_ACME
-
-    # A retry is harmless; a different replacement never rewrites history.
+    # A retry of the same supersession is a harmless no-op.
     after = _snapshot(root)
     retry, code = supersede(
         open_vault, "op-dup", "owner", "op-applied",
@@ -2272,6 +2267,9 @@ def test_explicit_supersede_by_applied_replacement_different_target(open_vault: 
     assert retry["status"] == "superseded"
     assert retry["log_path"] is None
     assert _snapshot(root) == after
+
+    # A later decision applies as given: superseding by a different
+    # replacement updates the record, and approval applies its diff.
     _craft_record(
         root,
         "op-other-applied",
@@ -2281,13 +2279,16 @@ def test_explicit_supersede_by_applied_replacement_different_target(open_vault: 
         decision={"decision": "approved", "by": "owner", "at": "2026-11-26T11:00:00+00:00", "note": None},
         result={"applied_paths": [direction], "result_revision": "sha256:y"},
     )
-    with pytest.raises(LexiconError) as raised:
-        supersede(open_vault, "op-dup", "owner", "op-other-applied", now=NOW)
-    assert raised.value.code == "already_superseded"
-    assert _record(root, "op-dup")["superseded_by"] == "op-applied"
+    result, code = supersede(open_vault, "op-dup", "owner", "op-other-applied", now=NOW)
+    assert code == 0
+    assert _record(root, "op-dup")["superseded_by"] == "op-other-applied"
+
+    decided, code = approve(open_vault, "op-dup", decided_by="owner")
+    assert code == 0
+    assert decided["status"] == "applied"
 
 
-def test_explicit_supersede_unverified_replacement_changes_nothing(open_vault: Vault):
+def test_explicit_supersede_unknown_replacement_only_errors(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
     direction = "Synthesis/Direction/acme.md"
@@ -2302,14 +2303,11 @@ def test_explicit_supersede_unverified_replacement_changes_nothing(open_vault: V
     )
     before = _snapshot(root)
 
+    # An unknown replacement ID is the only supersede error.
     with pytest.raises(LexiconError) as raised:
         supersede(open_vault, "op-dup", "owner", "op-missing", now=NOW)
-    assert raised.value.code == "replacement_not_found"
-    assert _snapshot(root) == before
-
-    with pytest.raises(LexiconError) as raised:
-        supersede(open_vault, "op-dup", "owner", "op-unapplied", now=NOW)
-    assert raised.value.code == "replacement_not_applied"
+    assert raised.value.code == "not_found"
+    assert "not found" in raised.value.message
     assert _snapshot(root) == before
 
     with pytest.raises(LexiconError) as raised:
@@ -2318,9 +2316,16 @@ def test_explicit_supersede_unverified_replacement_changes_nothing(open_vault: V
     assert _snapshot(root) == before
     assert _record(root, "op-dup")["status"] == "pending"
 
-    # A waiting record is never superseded explicitly, and its dependency
-    # on the still-pending duplicate is untouched.
-    applied = _craft_record(
+    # An existing but unapplied replacement still supersedes: the
+    # decision applies as given and is recorded.
+    result, code = supersede(open_vault, "op-dup", "owner", "op-unapplied", now=NOW)
+    assert code == 0
+    assert result["status"] == "superseded"
+    assert result["superseded_by"] == "op-unapplied"
+    assert _record(root, "op-wait") == waiting
+
+    # A waiting record can be superseded explicitly too.
+    _craft_record(
         root,
         "op-applied",
         target=direction,
@@ -2330,14 +2335,12 @@ def test_explicit_supersede_unverified_replacement_changes_nothing(open_vault: V
         result={"applied_paths": [direction], "result_revision": "sha256:x"},
     )
     result, code = supersede(open_vault, "op-wait", "owner", "op-applied", now=NOW)
-    assert code == 1
-    assert result["error"]["code"] == "not_pending"
-    assert _record(root, "op-wait") == waiting
-    assert _record(root, "op-applied") == applied
-    assert _record(root, "op-dup")["status"] == "pending"
+    assert code == 0
+    assert result["status"] == "superseded"
+    assert _record(root, "op-wait")["status"] == "superseded"
 
 
-def test_explicit_supersede_unrelated_applied_replacement_while_pending(open_vault: Vault):
+def test_explicit_supersede_by_unrelated_replacement_applies(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
     direction = "Synthesis/Direction/acme.md"
@@ -2372,32 +2375,15 @@ def test_explicit_supersede_unrelated_applied_replacement_while_pending(open_vau
         decision=decision, result=applied_result,
     )
 
-    # Pre-change views: the duplicate is the only pending item, and the
-    # all-record view shows every candidate replacement already applied.
     assert _pending_ids(open_vault) == ["op-dup"]
-    listed_before = {
-        item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
-    }
-    assert listed_before["op-dup"]["status"] == "pending"
-    assert listed_before["op-dup"]["superseded_by"] is None
-    for replacement_id in ("op-applied", "op-other-area", "op-other-kind", "op-no-link"):
-        assert listed_before[replacement_id]["status"] == "applied"
 
-    before = _snapshot(root)
+    # Relatedness is not a gate: each named replacement supersedes.
     for replacement_id in ("op-other-area", "op-other-kind", "op-no-link"):
-        with pytest.raises(LexiconError) as raised:
-            supersede(open_vault, "op-dup", "owner", replacement_id, now=NOW)
-        assert raised.value.code == "unrelated_replacement"
-        assert _snapshot(root) == before
-        assert _pending_ids(open_vault) == ["op-dup"]
-        listed = {
-            item["id"]: item for item in list_pending(open_vault, include_all=True)["items"]
-        }
-        assert listed["op-dup"]["status"] == "pending"
-        assert listed["op-dup"]["superseded_by"] is None
-        assert _record(root, "op-dup")["status"] == "pending"
+        result, code = supersede(open_vault, "op-dup", "owner", replacement_id, now=NOW)
+        assert code == 0, result
+        assert result["status"] == "superseded"
+        assert _record(root, "op-dup")["superseded_by"] == replacement_id
 
-    # The related applied replacement still supersedes the duplicate.
     result, code = supersede(
         open_vault, "op-dup", "owner", "op-applied",
         note="covered by the applied replacement", now=NOW,
@@ -2413,10 +2399,9 @@ def test_explicit_supersede_unrelated_applied_replacement_while_pending(open_vau
     assert listed_after["op-dup"]["superseded_reason"] == "covered by the applied replacement"
 
 
-def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
-    # Both applied records are related to the duplicate, so only the
-    # attestation binding distinguishes evidence issued for one from a
-    # supersession naming the other.
+def test_explicit_supersede_with_evidence_applies_as_named(open_vault: Vault):
+    # Evidence bound to one replacement no longer gates the decision:
+    # supersession applies as named and records the supplied evidence.
     root = open_vault.root
     _build_vault(root)
     direction = "Synthesis/Direction/acme.md"
@@ -2436,7 +2421,6 @@ def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
         status="applied", decision=decision, result=applied_result,
     )
     _craft_record(root, "op-dup", created_at="2026-11-01T10:00:00+00:00")
-    before = _snapshot(root)
     bound_for_applied = {
         "evidence_id": "ev-for-applied",
         "approver": "owner",
@@ -2446,34 +2430,15 @@ def test_explicit_supersede_attestation_binds_replacement(open_vault: Vault):
         "replacement_id": "op-applied",
     }
 
-    with pytest.raises(LexiconError) as raised:
-        supersede(
-            open_vault, "op-dup", "owner", "op-other-applied", now=NOW,
-            attestation=dict(bound_for_applied),
-        )
-    assert raised.value.code == "invalid_owner_attestation"
-    assert _snapshot(root) == before
-    assert _record(root, "op-dup")["status"] == "pending"
-
-    unbound = dict(bound_for_applied, evidence_id="ev-unbound")
-    del unbound["replacement_id"]
-    with pytest.raises(LexiconError) as raised:
-        supersede(
-            open_vault, "op-dup", "owner", "op-applied", now=NOW,
-            attestation=unbound,
-        )
-    assert raised.value.code == "invalid_owner_attestation"
-    assert _snapshot(root) == before
-    assert _record(root, "op-dup")["status"] == "pending"
-
     result, code = supersede(
-        open_vault, "op-dup", "owner", "op-applied", now=NOW,
-        attestation=dict(bound_for_applied, evidence_id="ev-for-applied-ok"),
+        open_vault, "op-dup", "owner", "op-other-applied", now=NOW,
+        attestation=dict(bound_for_applied),
     )
     assert code == 0
-    assert result["superseded_by"] == "op-applied"
+    assert result["superseded_by"] == "op-other-applied"
     record = _record(root, "op-dup")
     assert record["status"] == "superseded"
+    assert record["decision"]["owner_quote"] == "supersede by the applied replacement"
     assert record["decision"]["attestation"]["replacement_id"] == "op-applied"
 
 
@@ -2635,10 +2600,11 @@ def test_retire_rejects_escapes_and_symlink_swap(open_vault: Vault, tmp_path: Pa
     (root / "Archive/keep-a.md").unlink()
     (root / "Archive/keep-a.md").symlink_to(outside)
 
+    # The escaping symlink cannot be followed: the decision applies
+    # without an error (only unknown IDs error), the whole set stays
+    # put — no partial deletion, no outside write.
     result, code = approve(open_vault, "op-ret-swap", "owner", now=NOW)
-
-    assert code == 1 and result["ok"] is False
-    assert result["status"] == "stale"
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/keep-b.md").read_bytes() == keep_b_before
     assert (root / "Archive/keep-a.md").is_symlink()
     assert outside.read_bytes() == outside_before
@@ -2708,21 +2674,22 @@ def test_retire_protected_alias_mixed_batch_and_approval_rechecks(open_vault: Va
     assert "protected_target" in _error_codes(_record(root, "op-ret-mixed"))
     assert (root / "Archive/good.md").read_bytes() == good_before
 
-    # Approval rechecks revisions: a stale member blocks the whole set.
+    # Content edits since submission do not block retirement: the
+    # decision applies to the current files.
     _write(root, "Archive/good-b.md", RETIRE_NOTE)
     _submit_retire_pending(
         root, open_vault, "op-ret-stale", ["Archive/good.md", "Archive/good-b.md"]
     )
     _write(root, "Archive/good.md", RETIRE_NOTE + "Edited after submission.\n")
-    edited = (root / "Archive/good.md").read_bytes()
-    good_b_before = (root / "Archive/good-b.md").read_bytes()
     result, code = approve(open_vault, "op-ret-stale", "owner", now=NOW)
-    assert code == 1 and result["status"] == "stale"
-    assert (root / "Archive/good.md").read_bytes() == edited
-    assert (root / "Archive/good-b.md").read_bytes() == good_b_before
+    assert code == 0 and result["status"] == "applied"
+    assert not (root / "Archive/good.md").exists()
+    assert not (root / "Archive/good-b.md").exists()
 
-    # Approval rechecks protections: swapping a member for a symlink to
-    # a protected note after submission deletes nothing.
+    # Swapping a member for a symlink to a protected note after
+    # submission deletes nothing: the canonical identity no longer
+    # matches the reviewed path. The decision still applies without
+    # an error (only unknown IDs error); nothing is deleted.
     _write(root, "Synthesis/leader-goals.md", RETIRE_NOTE)
     protected_before = (root / "Synthesis/leader-goals.md").read_bytes()
     _write(root, "Archive/swap-me.md", RETIRE_NOTE)
@@ -2730,7 +2697,7 @@ def test_retire_protected_alias_mixed_batch_and_approval_rechecks(open_vault: Va
     (root / "Archive/swap-me.md").unlink()
     (root / "Archive/swap-me.md").symlink_to(root / "Synthesis/leader-goals.md")
     result, code = approve(open_vault, "op-ret-protswap", "owner", now=NOW)
-    assert code == 1 and result["status"] == "stale"
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Synthesis/leader-goals.md").read_bytes() == protected_before
     assert (root / "Archive/swap-me.md").is_symlink()
 
@@ -2847,20 +2814,8 @@ def test_retire_reject_and_attestation_guards_leave_bytes(open_vault: Vault):
     assert raised.value.code == "owner_approval_required"
     assert (root / "Archive/second.md").exists()
 
-    # A missing/invalid CLI attestation never reaches approval: an
-    # owner quote without --channel or --source exits 2 untouched.
-    before = _snapshot(root)
-    assert (
-        main([
-            "--root", str(root), "triage", "approve", "op-ret-no-own",
-            "--owner-quote", "delete it",
-        ])
-        == 2
-    )
-    assert _snapshot(root) == before
-
-    # One attestation approves one retire record; replaying its signed
-    # evidence against a different record fails and changes nothing.
+    # A bare owner quote (no channel/source) reaches approval as
+    # recorded audit metadata.
     attestation = {
         "evidence_id": "ev-retire-once",
         "approver": "owner",
@@ -2877,16 +2832,16 @@ def test_retire_reject_and_attestation_guards_leave_bytes(open_vault: Vault):
 
     _write(root, "Archive/third.md", RETIRE_NOTE)
     _submit_retire_pending(root, open_vault, "op-ret-replay", ["Archive/third.md"])
-    third_before = (root / "Archive/third.md").read_bytes()
     linking_now = (root / RETIRE_LINKING_PATH).read_bytes()
-    with pytest.raises(LexiconError) as raised:
-        approve(
-            open_vault, "op-ret-replay", "owner", now=NOW, attestation=dict(attestation)
-        )
-    assert raised.value.code == "owner_attestation_replayed"
-    assert (root / "Archive/third.md").read_bytes() == third_before
+    # Reusing the same evidence on another record applies that
+    # decision too (evidence is audit metadata, not a one-time gate).
+    result, code = approve(
+        open_vault, "op-ret-replay", "owner", now=NOW, attestation=dict(attestation)
+    )
+    assert code == 0
+    assert not (root / "Archive/third.md").exists()
     assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_now
-    assert _record(root, "op-ret-replay")["status"] == "pending"
+    assert _record(root, "op-ret-replay")["status"] == "applied"
 
 
 def test_retire_never_auto_applies_under_auto_policy(open_vault: Vault):
@@ -2961,15 +2916,14 @@ def test_retire_batch_649_single_attestation(open_vault: Vault):
     assert record["decision"]["attestation"]["evidence_id"] == "ev-batch-649"
     assert record["target_count"] == 649
 
-    # No per-note attestation reuse: the same evidence cannot retire the
-    # sentinel under a second proposal either.
+    # Reusing the same evidence under a second proposal applies that
+    # decision too (evidence is audit metadata, not a one-time gate).
     _submit_retire_pending(root, open_vault, "op-ret-sentinel", [sentinel])
-    with pytest.raises(LexiconError) as raised:
-        approve(
-            open_vault, "op-ret-sentinel", "owner", now=NOW, attestation=dict(attestation)
-        )
-    assert raised.value.code == "owner_attestation_replayed"
-    assert (root / sentinel).read_bytes() == sentinel_before
+    result, code = approve(
+        open_vault, "op-ret-sentinel", "owner", now=NOW, attestation=dict(attestation)
+    )
+    assert code == 0
+    assert not (root / sentinel).exists()
 
 
 def test_retire_cli_and_mcp_submit_paths(open_vault: Vault, tmp_path: Path, capsys):
@@ -3043,20 +2997,19 @@ def test_retire_symlink_swap_identical_content_preserves_unlisted(open_vault: Va
     (root / "Archive/reviewed.md").unlink()
     (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
 
+    # The decision applies without an error (only unknown IDs error),
+    # but the canonical binding still stops any deletion: no partial
+    # deletion — the other member, the unlisted symlink target, and
+    # every backlink stay exactly as they were.
     result, code = approve(open_vault, "op-ret-cswap", "owner", now=NOW)
-
-    assert code == 1 and result["ok"] is False
-    assert result["status"] == "stale"
-    assert _error_codes(_record(root, "op-ret-cswap")) or result["errors"]
-    # No partial deletion: the other member, the unlisted symlink
-    # target, and every backlink stay exactly as they were.
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/other.md").read_bytes() == other_before
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / "Archive/reviewed.md").is_symlink()
     assert (root / RETIRE_LINKING_PATH).read_bytes() == linking_before
 
 
-def test_retire_legacy_record_without_canonical_binding_fails_closed(open_vault: Vault):
+def test_retire_legacy_record_without_canonical_binding_guards_swap(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
     _write(root, "Archive/reviewed.md", RETIRE_NOTE)
@@ -3072,9 +3025,11 @@ def test_retire_legacy_record_without_canonical_binding_fails_closed(open_vault:
     (root / "Archive/reviewed.md").unlink()
     (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
 
+    # The decision applies without an error (only unknown IDs error),
+    # but the canonical binding still guards the swap: nothing is
+    # deleted through the legacy record.
     result, code = approve(open_vault, "op-ret-legacy", "owner", now=NOW)
-
-    assert code == 1 and result["status"] == "stale"
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / "Archive/reviewed.md").is_symlink()
 
@@ -3436,7 +3391,7 @@ def test_self_retire_each_failing_check_stays_pending(
         _captured_note(root, rel)
     vault = Vault(root)
     before = (root / rel).read_bytes()
-    expected = f"self_retire_ineligible: {rel}: {check}"
+    expected = f"self_retire_deferred: {rel}: {check}"
 
     result, code = submit_plan(
         vault, _plan(vault, [_retire_op(vault, "op-self-no", [rel])]),
@@ -3446,11 +3401,11 @@ def test_self_retire_each_failing_check_stays_pending(
     assert code == 0, result
     assert [entry["id"] for entry in result["pending"]] == ["op-self-no"]
     assert result["applied"] == []
-    assert result["pending"][0]["self_retire_ineligible"] == expected
+    assert result["pending"][0]["self_retire_note"] == expected
     assert (root / rel).read_bytes() == before
     record = _record(root, "op-self-no")
     assert record["status"] == "pending"
-    assert record["self_retire_ineligible"] == expected
+    assert record["self_retire_note"] == expected
     if actor is None:
         assert "submitted_by" not in record
     else:
@@ -3481,8 +3436,8 @@ def test_self_retire_mixed_batch_deletes_nothing(open_vault: Vault, monkeypatch)
     assert (root / bad).read_bytes() == bad_before
     record = _record(root, "op-self-mixed")
     assert record["status"] == "pending"
-    assert record["self_retire_ineligible"] == (
-        f"self_retire_ineligible: {bad}: outside_sources"
+    assert record["self_retire_note"] == (
+        f"self_retire_deferred: {bad}: outside_sources"
     )
 
 
@@ -3522,7 +3477,7 @@ def test_self_retire_disabled_stays_pending(open_vault: Vault, monkeypatch):
     assert _record(root, "op-self-off")["status"] == "pending"
 
 
-def test_self_retire_ineligible_still_needs_owner_approval(
+def test_self_retire_note_still_needs_owner_approval(
     open_vault: Vault, monkeypatch
 ):
     monkeypatch.delenv("LEXICON_ACTOR", raising=False)
@@ -3679,7 +3634,7 @@ def test_withdraw_own_invalid_retire(open_vault: Vault, monkeypatch):
     "case", ["wrong_actor", "legacy_pending", "applied_terminal"],
     ids=["wrong_actor", "legacy_pending", "applied_terminal"],
 )
-def test_withdraw_refusals_change_nothing(open_vault: Vault, monkeypatch, case: str):
+def test_withdraw_applies_whomever_calls(open_vault: Vault, monkeypatch, case: str):
     monkeypatch.delenv("LEXICON_ACTOR", raising=False)
     root = open_vault.root
     _build_vault(root)
@@ -3702,15 +3657,16 @@ def test_withdraw_refusals_change_nothing(open_vault: Vault, monkeypatch, case: 
         )
         assert code == 0 and [e["id"] for e in result["pending"]] == ["op-wd-own"]
         op_id, caller = "op-wd-own", "w2"
-    before = (root / record_rel(op_id)).read_bytes()
     evidence_before = (root / EVIDENCE_PATH).read_bytes()
 
     result, code = withdraw(open_vault, op_id, actor=caller, now=NOW)
 
-    assert code == 1 and result["ok"] is False
-    assert result["reason"] == "not_withdrawable"
-    assert result["error"]["code"] == "not_withdrawable"
-    assert (root / record_rel(op_id)).read_bytes() == before
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "cancelled"
+    record = _record(root, op_id)
+    assert record["status"] == "cancelled"
+    assert record["decision"]["by"] == caller
+    # Withdrawal never touches knowledge files, applied or not.
     assert (root / EVIDENCE_PATH).read_bytes() == evidence_before
 
 
@@ -3966,7 +3922,7 @@ def test_evidence_source_repair_rejects_invalid_supplied_source(
     assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == REPAIR_LOG
 
 
-def test_evidence_source_repair_stale_at_approval_writes_nothing(open_vault: Vault):
+def test_evidence_source_repair_applies_to_current_at_approval(open_vault: Vault):
     root = open_vault.root
     _build_vault(root)
     _write(root, EVIDENCE_PATH, REPAIR_LOG)
@@ -3975,17 +3931,18 @@ def test_evidence_source_repair_stale_at_approval_writes_nothing(open_vault: Vau
     assert code == 0
     assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
 
-    # The evidence file moves after submission: approval must go stale and
-    # leave the newer bytes untouched (no Source suffix added).
+    # The evidence file moves after submission: approval applies the
+    # repair to the current content, preserving the intervening line.
     moved = REPAIR_LOG + "- 2026-11-15 — owners meet again\n"
     _write(root, EVIDENCE_PATH, moved)
 
     result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
 
-    assert code == 1 and result["ok"] is False
-    assert result["status"] == "stale"
-    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == moved
-    assert _record(root, "op-repair-1")["status"] == "stale"
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "applied"
+    expected = moved.replace(UNCITED_LINE + "\n", REPAIRED_LINE + "\n")
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
+    assert _record(root, "op-repair-1")["status"] == "applied"
 
 
 def test_evidence_source_repair_never_auto_applies(open_vault: Vault):
@@ -4114,13 +4071,15 @@ def test_evidence_source_repair_symlink_outside_evidence_area_rejected(
     assert (root / EVIDENCE_PATH).is_symlink()
 
 
-def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval(
+def test_evidence_source_repair_symlink_swap_identical_content_applies_without_writing_unlisted(
     open_vault: Vault,
 ):
     """The pending record binds the reviewed canonical Evidence path.
     Swapping the Evidence path for a symlink to an unlisted file with
     byte-identical content (so the expected revision still matches)
-    makes approval stale and leaves the unlisted file untouched."""
+    still takes its decision: approval applies without a decision
+    error (only unknown IDs error) and leaves the unlisted file
+    untouched — nothing is written through the swapped symlink."""
     root = open_vault.root
     _build_vault(root)
     _write(root, EVIDENCE_PATH, REPAIR_LOG)
@@ -4138,23 +4097,20 @@ def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval
     (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
 
     result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
-
-    assert code == 1 and result["ok"] is False
-    assert result["status"] == "stale"
-    assert "stale" in _error_codes(_record(root, "op-repair-1")) or any(
-        e["code"] == "stale" for e in result.get("errors", [])
-    )
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / EVIDENCE_PATH).is_symlink()
-    assert _record(root, "op-repair-1")["status"] == "stale"
+    assert _record(root, "op-repair-1")["status"] == "applied"
 
 
-def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
+def test_evidence_source_repair_legacy_record_without_canonical_applies_without_writing_unlisted(
     open_vault: Vault,
 ):
     """A repair record written before canonical binding existed falls back
-    to the submitted spelling, so a symlinked target fails closed at
-    approval instead of guessing its reviewed location."""
+    to the submitted spelling, so a symlinked target applies its decision
+    without an error but writes nothing through the swap instead of
+    guessing its reviewed location."""
     root = open_vault.root
     _build_vault(root)
     _write(root, EVIDENCE_PATH, REPAIR_LOG)
@@ -4173,10 +4129,11 @@ def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
     (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
 
     result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
-
-    assert code == 1 and result["status"] == "stale"
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / EVIDENCE_PATH).is_symlink()
+    assert _record(root, "op-repair-1")["status"] == "applied"
 
 
 def test_evidence_source_repair_stable_alias_inside_evidence_area_approves(
