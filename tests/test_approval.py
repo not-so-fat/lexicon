@@ -306,7 +306,12 @@ def test_approve_after_target_change_applies_to_current(open_vault: Vault):
     assert decision["ok"] is True
     assert decision["status"] == "applied"
     assert SYNTHESIS_PATH in decision["applied_paths"]
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW
+    # The proposal applies and the intervening owner note survives:
+    # on a three-way conflict the intervening lines are preserved
+    # alongside the proposed lines, never discarded wholesale.
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == (
+        SYNTHESIS_NEW + "Owner note added after submission.\n"
+    )
     record = _record(root, "op-syn-s")
     assert record["status"] == "applied"
     assert record["decision"]["decision"] == "approved"

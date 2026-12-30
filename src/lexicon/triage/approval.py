@@ -114,6 +114,27 @@ def _decision_record(
     return value
 
 
+def _append_decision(record: dict, decision: dict) -> None:
+    """Record ``decision`` as the latest decision and append it to the trail.
+
+    ``record["decision"]`` always holds the newest decision (the shape
+    existing readers use), while ``record["decisions"]`` is the
+    append-only trail :func:`decision_history` reads, so a reject
+    followed by an approve shows both entries instead of the second
+    overwriting the first. A legacy record carrying only ``decision``
+    seeds the trail with that decision before the new one is appended.
+    """
+    trail = record.get("decisions")
+    trail = list(trail) if isinstance(trail, list) else []
+    if not trail:
+        prior = record.get("decision")
+        if isinstance(prior, dict) and prior:
+            trail.append(dict(prior))
+    trail.append(dict(decision))
+    record["decisions"] = trail
+    record["decision"] = decision
+
+
 def _audit_log_suffix(decision: dict) -> str:
     """Audit lines (quote/source/channel) appended to a decision log line."""
     lines = ""
@@ -321,7 +342,7 @@ def approve(
                 base_content=base_content,
             )
             record["status"] = "applied"
-            record["decision"] = decision
+            _append_decision(record, decision)
             record["result"] = {
                 "applied_paths": applied["applied_paths"],
                 "result_revision": applied["result_revision"],
@@ -483,7 +504,7 @@ def reject(
             "rejected", decided_by, stamped, note, attestation, audit
         )
         record["status"] = "rejected"
-        record["decision"] = decision
+        _append_decision(record, decision)
         record["updated_at"] = stamped
         cancelled = _cancel_dependents(by_id, op_id, stamped, "rejected")
         stamp = moment.strftime("%Y-%m-%d %H:%M")
@@ -597,7 +618,7 @@ def withdraw(
         for key, value in merged_audit.items():
             decision[key] = value
         record["status"] = "cancelled"
-        record["decision"] = decision
+        _append_decision(record, decision)
         record.setdefault("errors", []).append(
             {"code": "withdrawn", "message": f"withdrawn by {decided_by}"}
         )
@@ -698,7 +719,7 @@ def supersede(
             "superseded", decided_by, stamped, note, attestation, audit
         )
         marked = mark_superseded(record, replacement_id, stamped)
-        marked["decision"] = decision
+        _append_decision(marked, decision)
         if note:
             marked["superseded_reason"] = note
         stamp = moment.strftime("%Y-%m-%d %H:%M")
@@ -758,31 +779,53 @@ def decision_history_commit(vault: Vault, op_id: str, verb: str) -> str | None:
 def decision_history(vault: Vault, op_id: str | None = None) -> dict:
     """Audit view of applied triage decisions.
 
-    One entry per decided record: decision time, actor, action, record
-    ID, the supplied quote/source/note, and the resulting vault commit
-    (resolved from git log by the decision commit subject). ``op_id``
-    limits the view to one record.
+    One entry per applied decision: decision time, actor, action,
+    record ID, the supplied quote/source/note, and the resulting vault
+    commit (resolved from git log by the decision commit subject).
+    Every decision ever taken on a record appears — the view reads the
+    append-only ``decisions`` trail (falling back to the single latest
+    ``decision`` on legacy records), so a reject followed by an approve
+    shows both entries, each matched to its own decision commit.
+    ``op_id`` limits the view to one record.
     """
-    entries: list[dict] = []
     subjects = _git_subjects(vault)
+    # Newest-first commits per (verb, record ID), consumed from the
+    # newest decision backwards so repeated verbs on one record each
+    # resolve to their own commit.
+    commits_by_key: dict[tuple[str, str], list[str]] = {}
+    for commit, subject in subjects:
+        verb, sep, rid = subject.partition(" ")
+        if sep and verb in ("approve", "reject", "withdraw", "supersede"):
+            commits_by_key.setdefault((verb, rid.split(" ")[0]), []).append(commit)
+    collected: list[tuple[int, dict]] = []
+    seq = 0
     for record in load_records(vault):
-        decision = record.get("decision")
-        if not isinstance(decision, dict) or not decision:
-            continue
         rid = record.get("id")
         if op_id is not None and rid != op_id:
             continue
-        raw_action = decision.get("decision") or decision.get("action") or ""
-        verb = _VERB_BY_DECISION.get(str(raw_action), str(raw_action))
-        attestation = decision.get("attestation") or {}
-        commit = None
-        prefix = f"{verb} {rid}"
-        for candidate, subject in subjects:
-            if subject == prefix or subject.startswith(prefix + " "):
-                commit = candidate
-                break
-        entries.append(
-            {
+        trail = record.get("decisions")
+        if isinstance(trail, list) and trail:
+            decisions = [d for d in trail if isinstance(d, dict) and d]
+        else:
+            decision = record.get("decision")
+            decisions = [decision] if isinstance(decision, dict) and decision else []
+        # Assign commits newest-decision-first within this record.
+        used: dict[tuple[str, str], int] = {}
+        commit_for: list[str | None] = [None] * len(decisions)
+        for index in range(len(decisions) - 1, -1, -1):
+            raw = decisions[index].get("decision") or decisions[index].get("action") or ""
+            verb = _VERB_BY_DECISION.get(str(raw), str(raw))
+            key = (verb, str(rid))
+            position = used.get(key, 0)
+            pool = commits_by_key.get(key, [])
+            if position < len(pool):
+                commit_for[index] = pool[position]
+            used[key] = position + 1
+        for index, decision in enumerate(decisions):
+            raw_action = decision.get("decision") or decision.get("action") or ""
+            verb = _VERB_BY_DECISION.get(str(raw_action), str(raw_action))
+            attestation = decision.get("attestation") or {}
+            collected.append((seq, {
                 "id": rid,
                 "action": verb,
                 "actor": decision.get("by") or decision.get("actor"),
@@ -794,9 +837,9 @@ def decision_history(vault: Vault, op_id: str | None = None) -> dict:
                 or attestation.get("source_ref")
                 or attestation.get("source"),
                 "channel": decision.get("channel") or attestation.get("channel"),
-                "commit": commit,
+                "commit": commit_for[index],
                 "status": record.get("status"),
-            }
-        )
-    entries.sort(key=lambda e: (str(e["at"] or ""), str(e["id"])))
-    return {"ok": True, "entries": entries}
+            }))
+            seq += 1
+    collected.sort(key=lambda pair: (str(pair[1]["at"] or ""), pair[0]))
+    return {"ok": True, "entries": [entry for _seq, entry in collected]}

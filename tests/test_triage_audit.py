@@ -210,7 +210,7 @@ def test_approve_applies_for_every_actor_and_metadata_variant(
 
 
 @pytest.mark.parametrize("actor", ACTORS)
-@pytest.mark.parametrize("variant", ["bare", "all"])
+@pytest.mark.parametrize("variant", ["bare", "quote", "source", "note", "all"])
 def test_reject_applies_for_every_actor(open_vault: Vault, capsys, actor: str, variant: str):
     root = open_vault.root
     _build(root)
@@ -229,7 +229,7 @@ def test_reject_applies_for_every_actor(open_vault: Vault, capsys, actor: str, v
 
 
 @pytest.mark.parametrize("actor", ACTORS)
-@pytest.mark.parametrize("variant", ["bare", "all"])
+@pytest.mark.parametrize("variant", ["bare", "quote", "source", "note", "all"])
 def test_retire_applies_for_every_actor(open_vault: Vault, capsys, actor: str, variant: str):
     root = open_vault.root
     _build(root)
@@ -249,7 +249,7 @@ def test_retire_applies_for_every_actor(open_vault: Vault, capsys, actor: str, v
 
 
 @pytest.mark.parametrize("actor", ACTORS)
-@pytest.mark.parametrize("variant", ["bare", "all"])
+@pytest.mark.parametrize("variant", ["bare", "quote", "source", "note", "all"])
 def test_withdraw_applies_for_every_actor(open_vault: Vault, capsys, actor: str, variant: str):
     root = open_vault.root
     _build(root)
@@ -416,6 +416,135 @@ def test_approve_edit_rebases_preserving_intervening_edits(open_vault: Vault, ca
     merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
     assert "as rewritten by the proposal" in merged
     assert "edited meanwhile" in merged
+
+
+def test_approve_edit_conflict_preserves_intervening_and_proposed_edits(
+    open_vault: Vault, capsys
+):
+    root = open_vault.root
+    _build(root)
+    base_text = (
+        "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+        "# Acme\n\nAlpha paragraph, unchanged by the proposal.\n\n"
+        "Beta paragraph, original wording.\n"
+    )
+    proposed_text = base_text.replace(
+        "Beta paragraph, original wording.",
+        "Beta paragraph, as rewritten by the proposal.",
+    )
+    (root / SYNTHESIS_PATH).write_text(base_text, encoding="utf-8")
+    vault = Vault(root)
+    op = _synthesis_op(vault, "op-syn")
+    op["content"] = proposed_text
+    _submit(root, op)
+    # Intervening edits: one in a region the proposal does not touch,
+    # and one to the very paragraph the proposal rewrites (a real
+    # three-way conflict). Neither intervening edit may be discarded.
+    current = base_text.replace(
+        "Alpha paragraph, unchanged by the proposal.",
+        "Alpha paragraph, edited meanwhile.",
+    ).replace(
+        "Beta paragraph, original wording.",
+        "Beta paragraph, edited meanwhile too.",
+    )
+    (root / SYNTHESIS_PATH).write_text(current, encoding="utf-8")
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-syn", "--actor", "leader"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
+    assert "<<<<<<<" not in merged and ">>>>>>>" not in merged
+    assert "Alpha paragraph, edited meanwhile." in merged
+    assert "Beta paragraph, edited meanwhile too." in merged
+    assert "Beta paragraph, as rewritten by the proposal." in merged
+
+
+def test_approve_protected_retire_target_applies_without_error(open_vault: Vault, capsys):
+    root = open_vault.root
+    _build(root)
+    protected = "Synthesis/leader-goals.md"
+    _write(root, protected, IDEA_BODY)
+    result = _submit(root, _retire_op(Vault(root), "op-prot", protected))
+    assert [e["id"] for e in result["invalid"]] == ["op-prot"]
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-prot", "--actor", "owner"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    # The protected note itself is never deleted, but the known
+    # proposal takes its decision without a decision error.
+    assert (root / protected).read_text(encoding="utf-8") == IDEA_BODY
+    assert _record(root, "op-prot")["status"] == "applied"
+
+
+def test_approve_retire_swapped_to_protected_applies_without_error(
+    open_vault: Vault, capsys
+):
+    root = open_vault.root
+    _build(root)
+    protected = "Synthesis/leader-goals.md"
+    _write(root, protected, IDEA_BODY)
+    rel = "Archive/swap-me.md"
+    _write(root, rel, IDEA_BODY)
+    result = _submit(root, _retire_op(Vault(root), "op-swap", rel))
+    assert [e["id"] for e in result["pending"]] == ["op-swap"]
+    (root / rel).unlink()
+    (root / rel).symlink_to(root / protected)
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-swap", "--actor", "worker"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    assert (root / protected).read_text(encoding="utf-8") == IDEA_BODY
+    assert (root / rel).is_symlink()
+    assert _record(root, "op-swap")["status"] == "applied"
+
+
+def test_history_shows_reject_then_approve_as_two_entries(open_vault: Vault, capsys):
+    root = open_vault.root
+    _build(root)
+    _git_init(root)
+    _submit(root, _synthesis_op(Vault(root), "op-syn"))
+
+    code, _payload, text = _cli(
+        root, capsys, "triage", "reject", "op-syn", "--actor", "worker",
+        "--note", "first decision",
+    )
+    assert code == 0, text
+    code, _payload, text = _cli(
+        root, capsys, "triage", "approve", "op-syn", "--actor", "leader",
+        "--owner-quote", QUOTE, "--source", SOURCE, "--note", "second decision",
+    )
+    assert code == 0, text
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW
+
+    code, history, text = _cli(root, capsys, "triage", "history")
+    assert code == 0, text
+    entries = [e for e in history["entries"] if e["id"] == "op-syn"]
+    assert len(entries) == 2
+    by_note = {e["note"]: e for e in entries}
+    assert set(by_note) == {"first decision", "second decision"}
+    assert by_note["first decision"]["action"] == "reject"
+    assert by_note["first decision"]["actor"] == "worker"
+    assert by_note["second decision"]["action"] == "approve"
+    assert by_note["second decision"]["actor"] == "leader"
+    assert by_note["second decision"]["owner_quote"] == QUOTE
+    assert by_note["second decision"]["source"] == SOURCE
+    log = _git(root, "log", "--format=%H%x00%s").stdout
+    subjects = {
+        line.split("\x00", 1)[0]: line.split("\x00", 1)[1]
+        for line in log.splitlines() if "\x00" in line
+    }
+    for entry in entries:
+        assert entry["commit"] in subjects
+        assert subjects[entry["commit"]].removeprefix("lexicon: ").startswith(
+            f"{entry['action']} op-syn"
+        )
+    assert by_note["first decision"]["commit"] != by_note["second decision"]["commit"]
 
 
 def test_history_shows_one_audit_entry_per_decision_with_commit(

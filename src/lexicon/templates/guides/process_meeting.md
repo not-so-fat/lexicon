@@ -295,7 +295,8 @@ Tell the user: transcripts fetched, notes created (paths), evidence
 appended (files and pending IDs from `lexicon triage pending`), and
 the lint result. Remind them that triage (interactive recap plus the
 Ideas queue) is a separate owner-kicked step — not part of this batch
-run. Approval stays owner-only (see below).
+run. Deciding proposals is a separate step, taken by whoever holds
+the decision (see below).
 
 ## Owner approval boundary
 

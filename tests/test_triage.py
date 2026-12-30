@@ -1781,7 +1781,13 @@ def test_new_pending_supersedes_older_pending_same_target(open_vault: Vault):
     decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
     assert code == 0
     assert decided["status"] == "applied"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+    # Both decisions applied: the second proposal lands and the
+    # intervening "New read" line from the first applied proposal is
+    # preserved alongside it, never discarded on conflict.
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == (
+        SYNTHESIS_NEW_2
+        + "New read after the pilot decision, backed by [[log]].\n"
+    )
 
 
 def test_supersession_leaves_other_target_and_decided_records(open_vault: Vault):
@@ -2125,7 +2131,13 @@ def test_submit_via_symlink_alias_supersedes_real_target(open_vault: Vault):
     decided, code = approve(open_vault, "op-syn-b", decided_by="owner")
     assert code == 0
     assert decided["status"] == "applied"
-    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == SYNTHESIS_NEW_2
+    # Both decisions applied: the second proposal lands and the
+    # intervening "New read" line from the first applied proposal is
+    # preserved alongside it, never discarded on conflict.
+    assert (root / SYNTHESIS_PATH).read_text(encoding="utf-8") == (
+        SYNTHESIS_NEW_2
+        + "New read after the pilot decision, backed by [[log]].\n"
+    )
     assert (root / "Synthesis/alias.md").is_symlink()
 
 
@@ -2588,11 +2600,11 @@ def test_retire_rejects_escapes_and_symlink_swap(open_vault: Vault, tmp_path: Pa
     (root / "Archive/keep-a.md").unlink()
     (root / "Archive/keep-a.md").symlink_to(outside)
 
-    # The escaping symlink cannot be followed: approval errors and
-    # the whole set stays put — no partial deletion, no outside write.
-    with pytest.raises(LexiconError) as raised:
-        approve(open_vault, "op-ret-swap", "owner", now=NOW)
-    assert raised.value.code == "path_outside_vault"
+    # The escaping symlink cannot be followed: the decision applies
+    # without an error (only unknown IDs error), the whole set stays
+    # put — no partial deletion, no outside write.
+    result, code = approve(open_vault, "op-ret-swap", "owner", now=NOW)
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/keep-b.md").read_bytes() == keep_b_before
     assert (root / "Archive/keep-a.md").is_symlink()
     assert outside.read_bytes() == outside_before
@@ -2676,16 +2688,16 @@ def test_retire_protected_alias_mixed_batch_and_approval_rechecks(open_vault: Va
 
     # Swapping a member for a symlink to a protected note after
     # submission deletes nothing: the canonical identity no longer
-    # matches the reviewed path.
+    # matches the reviewed path. The decision still applies without
+    # an error (only unknown IDs error); nothing is deleted.
     _write(root, "Synthesis/leader-goals.md", RETIRE_NOTE)
     protected_before = (root / "Synthesis/leader-goals.md").read_bytes()
     _write(root, "Archive/swap-me.md", RETIRE_NOTE)
     _submit_retire_pending(root, open_vault, "op-ret-protswap", ["Archive/swap-me.md"])
     (root / "Archive/swap-me.md").unlink()
     (root / "Archive/swap-me.md").symlink_to(root / "Synthesis/leader-goals.md")
-    with pytest.raises(LexiconError) as raised:
-        approve(open_vault, "op-ret-protswap", "owner", now=NOW)
-    assert raised.value.code == "protected_target"
+    result, code = approve(open_vault, "op-ret-protswap", "owner", now=NOW)
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Synthesis/leader-goals.md").read_bytes() == protected_before
     assert (root / "Archive/swap-me.md").is_symlink()
 
@@ -2985,11 +2997,12 @@ def test_retire_symlink_swap_identical_content_preserves_unlisted(open_vault: Va
     (root / "Archive/reviewed.md").unlink()
     (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
 
-    with pytest.raises(LexiconError) as raised:
-        approve(open_vault, "op-ret-cswap", "owner", now=NOW)
-    assert raised.value.code == "stale"
-    # No partial deletion: the other member, the unlisted symlink
-    # target, and every backlink stay exactly as they were.
+    # The decision applies without an error (only unknown IDs error),
+    # but the canonical binding still stops any deletion: no partial
+    # deletion — the other member, the unlisted symlink target, and
+    # every backlink stay exactly as they were.
+    result, code = approve(open_vault, "op-ret-cswap", "owner", now=NOW)
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/other.md").read_bytes() == other_before
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / "Archive/reviewed.md").is_symlink()
@@ -3012,9 +3025,11 @@ def test_retire_legacy_record_without_canonical_binding_guards_swap(open_vault: 
     (root / "Archive/reviewed.md").unlink()
     (root / "Archive/reviewed.md").symlink_to(root / "Archive/unlisted.md")
 
-    with pytest.raises(LexiconError) as raised:
-        approve(open_vault, "op-ret-legacy", "owner", now=NOW)
-    assert raised.value.code == "stale"
+    # The decision applies without an error (only unknown IDs error),
+    # but the canonical binding still guards the swap: nothing is
+    # deleted through the legacy record.
+    result, code = approve(open_vault, "op-ret-legacy", "owner", now=NOW)
+    assert code == 0 and result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / "Archive/reviewed.md").is_symlink()
 

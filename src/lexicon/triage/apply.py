@@ -441,14 +441,83 @@ def _is_frozen_backlink_path(rel: str) -> bool:
     )
 
 
+def _resolve_conflict_markers(merged: str, base_lines: set[str]) -> str:
+    """Resolve ``git merge-file`` conflict markers without losing edits.
+
+    Each conflict block keeps its proposed-side lines (the decision
+    applies in place) plus the current-side lines that are not in the
+    base text — intervening edits made after the proposal was
+    reviewed. Current-side lines identical to the base are the
+    pre-proposal wording the proposal replaced, so they are not
+    resurrected. The conflict markers themselves are removed. Text
+    outside conflict blocks passes through unchanged.
+    """
+    out: list[str] = []
+    side: list[str] | None = None  # lines of the side being collected
+    current_side: list[str] = []
+    proposed_side: list[str] = []
+    for line in merged.splitlines(keepends=True):
+        if line.startswith("<<<<<<<"):
+            side = current_side = []
+            proposed_side = []
+            continue
+        if side is not None and line.startswith("======="):
+            side = proposed_side
+            continue
+        if side is not None and line.startswith(">>>>>>>"):
+            seen: set[str] = set()
+            for kept in proposed_side:
+                if kept not in seen:
+                    seen.add(kept)
+                    out.append(kept)
+            for kept in current_side:
+                if kept not in base_lines and kept not in seen:
+                    seen.add(kept)
+                    out.append(kept)
+            side = None
+            continue
+        if side is None:
+            out.append(line)
+        else:
+            side.append(line)
+    if side is not None:  # unterminated marker: keep what was collected
+        out.extend(proposed_side)
+        out.extend(line for line in current_side if line not in base_lines)
+    return "".join(out)
+
+
+def _union_fallback(base: str, current: str, proposed: str) -> str:
+    """Merge without git: proposed content plus intervening additions.
+
+    Lines that exist in ``current`` but not in ``base`` or ``proposed``
+    (edits made after the proposal was reviewed) are appended, so they
+    survive even when ``git merge-file`` is unavailable.
+    """
+    base_lines = set(base.splitlines(keepends=True))
+    proposed_lines = set(proposed.splitlines(keepends=True))
+    extra = [
+        line
+        for line in current.splitlines(keepends=True)
+        if line not in base_lines and line not in proposed_lines
+    ]
+    if not extra:
+        return proposed
+    merged = proposed
+    if merged and not merged.endswith("\n"):
+        merged += "\n"
+    return merged + "".join(extra)
+
+
 def three_way_merge(base: str, current: str, proposed: str) -> str:
     """Merge ``proposed`` onto ``current``, both derived from ``base``.
 
     Uses ``git merge-file`` on scratch files outside the vault: edits
     made to the file after the proposal was reviewed (``current``)
-    survive alongside the proposed changes. On a genuine conflict, or
-    when git is unavailable, the proposed content wins — a decision
-    always applies, and git history keeps the prior content reversible.
+    survive alongside the proposed changes. On a genuine conflict the
+    conflicted hunks keep both sides (:func:`_resolve_conflict_markers`)
+    rather than discarding the intervening edits, and when git is
+    unavailable a union fallback (:func:`_union_fallback`) preserves
+    them instead of returning the proposed content wholesale.
     """
     if base == current:
         return proposed
@@ -471,12 +540,20 @@ def three_way_merge(base: str, current: str, proposed: str) -> str:
                 capture_output=True,
                 text=True,
             )
-            if proc.returncode == 0:
+            try:
                 with open(paths["current"], encoding="utf-8") as fh:
-                    return fh.read()
+                    merged = fh.read()
+            except OSError:
+                merged = ""
+            if proc.returncode == 0:
+                return merged
+            if "<<<<<<<" in merged:
+                return _resolve_conflict_markers(
+                    merged, set(base.splitlines(keepends=True))
+                )
     except OSError:
         pass
-    return proposed
+    return _union_fallback(base, current, proposed)
 
 
 def compute_proposal(
@@ -864,22 +941,29 @@ def apply_record(
         )
     if change_type == "note_retire":
         members: list[tuple[str, str]] = []
+        member_bound: list[str] = []
         bound = retire_canonical_targets(record)
         for rel, canonical in zip(retire_targets(record), bound, strict=True):
             if apply_to_current:
-                # Apply to current content: the reviewed canonical path
-                # identity still binds (a post-review symlink swap
-                # deletes nothing), but content edits since submission
-                # do not block the retirement, and a member already
-                # gone is simply done.
-                blocked = retire_blocked_reason(vault, rel)
-                if blocked is not None:
-                    raise LexiconError("protected_target", blocked)
-                _check_member_canonical(vault, rel, canonical)
+                # Apply to current content: a member that is protected
+                # or whose canonical path no longer matches the
+                # reviewed identity deletes nothing — and, like every
+                # member already gone, never turns a decision on a
+                # known record into an error. Only an unknown record
+                # ID produces a decision error. If any member cannot
+                # be retired the whole set stays put (no partial
+                # deletion), mirroring the reviewed batch semantics.
+                if retire_blocked_reason(vault, rel) is not None:
+                    return {"applied_paths": [], "result_revision": None}
+                try:
+                    _check_member_canonical(vault, rel, canonical)
+                except LexiconError:
+                    return {"applied_paths": [], "result_revision": None}
                 path = vault.resolve_path(rel)
                 current = path.read_text(encoding="utf-8") if path.is_file() else None
                 if current is not None:
                     members.append((rel, current))
+                    member_bound.append(canonical)
                 continue
             blocked = retire_blocked_reason(vault, rel)
             if blocked is not None:
@@ -890,11 +974,12 @@ def apply_record(
             if current is None:
                 raise LexiconError("not_found", f"no such file: {rel}")
             members.append((rel, current))
+            member_bound.append(canonical)
         if not members:
             if apply_to_current:
                 return {"applied_paths": list(retire_targets(record)), "result_revision": None}
             raise LexiconError("missing_field", "note_retire needs at least one target")
-        return _apply_retired_set(vault, session, members, bound)
+        return _apply_retired_set(vault, session, members, member_bound)
     path = vault.resolve_path(target)
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if is_retirement(change_type, payload):
@@ -905,7 +990,17 @@ def apply_record(
         bound = retire_canonical_targets(record)
         # The reviewed canonical path identity binds in both modes;
         # applying to current content only drops content-version checks.
-        _check_member_canonical(vault, str(target), bound[0])
+        # In current-content mode a canonical mismatch deletes nothing
+        # and is not a decision error for a known record.
+        if apply_to_current:
+            if retire_blocked_reason(vault, str(target)) is not None:
+                return {"applied_paths": [], "result_revision": None}
+            try:
+                _check_member_canonical(vault, str(target), bound[0])
+            except LexiconError:
+                return {"applied_paths": [], "result_revision": None}
+        else:
+            _check_member_canonical(vault, str(target), bound[0])
         return _apply_retired(vault, session, target, current, bound)
     if apply_to_current and current is None and change_type == "idea_status":
         current = ""
