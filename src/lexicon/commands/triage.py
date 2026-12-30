@@ -66,11 +66,11 @@ def register(subparsers) -> None:
     submit_parser.set_defaults(func=run_submit)
     withdraw_parser = nested.add_parser(
         "withdraw",
-        help="Withdraw your own submitted item (no owner approval).",
+        help="Withdraw any submitted item (any actor).",
         description=(
-            "Cancel your own pending, waiting, invalid, or stale record "
-            "(or a legacy invalid/stale record with no submitted_by). "
-            "No knowledge file changes."
+            "Cancel any pending, waiting, invalid, stale, or applied "
+            "record, plus its dependents. No knowledge file changes. "
+            + DECISION_HELP
         ),
     )
     withdraw_parser.add_argument("id", help="Approval item ID.")

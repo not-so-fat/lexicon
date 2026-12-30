@@ -504,6 +504,104 @@ def test_approve_retire_swapped_to_protected_applies_without_error(
     assert _record(root, "op-swap")["status"] == "applied"
 
 
+_UNCITED = "- 2026-11-12 — held the follow-up review"
+_REPAIR_LOG = (
+    "# Evidence (append-only)\n"
+    "- 2026-11-10 — kickoff held — Source: [[chat1]]\n"
+    f"{_UNCITED}\n"
+    "- 2026-11-14 — named the next owner — Source: [[chat1]]\n"
+)
+
+
+@pytest.mark.parametrize("actor", ACTORS)
+def test_approve_evidence_repair_after_symlink_swap_applies_for_every_actor(
+    open_vault: Vault, capsys, actor: str
+):
+    # A path swap after proposal creation is a former denial: approval
+    # raised ``stale`` for this known evidence-repair proposal. Now the
+    # decision applies for every actor (with audit metadata supplied),
+    # writes nothing through the swapped symlink, and leaves the
+    # unlisted symlink target byte-identical.
+    root = open_vault.root
+    _build(root)
+    _write(root, EVIDENCE_PATH, _REPAIR_LOG)
+    _write(root, "Archive/unlisted.md", _REPAIR_LOG)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    vault = Vault(root)
+    op = {
+        "id": "op-repair",
+        "type": "evidence_source_repair",
+        "summary": "cite the follow-up review source",
+        "sources": [CHAT_PATH],
+        "target": EVIDENCE_PATH,
+        "expected_revision": vault.revision(EVIDENCE_PATH),
+        "repairs": [{"match": _UNCITED, "source_link": "[[chat1]]"}],
+    }
+    result = _submit(root, op)
+    assert [e["id"] for e in result["pending"]] == ["op-repair"]
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-repair", "--actor", actor,
+        *_variant_args("all"),
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+    record = _record(root, "op-repair")
+    assert record["status"] == "applied"
+    _assert_audit(record, actor, "all")
+
+
+def test_approve_edit_conflict_preserves_repeated_and_base_duplicate_lines(
+    open_vault: Vault, capsys
+):
+    root = open_vault.root
+    _build(root)
+    base_text = (
+        "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+        "# Acme\n\nAlpha line stays.\nRepeated base line.\n"
+        "Beta paragraph, original wording.\n"
+    )
+    # The proposed side repeats a line twice; the current side's
+    # intervening replacement is a line that also occurs elsewhere in
+    # the base. Set-based conflict resolution dropped the second
+    # proposed repeat and the whole current-side edit.
+    proposed_text = base_text.replace(
+        "Beta paragraph, original wording.\n",
+        "Beta paragraph, as rewritten by the proposal.\n"
+        "Brand new proposed line.\nBrand new proposed line.\n"
+        "Repeated base line.\nRepeated base line.\n",
+    )
+    (root / SYNTHESIS_PATH).write_text(base_text, encoding="utf-8")
+    vault = Vault(root)
+    op = _synthesis_op(vault, "op-syn")
+    op["content"] = proposed_text
+    _submit(root, op)
+    current = base_text.replace(
+        "Beta paragraph, original wording.\n", "Repeated base line.\n"
+    )
+    (root / SYNTHESIS_PATH).write_text(current, encoding="utf-8")
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-syn", "--actor", "leader"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
+    assert "<<<<<<<" not in merged and ">>>>>>>" not in merged
+    assert "Alpha line stays." in merged
+    assert "Beta paragraph, as rewritten by the proposal." in merged
+    # One elsewhere in the base, one from the current-side edit, and
+    # two repeated proposed lines: all four occurrences survive, as do
+    # both copies of the brand-new repeated proposed line.
+    assert merged.count("Repeated base line.") == 4
+    assert merged.count("Brand new proposed line.") == 2
+
+
 def test_history_shows_reject_then_approve_as_two_entries(open_vault: Vault, capsys):
     root = open_vault.root
     _build(root)

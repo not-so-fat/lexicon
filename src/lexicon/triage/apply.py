@@ -441,71 +441,89 @@ def _is_frozen_backlink_path(rel: str) -> bool:
     )
 
 
-def _resolve_conflict_markers(merged: str, base_lines: set[str]) -> str:
-    """Resolve ``git merge-file`` conflict markers without losing edits.
+def _positional_union_merge(base: str, current: str, proposed: str) -> str:
+    """Three-way line merge keeping both sides' edits positionally.
 
-    Each conflict block keeps its proposed-side lines (the decision
-    applies in place) plus the current-side lines that are not in the
-    base text — intervening edits made after the proposal was
-    reviewed. Current-side lines identical to the base are the
-    pre-proposal wording the proposal replaced, so they are not
-    resurrected. The conflict markers themselves are removed. Text
-    outside conflict blocks passes through unchanged.
+    Diffs ``base``->``current`` and ``base``->``proposed`` with
+    ``difflib`` and walks base positions. Non-overlapping edits apply
+    as-is. Overlapping edits (both sides changed the same base range,
+    or inserted at the same point) emit the proposed side's segment
+    followed by the current side's edited lines, so intervening edits
+    survive alongside the proposed change. Because edits are anchored
+    to base positions — never matched by line content across the whole
+    file — repeated lines keep their exact multiplicity on both sides,
+    and a current-side edit whose line happens to occur elsewhere in
+    the base is not mistaken for unchanged base text.
     """
+    base_lines = base.splitlines(keepends=True)
+    current_lines = current.splitlines(keepends=True)
+    proposed_lines = proposed.splitlines(keepends=True)
+
+    def edits_for(other: list[str], side: str) -> list[tuple[int, int, str, list[str]]]:
+        matcher = difflib.SequenceMatcher(None, base_lines, other, autojunk=False)
+        return [
+            (i1, i2, side, other[j1:j2])
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+            if tag != "equal"
+        ]
+
+    edits = sorted(
+        edits_for(current_lines, "current") + edits_for(proposed_lines, "proposed"),
+        key=lambda edit: (edit[0], edit[1], edit[2]),
+    )
+
+    def segment(side_edits: list[tuple[int, int, str, list[str]]], start: int, end: int) -> list[str]:
+        out: list[str] = []
+        pos = start
+        for i1, i2, _side, lines in sorted(side_edits):
+            out.extend(base_lines[pos:i1])
+            out.extend(lines)
+            pos = i2
+        out.extend(base_lines[pos:end])
+        return out
+
     out: list[str] = []
-    side: list[str] | None = None  # lines of the side being collected
-    current_side: list[str] = []
-    proposed_side: list[str] = []
-    for line in merged.splitlines(keepends=True):
-        if line.startswith("<<<<<<<"):
-            side = current_side = []
-            proposed_side = []
-            continue
-        if side is not None and line.startswith("======="):
-            side = proposed_side
-            continue
-        if side is not None and line.startswith(">>>>>>>"):
-            seen: set[str] = set()
-            for kept in proposed_side:
-                if kept not in seen:
-                    seen.add(kept)
-                    out.append(kept)
-            for kept in current_side:
-                if kept not in base_lines and kept not in seen:
-                    seen.add(kept)
-                    out.append(kept)
-            side = None
-            continue
-        if side is None:
-            out.append(line)
+    pos = 0
+    index = 0
+    while index < len(edits):
+        group_start, group_end = edits[index][0], edits[index][1]
+        group = [edits[index]]
+        index += 1
+        while index < len(edits):
+            start, end = edits[index][0], edits[index][1]
+            overlaps = start < group_end or (
+                group_start == group_end and start == group_start
+            )
+            if not overlaps:
+                break
+            group_end = max(group_end, end)
+            group.append(edits[index])
+            index += 1
+        out.extend(base_lines[pos:group_start])
+        sides = {edit[2] for edit in group}
+        if len(sides) == 1:
+            out.extend(segment(group, group_start, group_end))
         else:
-            side.append(line)
-    if side is not None:  # unterminated marker: keep what was collected
-        out.extend(proposed_side)
-        out.extend(line for line in current_side if line not in base_lines)
+            proposed_seg = segment(
+                [e for e in group if e[2] == "proposed"], group_start, group_end
+            )
+            current_seg = segment(
+                [e for e in group if e[2] == "current"], group_start, group_end
+            )
+            if proposed_seg == current_seg:
+                out.extend(proposed_seg)
+            else:
+                out.extend(proposed_seg)
+                # The proposed segment already carries the unchanged
+                # base lines inside the group; append only the current
+                # side's own edited lines so intervening content is
+                # kept without duplicating those base lines.
+                for _i1, _i2, _side, lines in group:
+                    if _side == "current":
+                        out.extend(lines)
+        pos = group_end
+    out.extend(base_lines[pos:])
     return "".join(out)
-
-
-def _union_fallback(base: str, current: str, proposed: str) -> str:
-    """Merge without git: proposed content plus intervening additions.
-
-    Lines that exist in ``current`` but not in ``base`` or ``proposed``
-    (edits made after the proposal was reviewed) are appended, so they
-    survive even when ``git merge-file`` is unavailable.
-    """
-    base_lines = set(base.splitlines(keepends=True))
-    proposed_lines = set(proposed.splitlines(keepends=True))
-    extra = [
-        line
-        for line in current.splitlines(keepends=True)
-        if line not in base_lines and line not in proposed_lines
-    ]
-    if not extra:
-        return proposed
-    merged = proposed
-    if merged and not merged.endswith("\n"):
-        merged += "\n"
-    return merged + "".join(extra)
 
 
 def three_way_merge(base: str, current: str, proposed: str) -> str:
@@ -513,11 +531,12 @@ def three_way_merge(base: str, current: str, proposed: str) -> str:
 
     Uses ``git merge-file`` on scratch files outside the vault: edits
     made to the file after the proposal was reviewed (``current``)
-    survive alongside the proposed changes. On a genuine conflict the
-    conflicted hunks keep both sides (:func:`_resolve_conflict_markers`)
-    rather than discarding the intervening edits, and when git is
-    unavailable a union fallback (:func:`_union_fallback`) preserves
-    them instead of returning the proposed content wholesale.
+    survive alongside the proposed changes. On a genuine conflict a
+    positional union merge (:func:`_positional_union_merge`) keeps
+    both sides' edits rather than discarding either, preserving
+    repeated lines exactly; when git is unavailable that same
+    positional merge serves as the fallback instead of returning the
+    proposed content wholesale.
     """
     if base == current:
         return proposed
@@ -547,13 +566,11 @@ def three_way_merge(base: str, current: str, proposed: str) -> str:
                 merged = ""
             if proc.returncode == 0:
                 return merged
-            if "<<<<<<<" in merged:
-                return _resolve_conflict_markers(
-                    merged, set(base.splitlines(keepends=True))
-                )
+            if proc.returncode < 0 or "<<<<<<<" in merged:
+                return _positional_union_merge(base, current, proposed)
     except OSError:
         pass
-    return _union_fallback(base, current, proposed)
+    return _positional_union_merge(base, current, proposed)
 
 
 def compute_proposal(
@@ -1026,13 +1043,23 @@ def apply_record(
         # The canonical Evidence path bound at submission still binds
         # (even when applying to current content): write through it,
         # never through a spelling swapped for a symlink since review.
+        # In current-content mode a canonical mismatch writes nothing
+        # through the swapped spelling and is not a decision error for
+        # a known record — the decision applies (audited, no paths),
+        # mirroring the retire handling above. Only an unknown record
+        # ID produces a decision error.
         bound = repair_canonical_targets(record)
-        canonical = check_repair_canonical(
-            vault,
-            str(target),
-            bound[0] if bound else "",
-            repair_area(record),
-        )
+        try:
+            canonical = check_repair_canonical(
+                vault,
+                str(target),
+                bound[0] if bound else "",
+                repair_area(record),
+            )
+        except LexiconError:
+            if apply_to_current:
+                return {"applied_paths": [], "result_revision": None}
+            raise
         session.write_text(canonical, proposed)
     else:
         session.write_text(target, proposed)

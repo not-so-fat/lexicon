@@ -100,7 +100,7 @@ See [Updating](UPDATING.md) for the full upgrade notes, including the pre-rename
 
 ## Register the MCP server
 
-`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, triage, and guide tools plus the workflow prompts; the approval boundary stays on the owner-only CLI (interactive or signed owner-chat evidence), so there are no approve or reject MCP tools.
+`lexicon mcp` serves one vault to MCP clients over stdio. Run one server process per vault, with the vault selected by `--root`. Agents get search, read, capture, lint, sync, index, triage, and guide tools plus the workflow prompts; triage approve/reject decisions are CLI decisions any actor may take — each applies immediately and is recorded in `lexicon triage history` — so there are no approve or reject MCP tools (withdraw is available as `lexicon_triage_withdraw`).
 
 Register from setup (repeatable, idempotent, backs up before changing):
 

@@ -4071,13 +4071,15 @@ def test_evidence_source_repair_symlink_outside_evidence_area_rejected(
     assert (root / EVIDENCE_PATH).is_symlink()
 
 
-def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval(
+def test_evidence_source_repair_symlink_swap_identical_content_applies_without_writing_unlisted(
     open_vault: Vault,
 ):
     """The pending record binds the reviewed canonical Evidence path.
     Swapping the Evidence path for a symlink to an unlisted file with
     byte-identical content (so the expected revision still matches)
-    makes approval stale and leaves the unlisted file untouched."""
+    still takes its decision: approval applies without a decision
+    error (only unknown IDs error) and leaves the unlisted file
+    untouched — nothing is written through the swapped symlink."""
     root = open_vault.root
     _build_vault(root)
     _write(root, EVIDENCE_PATH, REPAIR_LOG)
@@ -4094,20 +4096,21 @@ def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval
     (root / EVIDENCE_PATH).unlink()
     (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
 
-    with pytest.raises(LexiconError) as raised:
-        approve(Vault(root), "op-repair-1", "owner", now=NOW)
-    assert raised.value.code == "stale"
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / EVIDENCE_PATH).is_symlink()
-    assert _record(root, "op-repair-1")["status"] == "pending"
+    assert _record(root, "op-repair-1")["status"] == "applied"
 
 
-def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
+def test_evidence_source_repair_legacy_record_without_canonical_applies_without_writing_unlisted(
     open_vault: Vault,
 ):
     """A repair record written before canonical binding existed falls back
-    to the submitted spelling, so a symlinked target fails closed at
-    approval instead of guessing its reviewed location."""
+    to the submitted spelling, so a symlinked target applies its decision
+    without an error but writes nothing through the swap instead of
+    guessing its reviewed location."""
     root = open_vault.root
     _build_vault(root)
     _write(root, EVIDENCE_PATH, REPAIR_LOG)
@@ -4125,11 +4128,12 @@ def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
     (root / EVIDENCE_PATH).unlink()
     (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
 
-    with pytest.raises(LexiconError) as raised:
-        approve(Vault(root), "op-repair-1", "owner", now=NOW)
-    assert raised.value.code == "stale"
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+    assert code == 0 and result["ok"] is True
+    assert result["status"] == "applied"
     assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
     assert (root / EVIDENCE_PATH).is_symlink()
+    assert _record(root, "op-repair-1")["status"] == "applied"
 
 
 def test_evidence_source_repair_stable_alias_inside_evidence_area_approves(

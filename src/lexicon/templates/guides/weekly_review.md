@@ -5,8 +5,8 @@ re-anchor → evidence → status → retire → route → log.
 Memory and meeting notes are read-only here. The review proposes
 changes to `Synthesis/Direction/<area>.md`,
 `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md`
-through a triage plan with `"kind": "review"`, and the owner approves
-each change.
+through a triage plan with `"kind": "review"`, and each change
+awaits a triage decision (any actor may approve or reject it).
 
 ## What review is / is not
 
@@ -148,7 +148,7 @@ with today's date: `reviewed:` always (the file was read end-to-end
 this session regardless of whether anything changed), and
 `objectives_updated:` only if `## Active` actually changed.
 
-### 6. Route (each change needs owner approval)
+### 6. Route (each change needs a triage decision)
 
 Out of Objectives — anything that turned out not to be an objective
 goes where it belongs, with the matching `reclassified` line from
@@ -184,7 +184,7 @@ nothing this session.
 Edits to `Synthesis/Objectives.md` and
 `Synthesis/Objectives.evidence.md` classify as `objectives_edit` and
 edits to `Synthesis/Direction/<area>.md` as `direction_edit`; both
-default to `require_approval`, so the review proposes and the owner
+default to `require_approval`, so the review proposes and a decision
 disposes:
 
 ```bash
@@ -194,17 +194,18 @@ lexicon triage pending
 
 The plan carries `"kind": "review"`, `sources` (often `[]`), and
 typed operations with stable IDs, `expected_revision` values read
-just now, and full replacement `content` for the edited notes. The
-owner reviews the pending diffs separately and runs the owner-only
-`lexicon triage approve` / `lexicon triage reject`: agents never
-approve or reject.
+just now, and full replacement `content` for the edited notes. Review
+the pending diffs and run `lexicon triage approve` /
+`lexicon triage reject` — any actor (owner, leader, or worker) may
+take either decision; each applies immediately and is recorded in
+`triage history`.
 
 ### 9. Log
 
 `lexicon triage submit` writes the review log atomically to
 `Metadata/review/YYYY-Www.md` by ISO week and returns its `log_path`.
 The log is engine-owned: the agent never writes it directly, and
-owner decisions append their own lines. Report the returned
+triage decisions append their own lines. Report the returned
 `log_path` and its contents: status per objective, retirements with
 outcomes, what was routed out, the WIG for the coming week, linked
 evidence, decisions, and any pending approval IDs.
@@ -228,9 +229,9 @@ vault hygiene.
 
 Run `lexicon index` so files this session wrote are visible to vault
 search, then report: what changed, what was retired, what remains,
-the named WIG, pending IDs awaiting the owner, and the lint result.
+the named WIG, pending IDs awaiting a decision, and the lint result.
 
-## Owner approval boundary
+## Triage decisions
 
 - `direction_edit` and `objectives_edit` default to
   `require_approval`. Approval applies the proposal to the target's
