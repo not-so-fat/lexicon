@@ -12,6 +12,7 @@ import json
 import ssl
 import stat
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib import error, parse, request
 
@@ -42,7 +43,10 @@ class VerifiedSourceEvidence:
     message (for Claude transcripts: the resolved absolute transcript
     path plus message UUID), so equivalent spellings of one message —
     relative, absolute, dot-segment, or symlink aliases — share one
-    replay identity.
+    replay identity. ``owner_time`` is the verified message's own
+    timestamp normalized to UTC ISO-8601 (empty when the source record
+    carries none), so approval can prove the reply came after the ask
+    recorded on the proposal.
     """
 
     source_ref: str
@@ -50,9 +54,10 @@ class VerifiedSourceEvidence:
     channel: str
     owner_quote: str
     source_key: str = ""
+    owner_time: str = ""
 
     def as_dict(self) -> dict[str, str]:
-        return {
+        value = {
             "mode": "source",
             "evidence_id": self.source_ref,
             "source_ref": self.source_ref,
@@ -61,10 +66,40 @@ class VerifiedSourceEvidence:
             "channel": self.channel,
             "owner_quote": self.owner_quote,
         }
+        if self.owner_time:
+            value["owner_time"] = self.owner_time
+        return value
 
 
 def _invalid(message: str, code: str = "invalid_owner_source") -> LexiconError:
     return LexiconError(code, message)
+
+
+def normalize_source_time(value: object) -> str:
+    """Normalize a source record's timestamp to UTC ISO-8601, or ``""``.
+
+    Accepts ISO-8601 strings (``Z`` or offset; naive values read as UTC)
+    and epoch seconds/milliseconds. Anything else — including a missing
+    timestamp — yields ``""`` so callers fail closed instead of guessing.
+    """
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        seconds = float(value) / 1000 if abs(value) > 1e11 else float(value)
+        try:
+            moment = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return ""
+        return moment.isoformat()
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).isoformat()
 
 
 def source_config_path() -> Path:
@@ -286,6 +321,9 @@ def _verify_claude(source_ref: str, owner_quote: str) -> VerifiedSourceEvidence:
         channel="claude-transcript",
         owner_quote=owner_quote,
         source_key=f"{CLAUDE_SOURCE_PREFIX}{path}#{message_uuid}",
+        owner_time=normalize_source_time(
+            matches[0].get("timestamp") if isinstance(matches[0], dict) else None
+        ),
     )
 
 
@@ -367,12 +405,21 @@ def _verify_huddo(
     text = message.get("text")
     if not isinstance(text, str) or owner_quote not in text:
         raise _invalid("owner quote is not present in the referenced Huddo message")
+    owner_time_value = next(
+        (
+            message.get(key)
+            for key in ("created_at", "timestamp", "sent_at", "createdAt", "time", "ts")
+            if message.get(key) is not None
+        ),
+        None,
+    )
     return VerifiedSourceEvidence(
         source_ref=source_ref,
         approver=owner_id,
         channel="huddo",
         owner_quote=owner_quote,
         source_key=f"{HUDDO_SOURCE_PREFIX}{message.get('room')}/{message.get('id')}",
+        owner_time=normalize_source_time(owner_time_value),
     )
 
 

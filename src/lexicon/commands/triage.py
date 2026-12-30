@@ -6,7 +6,7 @@ import getpass
 import sys
 
 from lexicon.errors import LexiconError
-from lexicon.triage.approval import approve, list_pending, reject, supersede, withdraw
+from lexicon.triage.approval import approve, list_pending, record_ask, reject, supersede, withdraw
 from lexicon.triage.dedupe import dedupe_pending
 from lexicon.triage.attestation import CHANNELS, verify_from_environment
 from lexicon.triage.source_evidence import verify_source
@@ -74,6 +74,27 @@ def register(subparsers) -> None:
         help="Include resolved records, not just pending and waiting ones.",
     )
     pending_parser.set_defaults(func=run_pending)
+    ask_parser = nested.add_parser(
+        "ask",
+        help="Record an owner ask on pending items before the owner replies.",
+        description=(
+            "Record, on each named pending record, the time (Lexicon's "
+            "clock), the recommendation put to the owner, and the asking "
+            "actor. A verified owner reply (--owner-quote with --source) "
+            "can decide a proposal only when it is later than this ask; "
+            "a new revision starts with no ask and needs a fresh one."
+        ),
+    )
+    ask_parser.add_argument("id", nargs="+", help="Approval item ID(s).")
+    ask_parser.add_argument(
+        "--recommend", choices=("approve", "reject"), required=True,
+        help="Recommendation put to the owner.",
+    )
+    ask_parser.add_argument(
+        "--actor", default=None,
+        help="Asking actor recorded on the ask (default: LEXICON_ACTOR).",
+    )
+    ask_parser.set_defaults(func=run_ask)
     dedupe_parser = nested.add_parser(
         "dedupe",
         help="Supersede older duplicate pending triage proposals per file "
@@ -126,7 +147,10 @@ def register(subparsers) -> None:
         "--channel", choices=CHANNELS, default=None,
         help="Authenticated owner chat channel for --owner-quote.",
     )
-    reject_parser.set_defaults(source=None)
+    reject_parser.add_argument(
+        "--source", default=None,
+        help="claude-transcript:<path>#<uuid> or huddo:<room>/<message-id>.",
+    )
     reject_parser.add_argument(
         "--yes", action="store_true",
         help="Skip the interactive confirmation (still requires a TTY).",
@@ -192,6 +216,16 @@ def run_pending(args) -> tuple[dict, int]:
     return list_pending(vault, area=args.area, include_all=args.include_all), 0
 
 
+def run_ask(args) -> tuple[dict, int]:
+    vault = resolve_root(explicit=args.root)
+    return record_ask(
+        vault,
+        list(args.id),
+        args.recommend,
+        actor=getattr(args, "actor", None),
+    )
+
+
 def run_dedupe(args) -> tuple[dict, int]:
     vault = resolve_root(explicit=args.root)
     return dedupe_pending(vault, apply=args.apply)
@@ -253,8 +287,8 @@ def _confirm_or_decide(args, verb: str, decide) -> tuple[dict, int]:
     ):
         raise LexiconError("invalid_owner_source", "conflicting --source values")
     source = args.source if args.source is not None else args.triage_source
-    if source is not None and verb != "approve":
-        raise LexiconError("invalid_owner_source", "--source only supports approve")
+    if source is not None and verb not in ("approve", "reject"):
+        raise LexiconError("invalid_owner_source", "--source only supports approve and reject")
     if source is not None and channel is not None:
         raise LexiconError(
             "invalid_owner_evidence", "use --source or --channel, not both"
@@ -376,6 +410,13 @@ def _render_queue(result: dict) -> str:
                 f"  {entry['path']} — {entry['new_bullets']} new bullet(s)"
             )
     lines.append(f"pending approvals: {result['pending_count']}")
+    for item in result.get("pending_items") or []:
+        ask = item.get("ask") or {}
+        if ask:
+            lines.append(
+                f"ask: {item['id']} — recommend {ask.get('recommend')} "
+                f"by {ask.get('by')} at {ask.get('at')}"
+            )
     return "\n".join(lines)
 
 
@@ -420,6 +461,12 @@ def _render_pending(result: dict) -> str:
             lines.append(f"  superseded reason: {item['superseded_reason']}")
         if item["prerequisites"]:
             lines.append(f"  prerequisites: {', '.join(item['prerequisites'])}")
+        ask = item.get("ask") or {}
+        if ask:
+            lines.append(
+                f"  ask: recommend {ask.get('recommend')} "
+                f"by {ask.get('by')} at {ask.get('at')}"
+            )
         if item["sources"]:
             lines.append(f"  sources: {', '.join(item['sources'])}")
         diff = item.get("proposed_diff") or ""
@@ -484,9 +531,22 @@ def _render_dedupe(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _render_ask(result: dict) -> str:
+    lines = []
+    for entry in result["asked"]:
+        ask = entry["ask"]
+        lines.append(
+            f"asked {entry['id']}: recommend {ask['recommend']} "
+            f"by {ask['by']} at {ask['at']}"
+        )
+    return "\n".join(lines)
+
+
 def render(result: dict) -> str:
     if "queue" in result:
         return _render_queue(result)
+    if "asked" in result:
+        return _render_ask(result)
     if "items" in result:
         return _render_pending(result)
     if "duplicate_groups_before" in result:

@@ -200,10 +200,25 @@ def build_queue(vault: Vault, area: str | None = None) -> dict:
     else:
         pending_count = sum(1 for record in records if record.get("status") == "pending")
         synthesis = None
+    pending_items = [
+        {
+            "id": record.get("id"),
+            "status": record.get("status"),
+            "summary": record.get("summary"),
+            "ask": record.get("ask"),
+        }
+        for record in records
+        if record.get("status") in ("pending", "waiting")
+        and (
+            area is None
+            or str(record.get("area", "")).lower() == area.lower()
+        )
+    ]
     return {
         "ok": True,
         "area": area,
         "queue": queue,
         "synthesis": synthesis,
         "pending_count": pending_count,
+        "pending_items": pending_items,
     }

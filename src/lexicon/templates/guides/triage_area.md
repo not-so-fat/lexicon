@@ -140,7 +140,11 @@ IDs awaiting the owner, and the suggested next kick.
   revision before writing; a stale proposal returns to the agent for
   revision and fresh approval.
 - Agents never decide approval. Surface waiting items with IDs, summaries,
-  and diffs and wait for the owner. A direct owner CLI decision remains
+  and diffs and wait for the owner. Before relaying a chat reply, record the
+  ask on each pending record — `lexicon triage ask <id>... --recommend
+  approve|reject` — with Lexicon's clock, your recommendation, and your
+  actor; `lexicon triage queue` and `lexicon triage pending` show it. A
+  direct owner CLI decision remains
   interactive through `lexicon triage approve` or `lexicon triage reject`.
   When the owner replies in chat, the agent may relay the exact quote with a
   channel-written record: `lexicon triage --owner-quote "<verbatim owner
@@ -148,9 +152,13 @@ IDs awaiting the owner, and the suggested next kick.
   equivalent `huddo:<room>/<message-id>` source. Lexicon accepts only user-role
   transcript text plus a human mid-turn queued message (referenced by its
   attachment entry `uuid`), and requires the authenticated Huddo sender to
-  match the configured owner. The signed one-time evidence supplied via a
-  `--channel` attestation remains an optional stronger mode (and also
-  supports rejection).
+  match the configured owner. Lexicon refuses a source-verified
+  `approve`/`reject` when the record has no recorded ask
+  (`owner_ask_missing`) or when the verified message is not later than
+  the ask (`owner_reply_before_ask`); a new revision of a proposal
+  clears its ask and needs a fresh one. The signed one-time evidence
+  supplied via a `--channel` attestation remains an optional stronger
+  mode.
   Lexicon rejects plain
   quote text, assistant/tool content, non-owner Huddo senders, wrong/replayed
   evidence, or evidence bound to another item or action. There are no approve

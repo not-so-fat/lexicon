@@ -227,6 +227,114 @@ def _ensure_attestation_unused(
             )
 
 
+def _parse_moment(value: object) -> datetime | None:
+    normalized = source_evidence_mod.normalize_source_time(value)
+    if not normalized:
+        return None
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def _ensure_ask_answers(record: dict, attestation: dict | None) -> None:
+    """Prove a verified source reply answers this record's recorded ask.
+
+    Only source-mode attestations are bound: the verified words must come
+    strictly after the ask stored on this exact pending revision. No ask,
+    an unparseable ask time, or a source message whose timestamp is
+    missing/unparseable refuses fail-closed — the reply cannot be shown
+    to answer an ask for this proposal. Signed-channel attestations and
+    interactive TTY decisions keep their existing paths.
+    """
+    if attestation is None or not _is_source_attestation(attestation):
+        return
+    op_id = record.get("id")
+    ask = record.get("ask")
+    ask_at = _parse_moment(ask.get("at")) if isinstance(ask, dict) else None
+    if ask_at is None:
+        raise LexiconError(
+            "owner_ask_missing",
+            f"{op_id} has no recorded owner ask; "
+            "record one with `lexicon triage ask` before deciding it",
+        )
+    owner_at = _parse_moment(attestation.get("owner_time"))
+    if owner_at is None:
+        raise LexiconError(
+            "owner_message_time_unknown",
+            f"verified source message for {op_id} carries no timestamp, "
+            "so it cannot be shown to answer the ask",
+        )
+    if owner_at <= ask_at:
+        raise LexiconError(
+            "owner_reply_before_ask",
+            f"verified owner message for {op_id} is not later than its ask",
+        )
+
+
+def record_ask(
+    vault: Vault,
+    op_ids: list[str],
+    recommend: str,
+    actor: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict, int]:
+    """Record an owner ask on each named pending record, under the lock.
+
+    The ask stamps Lexicon's clock (UTC), the recommendation put to the
+    owner (``approve`` or ``reject``), and the asking actor
+    (``--actor``/``LEXICON_ACTOR``, else ``agent``). Every named record
+    must exist and be pending/waiting; any failure raises and writes
+    nothing, so a batch ask is all-or-nothing. A new revision is a new
+    record and starts with no ask — the ask never carries over.
+    ``now`` fixes the ask timestamp (default: UTC now).
+    """
+    if recommend not in ("approve", "reject"):
+        raise LexiconError(
+            "invalid_recommendation",
+            f"--recommend must be approve or reject, got {recommend!r}",
+        )
+    if not op_ids:
+        raise LexiconError("invalid_ask", "at least one proposal id is required")
+    asking_actor = resolve_actor(actor) or "agent"
+    if now is None:
+        moment = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        moment = now.replace(tzinfo=timezone.utc)
+    else:
+        moment = now.astimezone(timezone.utc)
+    stamped = moment.isoformat()
+    ask = {"at": stamped, "recommend": recommend, "by": asking_actor}
+    with vault_lock(vault):
+        by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
+        records: list[dict] = []
+        for op_id in op_ids:
+            record = by_id.get(op_id)
+            if record is None:
+                raise LexiconError("not_found", f"no such approval item: {op_id}")
+            if record.get("status") not in DECIDABLE:
+                raise LexiconError(
+                    "not_pending",
+                    f"{op_id} is {record.get('status')}, not pending approval",
+                )
+            records.append(record)
+        with write_session(vault, f"triage ask {', '.join(op_ids)}") as session:
+            for record in records:
+                record["ask"] = dict(ask)
+                record["updated_at"] = stamped
+                session.write_text(record_rel(str(record["id"])), dump_record(record))
+        assert session.result is not None
+        return {
+            "ok": True,
+            "action": "ask",
+            "asked": [
+                {"id": str(record["id"]), "ask": dict(ask)} for record in records
+            ],
+            "sync": session.result["sync"],
+            "index": session.result["index"],
+        }, 0
+
+
 def list_pending(vault: Vault, area: str | None = None, include_all: bool = False) -> dict:
     """List approval items with diffs, sources, and prerequisites.
 
@@ -259,6 +367,7 @@ def list_pending(vault: Vault, area: str | None = None, include_all: bool = Fals
                 "superseded_by": record.get("superseded_by"),
                 "superseded_at": record.get("superseded_at"),
                 "superseded_reason": record.get("superseded_reason"),
+                "ask": record.get("ask"),
             }
         )
     items.sort(key=lambda item: str(item["id"]))
@@ -551,6 +660,7 @@ def approve(
         if record.get("status") not in DECIDABLE:
             return _not_pending("approve", record)
 
+        _ensure_ask_answers(record, attestation)
         errors = _revalidate(vault, record, by_id)
         stamped = datetime.now(timezone.utc).isoformat()
         decision = _decision_record("approved", decided_by, stamped, note, attestation)
@@ -724,6 +834,7 @@ def reject(
         if record.get("status") not in DECIDABLE:
             return _not_pending("reject", record)
 
+        _ensure_ask_answers(record, attestation)
         stamped = datetime.now(timezone.utc).isoformat()
         decision = _decision_record("rejected", decided_by, stamped, note, attestation)
         record["status"] = "rejected"
