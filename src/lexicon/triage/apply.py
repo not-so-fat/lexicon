@@ -867,8 +867,15 @@ def apply_record(
         bound = retire_canonical_targets(record)
         for rel, canonical in zip(retire_targets(record), bound, strict=True):
             if apply_to_current:
-                # Apply to current content: delete what is at the
-                # submitted path now; a member already gone is done.
+                # Apply to current content: the reviewed canonical path
+                # identity still binds (a post-review symlink swap
+                # deletes nothing), but content edits since submission
+                # do not block the retirement, and a member already
+                # gone is simply done.
+                blocked = retire_blocked_reason(vault, rel)
+                if blocked is not None:
+                    raise LexiconError("protected_target", blocked)
+                _check_member_canonical(vault, rel, canonical)
                 path = vault.resolve_path(rel)
                 current = path.read_text(encoding="utf-8") if path.is_file() else None
                 if current is not None:
@@ -887,9 +894,7 @@ def apply_record(
             if apply_to_current:
                 return {"applied_paths": list(retire_targets(record)), "result_revision": None}
             raise LexiconError("missing_field", "note_retire needs at least one target")
-        return _apply_retired_set(
-            vault, session, members, None if apply_to_current else bound
-        )
+        return _apply_retired_set(vault, session, members, bound)
     path = vault.resolve_path(target)
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if is_retirement(change_type, payload):
@@ -898,10 +903,10 @@ def apply_record(
                 return {"applied_paths": [target], "result_revision": None}
             raise LexiconError("not_found", f"no such file: {target}")
         bound = retire_canonical_targets(record)
-        if not apply_to_current:
-            _check_member_canonical(vault, str(target), bound[0])
-            return _apply_retired(vault, session, target, current, bound)
-        return _apply_retired(vault, session, target, current, None)
+        # The reviewed canonical path identity binds in both modes;
+        # applying to current content only drops content-version checks.
+        _check_member_canonical(vault, str(target), bound[0])
+        return _apply_retired(vault, session, target, current, bound)
     if apply_to_current and current is None and change_type == "idea_status":
         current = ""
     if (
@@ -923,21 +928,17 @@ def apply_record(
         tolerate_repairs=apply_to_current,
     )
     if is_evidence_repair(change_type):
-        if apply_to_current:
-            session.write_text(target, proposed)
-        else:
-            # Defense in depth behind approval revalidation: recheck the
-            # canonical Evidence path bound at submission and write through
-            # that canonical path, never through a submitted spelling that
-            # may since have been swapped for a symlink.
-            bound = repair_canonical_targets(record)
-            canonical = check_repair_canonical(
-                vault,
-                str(target),
-                bound[0] if bound else "",
-                repair_area(record),
-            )
-            session.write_text(canonical, proposed)
+        # The canonical Evidence path bound at submission still binds
+        # (even when applying to current content): write through it,
+        # never through a spelling swapped for a symlink since review.
+        bound = repair_canonical_targets(record)
+        canonical = check_repair_canonical(
+            vault,
+            str(target),
+            bound[0] if bound else "",
+            repair_area(record),
+        )
+        session.write_text(canonical, proposed)
     else:
         session.write_text(target, proposed)
     return {"applied_paths": [target], "result_revision": vault.revision(target)}
