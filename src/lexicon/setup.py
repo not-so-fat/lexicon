@@ -652,7 +652,7 @@ def check_obsidian_git(
     )
 
 
-# Triage deny rules (owner-only approve/reject/supersede)
+# Legacy triage deny rules (removed; decisions are audited in git)
 
 
 def check_deny_rules(
@@ -661,16 +661,17 @@ def check_deny_rules(
     lexicon_exe: str | None = None,
     vault_root: str | Path | None = None,
 ) -> dict:
-    """Install owner-only triage deny rules when ``--fix-deny`` is passed.
+    """Remove legacy triage deny rules when ``--fix-deny`` is passed.
 
-    Merges Claude ``permissions.deny`` and maintains the Codex
-    ``lexicon.rules`` managed block via the shared installer. Codex
-    ``--root`` variants embed ``vault_root`` (or the auto-resolved vault
-    when ``None``). Without the flag this step never writes.
+    Triage decisions apply immediately and are audited in git history,
+    so no deny rules are installed; the flag strips any legacy rules
+    from Claude ``permissions.deny`` and the Codex managed block via
+    the shared remover. Without the flag this step never writes.
     """
     if not fix_deny:
         return _step(
-            "deny_rules", "skipped", "skipped (pass --fix-deny to install)",
+            "deny_rules", "skipped",
+            "skipped (pass --fix-deny to remove legacy triage deny rules)",
             "lexicon setup --fix-deny",
         )
     outcome = deny_rules_mod.install_deny_rules(
@@ -683,19 +684,19 @@ def check_deny_rules(
             part for part in (
                 claude.get("detail"), codex.get("detail")
             ) if part
-        ) or "deny rules install failed"
+        ) or "legacy deny rule removal failed"
         return _step("deny_rules", "fail", detail)
     if not outcome.get("changed"):
         return _step(
             "deny_rules", "ok",
-            "unattested triage approve, reject and supersede already denied; "
-            "signed owner-chat exceptions are verified by Lexicon"
+            "no legacy triage deny rules present; triage decisions apply "
+            "and are audited in git history"
             f" ({claude.get('path')}, {codex.get('path')})",
         )
     if dry_run:
         return _step(
             "deny_rules", "changed",
-            f"would install triage deny rules"
+            "would remove legacy triage deny rules"
             f" ({claude.get('detail')}; {codex.get('detail')})",
         )
     backups = ", ".join(
@@ -704,8 +705,8 @@ def check_deny_rules(
         ) if part
     )
     detail = (
-        f"installed unattested triage deny rules; signed owner-chat "
-        f"exceptions are verified by Lexicon"
+        "removed legacy triage deny rules; triage decisions apply and "
+        "are audited in git history"
         f" ({claude.get('path')}, {codex.get('path')})"
     )
     if backups:
