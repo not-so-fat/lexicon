@@ -28,26 +28,26 @@ Surface waiting items with their IDs, summaries, and diffs for the owner:
 lexicon triage pending
 ```
 
-Only one pending proposal per file stays actionable: a new pending triage proposal supersedes older pending proposals for the same target (records are kept with `superseded_by` set, and superseded IDs cannot be decided). If older runs left duplicates, preview and apply the cleanup:
+Only one pending proposal per file stays actionable: a new pending triage proposal supersedes older pending proposals for the same target (records are kept with `superseded_by` set, and a superseded record can still be decided explicitly). If older runs left duplicates, preview and apply the cleanup:
 
 ```bash
 lexicon triage dedupe
 lexicon triage dedupe --apply
 ```
 
-Approval is owner-only. Direct CLI use (`lexicon triage approve <id>` and
-`lexicon triage reject <id>`) stays interactive and denied to agents. After an
-explicit reply in authenticated `leader-chat` or `huddo`, relay only the signed
-one-time attestation supplied by that channel, with the owner's exact words in
-`lexicon triage --owner-quote "<verbatim>" --source
+Triage decisions apply immediately, whoever runs them. Take the owner's
+decision with `lexicon triage approve <id>`, `lexicon triage reject <id>`,
+or `lexicon triage withdraw <id>`. `--owner-quote`, `--source`,
+`--channel`, and `--note` are optional audit metadata: Lexicon records
+them exactly as supplied — never verified, never blocking — alongside the
+actor, time, action, and resulting vault commit in `lexicon triage
+history`. Approval applies the proposal to the target's current content,
+preserving intervening edits. After an explicit owner reply, relay their
+exact words with `lexicon triage --owner-quote "<verbatim>" --source
 'claude-transcript:<path>#<uuid>' approve <id>` (or the corresponding
-`huddo:<room>/<message-id>` source). A mid-turn owner message counts too:
-Claude Code stores it as a `queued_command` attachment entry, referenced by
-that entry's `uuid` in the same `claude-transcript:` source. Signed
-`--channel` evidence remains an
-optional stronger mode and supports rejection. This flag-first spelling is the
-verified exception to the installed static denial. Never invent or paraphrase
-a quote, and never use assistant or tool content as owner evidence.
+`huddo:<room>/<message-id>` source); never invent or paraphrase a quote.
+Undo any decision with `git revert --no-edit <commit>` from the history
+entry. No harness deny rules are installed for these commands.
 The objectives review is the same flow with `"kind": "review"` and its log
 under `Metadata/review/`.
 

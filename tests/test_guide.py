@@ -128,8 +128,10 @@ def test_process_meeting_keeps_ingestion_paths_and_engine_flow():
         "lexicon triage reject",
     ):
         assert needle in text, needle
-    # Owner boundary: agents never approve.
-    assert "never run `lexicon triage approve`" in text
+    # Decisions apply immediately, recorded in the audit trail.
+    assert "apply immediately" in text
+    assert "triage history" in text
+    assert "git revert" in text
 
 
 def test_triage_area_keeps_submit_pending_and_review_boundary():
@@ -152,9 +154,10 @@ def test_triage_area_keeps_submit_pending_and_review_boundary():
         "lexicon triage reject",
     ):
         assert needle in text, needle
-    assert "never decide approval" in text
+    assert "apply immediately" in text
+    assert "triage history" in text
+    assert "git revert" in text
     assert "--owner-quote" in text
-    assert "signed one-time evidence" in text
 
 
 def test_weekly_review_keeps_review_schema_and_kind_review():
@@ -181,18 +184,19 @@ def test_weekly_review_keeps_review_schema_and_kind_review():
         "lexicon triage reject",
     ):
         assert needle in text, needle
-    assert "never run `lexicon triage approve`" in text
+    assert "apply immediately" in text
     assert "numeric score" in text
 
 
 def test_guides_keep_agent_runnable_blocks_owner_safe():
-    """No bare approve/reject command; logs are engine-owned."""
+    """Decision commands are named inline; logs are engine-owned."""
     for name in EXPECTED:
         text = _packaged_text(name)
         assert "\nlexicon triage approve" not in text, name
         assert "\nlexicon triage reject" not in text, name
-        # Owner-boundary prose still names the forbidden commands.
-        assert "`lexicon triage approve`" in text, name
+        # Decision prose names the commands and their audit trail.
+        assert "`lexicon triage approve" in text, name
+        assert "triage history" in text, name
     for name in ("triage_area", "weekly_review"):
         text = _packaged_text(name)
         assert "agent records" not in text, name

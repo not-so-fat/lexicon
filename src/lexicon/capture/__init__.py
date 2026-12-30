@@ -473,7 +473,7 @@ def _carry_front(note: str, old_text: str) -> str:
 def _move_repairs(vault: Vault, old_rel: str, new_rel: str) -> dict[str, str] | None:
     """Repaired link texts for moving ``old_rel``; ``None`` keeps the path.
 
-    The move is refused (``None``) when the target already exists or a
+    The move is skipped (``None``) when the target already exists or a
     link may mean another note, so a revision never breaks a link.
     """
     from lexicon.capture.fireflies_migrate import link_repairs
