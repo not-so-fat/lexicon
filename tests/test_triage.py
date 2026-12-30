@@ -11,7 +11,7 @@ import json
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1370,6 +1370,10 @@ def test_claude_source_accepts_human_mid_turn_queued_message(
         f"claude-transcript:{transcript.relative_to(transcripts)}"
         f"#{QUEUED_ATTACHMENT_UUID}"
     )
+    _ask(
+        open_vault,
+        ["op-syn-1"],
+    )
     messages = []
     monkeypatch.setattr(
         sync_hooks, "post_write",
@@ -1488,6 +1492,7 @@ def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypat
     result, code = submit_plan(vault, _plan(vault, ops), now=NOW)
     assert code == 0
     assert [op["id"] for op in result["pending"]] == [op["id"] for op in ops]
+    _ask(vault, [op["id"] for op in ops])
 
     transcripts = tmp_path / "claude-projects"
     transcript = _write_transcript(
@@ -1495,6 +1500,7 @@ def test_owner_attestation_multi_id(open_vault: Vault, tmp_path: Path, monkeypat
         [{
             "uuid": MULTI_UUID,
             "type": "user",
+            "timestamp": "2026-12-16T11:00:00Z",
             "message": {"role": "user", "content": f"{MULTI_QUOTE} in the saved ask."},
         }],
     )
@@ -1609,6 +1615,7 @@ def test_owner_attestation_multi_id_alias_retry(
     result, code = submit_plan(vault, _plan(vault, ops), now=NOW)
     assert code == 0
     assert [op["id"] for op in result["pending"]] == [op["id"] for op in ops]
+    _ask(vault, [op["id"] for op in ops])
 
     transcripts = tmp_path / "claude-projects"
     transcript = _write_transcript(
@@ -1616,6 +1623,7 @@ def test_owner_attestation_multi_id_alias_retry(
         [{
             "uuid": MULTI_UUID,
             "type": "user",
+            "timestamp": "2026-12-16T11:00:00Z",
             "message": {"role": "user", "content": f"{MULTI_QUOTE} in the saved ask."},
         }],
     )
@@ -1677,6 +1685,7 @@ def test_owner_attestation_multi_id_alias_retry(
         "approver": "owner",
         "channel": "claude-transcript",
         "owner_quote": MULTI_QUOTE,
+        "owner_time": "2026-12-16T11:00:00Z",
     }
     _result, code = approve_record(vault, "op-alias-d", "owner", attestation=dict(legacy))
     assert code == 0
@@ -1688,6 +1697,166 @@ def test_owner_attestation_multi_id_alias_retry(
     assert "owner_attestation_replayed" in (captured.out + captured.err)
     assert _snapshot(root) == before
     assert _record(root, "op-alias-d")["status"] == "applied"
+
+
+# ------------------------------------------- owner ask binds the reply ---
+# Recording an ask on the pending record proves the verified owner reply
+# answers that ask: approve/reject with --owner-quote/--source is refused
+# when the record has no ask, or when the verified message is not later
+# than the ask (equal counts as not later).
+
+ASK_QUOTE = "Yes, decide this proposal."
+ASK_UUID = "88888888-8888-4888-8888-888888888888"
+ASK_AT = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+
+
+def _ask(vault: Vault, ids: list[str], recommend: str = "approve") -> dict:
+    from lexicon.triage.approval import record_ask
+
+    result, code = record_ask(
+        vault, ids, recommend, actor="leader-1", now=ASK_AT
+    )
+    assert code == 0
+    return result
+
+
+def _ask_transcript(tmp_path: Path, monkeypatch, owner_ts: str) -> str:
+    transcripts = tmp_path / "claude-projects"
+    transcript = _write_transcript(
+        transcripts,
+        [{
+            "uuid": ASK_UUID,
+            "type": "user",
+            "timestamp": owner_ts,
+            "message": {"role": "user", "content": ASK_QUOTE},
+        }],
+    )
+    _trust_transcripts(monkeypatch, transcripts)
+    return f"claude-transcript:{transcript.relative_to(transcripts)}#{ASK_UUID}"
+
+
+def test_triage_ask_records_time_recommendation_actor_and_queue_shows_it(
+    open_vault: Vault, capsys
+):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    result = _ask(open_vault, ["op-syn-1"])
+    assert result["asked"][0]["ask"] == {
+        "at": ASK_AT.isoformat(),
+        "recommend": "approve",
+        "by": "leader-1",
+    }
+    expected = {"at": ASK_AT.isoformat(), "recommend": "approve", "by": "leader-1"}
+    assert _record(root, "op-syn-1")["ask"] == expected
+    item = [i for i in list_pending(open_vault)["items"] if i["id"] == "op-syn-1"][0]
+    assert item["ask"] == expected
+    queued = build_queue(open_vault)
+    pending_item = [i for i in queued["pending_items"] if i["id"] == "op-syn-1"][0]
+    assert pending_item["ask"] == expected
+
+    assert main(["--root", str(root), "triage", "queue"]) == 0
+    out = capsys.readouterr().out
+    assert "op-syn-1" in out
+    assert "recommend approve" in out
+    assert "leader-1" in out
+
+    # The CLI records the same shape with Lexicon's own clock and actor.
+    assert main([
+        "--root", str(root), "triage", "ask", "op-syn-1",
+        "--recommend", "reject", "--actor", "leader-2",
+    ]) == 0
+    ask = _record(root, "op-syn-1")["ask"]
+    assert ask["recommend"] == "reject"
+    assert ask["by"] == "leader-2"
+    assert ask["at"]  # stamped from the real clock
+
+
+@pytest.mark.parametrize("verb", ["approve", "reject"])
+def test_source_decision_without_ask_refused(
+    open_vault: Vault, tmp_path: Path, monkeypatch, capsys, verb: str
+):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    source = _ask_transcript(tmp_path, monkeypatch, "2026-12-16T11:00:00Z")
+
+    assert main([
+        "--root", str(root), "triage", verb, "op-syn-1",
+        "--owner-quote", ASK_QUOTE, "--source", source,
+    ]) == 2
+    captured = capsys.readouterr()
+    assert "owner_ask_missing" in (captured.out + captured.err)
+    record = _record(root, "op-syn-1")
+    assert record["status"] == "pending"
+    assert record["decision"] is None
+
+
+@pytest.mark.parametrize(
+    "owner_ts", ["2026-12-16T09:59:59Z", "2026-12-16T10:00:00Z"]
+)
+def test_source_reply_not_later_than_ask_refused(
+    open_vault: Vault, tmp_path: Path, monkeypatch, capsys, owner_ts: str
+):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    _ask(open_vault, ["op-syn-1"])
+    source = _ask_transcript(tmp_path, monkeypatch, owner_ts)
+
+    assert main([
+        "--root", str(root), "triage", "approve", "op-syn-1",
+        "--owner-quote", ASK_QUOTE, "--source", source,
+    ]) == 2
+    captured = capsys.readouterr()
+    assert "owner_reply_before_ask" in (captured.out + captured.err)
+    record = _record(root, "op-syn-1")
+    assert record["status"] == "pending"
+    assert record["decision"] is None
+
+
+@pytest.mark.parametrize(
+    ("verb", "final_status"),
+    [("approve", "applied"), ("reject", "rejected")],
+)
+def test_source_reply_after_ask_decides(
+    open_vault: Vault, tmp_path: Path, monkeypatch, verb: str, final_status: str
+):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    _ask(open_vault, ["op-syn-1"], recommend=verb)
+    source = _ask_transcript(tmp_path, monkeypatch, "2026-12-16T10:00:01Z")
+
+    assert main([
+        "--root", str(root), "triage", verb, "op-syn-1",
+        "--owner-quote", ASK_QUOTE, "--source", source,
+    ]) == 0
+    record = _record(root, "op-syn-1")
+    assert record["status"] == final_status
+    attestation = record["decision"]["attestation"]
+    assert attestation["owner_time"] == "2026-12-16T10:00:01+00:00"
+
+
+def test_new_revision_clears_ask(open_vault: Vault, tmp_path: Path, monkeypatch, capsys):
+    root = open_vault.root
+    _pending_synthesis(root, open_vault)
+    _ask(open_vault, ["op-syn-1"])
+    revised = _synthesis_op(
+        open_vault,
+        op_id="op-syn-2",
+        content=SYNTHESIS_NEW.replace("pilot decision", "revised decision"),
+    )
+    result, code = submit_plan(open_vault, _plan(open_vault, [revised]), now=NOW)
+    assert code == 0
+    assert [op["id"] for op in result["pending"]] == ["op-syn-2"]
+    assert _record(root, "op-syn-1")["status"] == "superseded"
+    assert _record(root, "op-syn-2").get("ask") is None
+
+    source = _ask_transcript(tmp_path, monkeypatch, "2026-12-16T11:00:00Z")
+    assert main([
+        "--root", str(root), "triage", "approve", "op-syn-2",
+        "--owner-quote", ASK_QUOTE, "--source", source,
+    ]) == 2
+    captured = capsys.readouterr()
+    assert "owner_ask_missing" in (captured.out + captured.err)
+    assert _record(root, "op-syn-2")["status"] == "pending"
 
 
 # ------------------------------------------- supersession and dedupe (NOT-1128) ---

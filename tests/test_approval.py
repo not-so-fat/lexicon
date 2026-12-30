@@ -23,7 +23,7 @@ import lexicon
 from lexicon import deny_rules
 from lexicon.cli import main
 from lexicon.errors import LexiconError
-from lexicon.triage.approval import approve, list_pending, reject
+from lexicon.triage.approval import approve, list_pending, record_ask, reject
 from lexicon.triage import attestation as attestation_mod
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.records import record_rel
@@ -888,6 +888,7 @@ def _write_claude_approval_transcript(root: Path) -> Path:
             "uuid": "11111111-1111-4111-8111-111111111111",
             "type": "user",
             "isMeta": False,
+            "timestamp": "2026-12-16T11:00:00Z",
             "message": {"role": "user", "content": "Approve this exact revision.\nShip it."},
         },
         {
@@ -959,6 +960,17 @@ def test_claude_source_rejects_missing_assistant_and_tool_quotes(
     assert _record(root, "op-syn-s")["status"] == "pending"
 
 
+def _ask_source(vault: Vault, op_id: str) -> None:
+    _result, code = record_ask(
+        vault,
+        [op_id],
+        "approve",
+        actor="leader-1",
+        now=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc),
+    )
+    assert code == 0
+
+
 def test_claude_source_approve_records_exact_quote_source_and_commit(
     open_vault: Vault, tmp_path: Path, monkeypatch
 ):
@@ -974,6 +986,7 @@ def test_claude_source_approve_records_exact_quote_source_and_commit(
     )
     quote = "Approve this exact revision.\nShip it."
     messages = []
+    _ask_source(Vault(root), "op-syn-s")
     monkeypatch.setattr(
         sync_hooks, "post_write",
         lambda vault, changed, message: messages.append(message) or {"status": "test"},
@@ -1245,8 +1258,10 @@ def test_huddo_source_approve_records_exact_quote_source_and_commit(
             "room": room,
             "sender_id": "owner-42",
             "text": quote,
+            "created_at": "2026-12-16T11:00:00Z",
         },
     )
+    _ask_source(Vault(root), "op-syn-s")
     messages = []
     monkeypatch.setattr(
         sync_hooks, "post_write",

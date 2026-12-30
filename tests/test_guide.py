@@ -150,6 +150,8 @@ def test_triage_area_keeps_submit_pending_and_review_boundary():
         "lexicon lint",
         "lexicon triage approve",
         "lexicon triage reject",
+        "lexicon triage ask",
+        "--recommend",
     ):
         assert needle in text, needle
     assert "never decide approval" in text
