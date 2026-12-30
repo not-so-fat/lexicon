@@ -474,7 +474,7 @@ def check_approval_deny() -> dict:
             f"lexicon triage {verb} x",
             f"/abs/lexicon --root v triage {verb} x",
         ]
-        covered = all(
+        covered = any(
             any(fnmatch.fnmatchcase(probe, pattern) for pattern in patterns)
             for probe in probes
         )

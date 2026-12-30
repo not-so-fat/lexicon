@@ -719,6 +719,213 @@ def test_retire_then_git_revert_restores_the_note(open_vault: Vault, capsys):
     assert (root / IDEA_PATH).read_text(encoding="utf-8") == IDEA_BODY
 
 
+def test_approve_evidence_repair_after_escaping_symlink_swap_applies(
+    open_vault: Vault, capsys
+):
+    # The submitted Evidence path is swapped for a symlink escaping the
+    # vault: ``Vault.resolve_path`` raises ``path_outside_vault`` before
+    # the guarded canonical check. Approval of the known record must
+    # still apply (writing nothing through the symlink, leaving the
+    # outside file byte-identical) instead of erroring.
+    root = open_vault.root
+    _build(root)
+    _write(root, EVIDENCE_PATH, _REPAIR_LOG)
+    outside = root.parent / "outside-evidence.md"
+    outside.write_text(_REPAIR_LOG, encoding="utf-8")
+    before = outside.read_bytes()
+    vault = Vault(root)
+    op = {
+        "id": "op-repair-esc",
+        "type": "evidence_source_repair",
+        "summary": "cite the follow-up review source",
+        "sources": [CHAT_PATH],
+        "target": EVIDENCE_PATH,
+        "expected_revision": vault.revision(EVIDENCE_PATH),
+        "repairs": [{"match": _UNCITED, "source_link": "[[chat1]]"}],
+    }
+    result = _submit(root, op)
+    assert [e["id"] for e in result["pending"]] == ["op-repair-esc"]
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(outside)
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-repair-esc", "--actor", "owner",
+        *_variant_args("all"),
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    assert outside.read_bytes() == before
+    assert (root / EVIDENCE_PATH).is_symlink()
+    record = _record(root, "op-repair-esc")
+    assert record["status"] == "applied"
+    _assert_audit(record, "owner", "all")
+
+
+def _strip_base_content(root: Path, op_id: str) -> None:
+    path = root / record_rel(op_id)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.pop("base_content", None)
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def test_approve_legacy_record_without_base_in_git_rebases(open_vault: Vault, capsys):
+    # A pre-existing pending record carries no ``base_content`` and its
+    # reviewed blob is absent from git history (never committed).
+    # Approval must still rebase onto current content, preserving the
+    # intervening edit instead of overwriting it with the proposal.
+    root = open_vault.root
+    _build(root)
+    base_text = (
+        "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+        "# Acme\n\nFirst paragraph, unchanged by the proposal.\n\n"
+        "Second paragraph, rewritten by the proposal.\n"
+    )
+    proposed_text = base_text.replace(
+        "Second paragraph, rewritten by the proposal.",
+        "Second paragraph, as rewritten by the proposal.",
+    )
+    (root / SYNTHESIS_PATH).write_text(base_text, encoding="utf-8")
+    vault = Vault(root)
+    op = _synthesis_op(vault, "op-syn")
+    op["content"] = proposed_text
+    _submit(root, op)
+    _strip_base_content(root, "op-syn")
+    current = base_text.replace(
+        "First paragraph, unchanged by the proposal.",
+        "First paragraph, edited meanwhile.",
+    )
+    (root / SYNTHESIS_PATH).write_text(current, encoding="utf-8")
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-syn", "--actor", "leader"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
+    assert "as rewritten by the proposal" in merged
+    assert "edited meanwhile" in merged
+    assert "unchanged by the proposal" not in merged
+
+
+def test_approve_legacy_record_old_base_beyond_100_commits_rebases(
+    open_vault: Vault, capsys
+):
+    # The reviewed blob sits more than 100 commits back in git history:
+    # a bounded search misses it and the full replacement would drop
+    # intervening edits.
+    root = open_vault.root
+    _build(root)
+    base_text = (
+        "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+        "# Acme\n\nFirst paragraph, unchanged by the proposal.\n\n"
+        "Second paragraph, rewritten by the proposal.\n"
+    )
+    proposed_text = base_text.replace(
+        "Second paragraph, rewritten by the proposal.",
+        "Second paragraph, as rewritten by the proposal.",
+    )
+    (root / SYNTHESIS_PATH).write_text(base_text, encoding="utf-8")
+    _git_init(root)
+    vault = Vault(root)
+    op = _synthesis_op(vault, "op-syn")
+    op["content"] = proposed_text
+    _submit(root, op)
+    _strip_base_content(root, "op-syn")
+    for i in range(105):
+        (root / SYNTHESIS_PATH).write_text(
+            base_text + f"churn {i}\n", encoding="utf-8"
+        )
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", f"churn {i}")
+    current = base_text.replace(
+        "First paragraph, unchanged by the proposal.",
+        "First paragraph, edited meanwhile.",
+    )
+    (root / SYNTHESIS_PATH).write_text(current, encoding="utf-8")
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-syn", "--actor", "leader"
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
+    assert "as rewritten by the proposal" in merged
+    assert "edited meanwhile" in merged
+
+
+def test_history_shows_retire_and_withdraw_audit_entries(open_vault: Vault, capsys):
+    root = open_vault.root
+    _build(root)
+    _git_init(root)
+    _submit(root, _retire_op(Vault(root), "op-retire"))
+    _submit(root, _evidence_op(Vault(root), "op-ev"))
+
+    code, _payload, text = _cli(
+        root, capsys, "triage", "approve", "op-retire", "--actor", "worker",
+        "--owner-quote", QUOTE, "--source", SOURCE, "--note", "retire it",
+    )
+    assert code == 0, text
+    assert not (root / IDEA_PATH).exists()
+    code, _payload, text = _cli(
+        root, capsys, "triage", "withdraw", "op-ev", "--actor", "leader",
+        "--owner-quote", QUOTE, "--source", SOURCE, "--note", "withdraw it",
+    )
+    assert code == 0, text
+
+    code, history, text = _cli(root, capsys, "triage", "history")
+    assert code == 0, text
+    entries = {e["id"]: e for e in history["entries"]}
+    retire = entries["op-retire"]
+    assert retire["action"] in ("approve", "approved")
+    assert retire["actor"] == "worker"
+    assert retire["at"]
+    assert retire["owner_quote"] == QUOTE
+    assert retire["source"] == SOURCE
+    assert retire["note"] == "retire it"
+    withdraw = entries["op-ev"]
+    assert withdraw["action"] in ("withdraw", "withdrawn")
+    assert withdraw["actor"] == "leader"
+    assert withdraw["at"]
+    assert withdraw["owner_quote"] == QUOTE
+    assert withdraw["source"] == SOURCE
+    assert withdraw["note"] == "withdraw it"
+    log = _git(root, "log", "--format=%H%x00%s").stdout
+    subjects = {
+        line.split("\x00", 1)[0]: line.split("\x00", 1)[1]
+        for line in log.splitlines() if "\x00" in line
+    }
+    for entry, verb in ((retire, "approve"), (withdraw, "withdraw")):
+        assert entry["commit"] in subjects
+        assert subjects[entry["commit"]].removeprefix("lexicon: ").startswith(
+            f"{verb} {entry['id']}"
+        )
+
+
+def test_explicit_empty_audit_values_are_recorded(open_vault: Vault, capsys):
+    root = open_vault.root
+    _build(root)
+    _git_init(root)
+    _submit(root, _evidence_op(Vault(root), "op-ev"))
+
+    code, payload, text = _cli(
+        root, capsys, "triage", "approve", "op-ev", "--actor", "owner",
+        "--owner-quote", "", "--source", "",
+    )
+    assert code == 0, text
+    assert payload["status"] == "applied"
+    decision = _record(root, "op-ev")["decision"]
+    assert "owner_quote" in decision and decision["owner_quote"] == ""
+    assert "source" in decision and decision["source"] == ""
+
+    code, history, text = _cli(root, capsys, "triage", "history", "op-ev")
+    assert code == 0, text
+    entries = [e for e in history["entries"] if e["id"] == "op-ev"]
+    assert len(entries) == 1
+    assert entries[0]["owner_quote"] == ""
+    assert entries[0]["source"] == ""
+
+
 @pytest.mark.parametrize("verb", ["approve", "reject", "withdraw"])
 def test_unknown_id_is_the_only_decision_error(open_vault: Vault, capsys, verb: str):
     root = open_vault.root

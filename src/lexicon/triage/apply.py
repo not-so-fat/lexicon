@@ -997,7 +997,19 @@ def apply_record(
                 return {"applied_paths": list(retire_targets(record)), "result_revision": None}
             raise LexiconError("missing_field", "note_retire needs at least one target")
         return _apply_retired_set(vault, session, members, member_bound)
-    path = vault.resolve_path(target)
+    try:
+        path = vault.resolve_path(target)
+    except LexiconError:
+        # A submitted path swapped for a symlink escaping the vault
+        # (evidence repair, retirement, or any other known record):
+        # resolving it raises ``path_outside_vault`` before the guarded
+        # canonical checks below can run. In current-content mode the
+        # decision on a known record still applies (audited, writing
+        # nothing through the swapped path); only an unknown record ID
+        # produces a decision error.
+        if apply_to_current:
+            return {"applied_paths": [], "result_revision": None}
+        raise
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if is_retirement(change_type, payload):
         if current is None:

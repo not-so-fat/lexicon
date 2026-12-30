@@ -18,6 +18,7 @@ vault commit). Only an unknown record ID produces a decision error.
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from datetime import datetime, timezone
 
@@ -78,16 +79,18 @@ def _audit_fields(attestation: dict | None, audit: dict | None) -> dict:
     """
     fields: dict = {}
     if attestation:
-        if attestation.get("owner_quote"):
+        if attestation.get("owner_quote") is not None:
             fields["owner_quote"] = attestation["owner_quote"]
-        source = attestation.get("source_ref") or attestation.get("source")
-        if source:
+        source = attestation.get("source_ref")
+        if source is None:
+            source = attestation.get("source")
+        if source is not None:
             fields["source"] = source
-        if attestation.get("channel"):
+        if attestation.get("channel") is not None:
             fields["channel"] = attestation["channel"]
     if audit:
         for key in ("owner_quote", "source", "channel"):
-            if audit.get(key):
+            if audit.get(key) is not None:
                 fields[key] = audit[key]
     return fields
 
@@ -186,36 +189,103 @@ def _git(vault: Vault, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _base_from_proposed_diff(record: dict) -> str | None:
+    """Reconstruct the reviewed base from a legacy record's diff.
+
+    Older records carry ``proposed_diff`` (base -> proposed) and the
+    payload's full proposed content but no ``base_content``; when the
+    reviewed blob is absent from git history (never committed) the
+    base is recovered by reversing that diff against the proposed
+    content, so approval can still three-way merge onto current
+    content instead of overwriting intervening edits. The result is
+    only trusted when its sha256 matches ``expected_revision``.
+    """
+    payload = record.get("payload") or {}
+    proposed = payload.get("content")
+    diff = record.get("proposed_diff")
+    if not isinstance(proposed, str) or not isinstance(diff, str):
+        return None
+    if not diff:
+        reconstructed = proposed
+    else:
+        proposed_lines = proposed.splitlines(keepends=True)
+        base_lines: list[str] = []
+        proposed_idx = 0
+        lines = diff.splitlines(keepends=True)
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith("@@"):
+                match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                if match is None:
+                    return None
+                plus_start = int(match.group(1))
+                plus_count = int(match.group(2)) if match.group(2) else 1
+                target_idx = plus_start - 1 if plus_count else plus_start
+                if target_idx < proposed_idx:
+                    return None
+                base_lines.extend(proposed_lines[proposed_idx:target_idx])
+                proposed_idx = target_idx
+                index += 1
+                while index < len(lines) and not lines[index].startswith("@@"):
+                    hunk = lines[index]
+                    if hunk.startswith("\\"):
+                        index += 1
+                        continue
+                    prefix, content = hunk[:1], hunk[1:]
+                    if prefix == " ":
+                        base_lines.append(content)
+                        proposed_idx += 1
+                    elif prefix == "-":
+                        base_lines.append(content)
+                    elif prefix == "+":
+                        proposed_idx += 1
+                    else:
+                        break
+                    index += 1
+                continue
+            index += 1
+        base_lines.extend(proposed_lines[proposed_idx:])
+        reconstructed = "".join(base_lines)
+    expected = record.get("expected_revision")
+    if isinstance(expected, str) and expected.startswith("sha256:"):
+        wanted = expected.removeprefix("sha256:")
+        if hashlib.sha256(reconstructed.encode("utf-8")).hexdigest() != wanted:
+            return None
+    return reconstructed
+
+
 def _base_content(vault: Vault, record: dict) -> str | None:
     """Content the proposal was reviewed against, if recoverable.
 
     New records carry ``base_content`` from submission. Older records
     fall back to the vault's git history: the committed blob of the
-    target whose sha256 matches ``expected_revision``.
+    target whose sha256 matches ``expected_revision``. The search
+    covers the target's full history (a backlog proposal's reviewed
+    version may be far older than the newest 100 commits); failing
+    that, the base is reconstructed from the record's own
+    ``proposed_diff`` so intervening edits are never overwritten by a
+    full replacement when the reviewed blob was never committed.
     """
     stored = record.get("base_content")
     if isinstance(stored, str):
         return stored
     expected = record.get("expected_revision")
     target = record.get("target")
-    if not isinstance(expected, str) or not expected.startswith("sha256:"):
-        return None
-    if not isinstance(target, str) or not target:
-        return None
-    proc = _git(vault, "log", "--format=%H", "-n", "100", "--", target)
-    if proc.returncode != 0:
-        return None
-    wanted = expected.removeprefix("sha256:")
-    for commit in proc.stdout.splitlines():
-        commit = commit.strip()
-        if not commit:
-            continue
-        shown = _git(vault, "show", f"{commit}:{target}")
-        if shown.returncode != 0:
-            continue
-        if hashlib.sha256(shown.stdout.encode("utf-8")).hexdigest() == wanted:
-            return shown.stdout
-    return None
+    if isinstance(expected, str) and expected.startswith("sha256:") and isinstance(target, str) and target:
+        proc = _git(vault, "log", "--format=%H", "--", target)
+        if proc.returncode == 0:
+            wanted = expected.removeprefix("sha256:")
+            for commit in proc.stdout.splitlines():
+                commit = commit.strip()
+                if not commit:
+                    continue
+                shown = _git(vault, "show", f"{commit}:{target}")
+                if shown.returncode != 0:
+                    continue
+                if hashlib.sha256(shown.stdout.encode("utf-8")).hexdigest() == wanted:
+                    return shown.stdout
+    return _base_from_proposed_diff(record)
 
 
 def _session_commit(session) -> str | None:
@@ -571,7 +641,7 @@ def withdraw(
             "channel": channel,
             **(audit or {}),
         }.items()
-        if value
+        if value is not None
     }
     with vault_lock(vault):
         by_id = {r["id"]: r for r in load_records(vault) if "id" in r}
@@ -825,18 +895,26 @@ def decision_history(vault: Vault, op_id: str | None = None) -> dict:
             raw_action = decision.get("decision") or decision.get("action") or ""
             verb = _VERB_BY_DECISION.get(str(raw_action), str(raw_action))
             attestation = decision.get("attestation") or {}
+
+            def _supplied(key: str, *fallbacks: str):
+                value = decision.get(key)
+                if value is not None:
+                    return value
+                for fallback in fallbacks:
+                    value = attestation.get(fallback)
+                    if value is not None:
+                        return value
+                return None
+
             collected.append((seq, {
                 "id": rid,
                 "action": verb,
                 "actor": decision.get("by") or decision.get("actor"),
                 "at": decision.get("at"),
                 "note": decision.get("note"),
-                "owner_quote": decision.get("owner_quote")
-                or attestation.get("owner_quote"),
-                "source": decision.get("source")
-                or attestation.get("source_ref")
-                or attestation.get("source"),
-                "channel": decision.get("channel") or attestation.get("channel"),
+                "owner_quote": _supplied("owner_quote", "owner_quote"),
+                "source": _supplied("source", "source_ref", "source"),
+                "channel": _supplied("channel", "channel"),
                 "commit": commit_for[index],
                 "status": record.get("status"),
             }))

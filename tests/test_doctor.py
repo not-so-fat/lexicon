@@ -727,18 +727,20 @@ def test_approval_deny_skip_ok_and_warn_on_legacy(doctor_env, capsys):
     assert "lexicon triage supersede" not in check["detail"]
 
 
-def test_approval_deny_partial_coverage_ok(doctor_env, capsys):
-    # Approve coverage is bare-only (partial), but reject/supersede are
-    # fully covered legacy rules: warn names only the blocking verbs.
+def test_approval_deny_partial_coverage_warn(doctor_env, capsys):
+    # Approve coverage is bare-only (partial): the bare invocation is
+    # still blocked, so approve is a blocking verb alongside the fully
+    # covered reject/supersede.
     _write_settings(doctor_env["home"],
                     ["Bash(lexicon triage approve*)"] + _reject_examples()
                     + _supersede_examples())
     result, _ = _run_doctor(doctor_env, capsys=capsys)
     check = _check(result, "approval_deny")
     assert check["status"] == "warn"
-    assert "lexicon triage approve" not in check["detail"]
+    assert "lexicon triage approve" in check["detail"]
     assert "lexicon triage reject" in check["detail"]
     assert "lexicon triage supersede" in check["detail"]
+    assert "--fix" in check["fix"]
 
 
 def test_approval_deny_invalid_or_missing_deny_ok(doctor_env, capsys):

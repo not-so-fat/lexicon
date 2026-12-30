@@ -41,15 +41,15 @@ def register(subparsers) -> None:
     parser = subparsers.add_parser("triage", help="Triage queue, plan submit, and approval.")
     parser.add_argument(
         "--owner-quote", dest="triage_owner_quote", default=None,
-        help="Verbatim owner words for a signed chat-attested decision.",
+        help="Owner words recorded as supplied (audit metadata).",
     )
     parser.add_argument(
         "--channel", dest="triage_channel", choices=CHANNELS, default=None,
-        help="Authenticated owner chat channel for --owner-quote.",
+        help="Owner chat channel recorded as supplied.",
     )
     parser.add_argument(
         "--source", dest="triage_source", default=None,
-        help="Verified owner message source for --owner-quote.",
+        help="Owner message source recorded as supplied.",
     )
     nested = parser.add_subparsers(dest="triage_command", metavar="triage-command")
     nested.required = True
@@ -271,7 +271,7 @@ def _audit_metadata(args) -> dict:
             "source": _supplied(args, "source"),
             "channel": _supplied(args, "channel"),
         }.items()
-        if value
+        if value is not None
     }
 
 
@@ -454,11 +454,11 @@ def _render_history(result: dict) -> str:
         if entry.get("commit"):
             line += f" commit {entry['commit']}"
         details = []
-        if entry.get("owner_quote"):
+        if entry.get("owner_quote") is not None:
             details.append(f"quote: {entry['owner_quote']}")
-        if entry.get("source"):
+        if entry.get("source") is not None:
             details.append(f"source: {entry['source']}")
-        if entry.get("note"):
+        if entry.get("note") is not None:
             details.append(f"note: {entry['note']}")
         if details:
             line += " (" + "; ".join(details) + ")"
