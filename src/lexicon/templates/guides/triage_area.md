@@ -135,23 +135,29 @@ IDs awaiting the owner, and the suggested next kick.
   `source_link` resolving to a declared source); it always waits for
   owner approval and adds only the missing `Source:` suffix in place.
   Its target must resolve (symlink-free) inside `Evidence/<area>/`,
-  bound at submission; approval applies to current content.
-- Decisions apply immediately, whoever runs them. Surface waiting items
-  with IDs, summaries, and diffs for the owner, then take the owner's
-  decision with `lexicon triage approve <id>`, `lexicon triage reject
-  <id>`, or `lexicon triage withdraw <id>`. `--owner-quote`,
-  `--source`, `--channel`, and `--note` are optional audit metadata:
-  Lexicon records them exactly as supplied (never verified, never
-  blocking) in the record, the recap log, and the decision's Git
-  commit message. Approval applies the proposal to the target's
-  current content, preserving intervening edits. Every decision is
-  listed by `lexicon triage history` with its time, actor, action,
-  supplied metadata, and resulting vault commit; undo any decision
-  with `git revert --no-edit <commit>`. There are no approve or
-  reject MCP tools.
-- No harness deny rules are installed for triage decisions
-  (`lexicon setup --fix-deny` / `lexicon doctor --fix` remove legacy
-  rules if an older install left any).
+  bound at submission and rechecked at approval.
+  Approval revalidates the proposed
+  revision before writing; a stale proposal returns to the agent for
+  revision and fresh approval.
+- Agents never decide approval. Surface waiting items with IDs, summaries,
+  and diffs and wait for the owner. A direct owner CLI decision remains
+  interactive through `lexicon triage approve` or `lexicon triage reject`.
+  When the owner replies in chat, the agent may relay the exact quote with a
+  channel-written record: `lexicon triage --owner-quote "<verbatim owner
+  words>" --source 'claude-transcript:<path>#<uuid>' approve <id>` or the
+  equivalent `huddo:<room>/<message-id>` source. Lexicon accepts only user-role
+  transcript text plus a human mid-turn queued message (referenced by its
+  attachment entry `uuid`), and requires the authenticated Huddo sender to
+  match the configured owner. The signed one-time evidence supplied via a
+  `--channel` attestation remains an optional stronger mode (and also
+  supports rejection).
+  Lexicon rejects plain
+  quote text, assistant/tool content, non-owner Huddo senders, wrong/replayed
+  evidence, or evidence bound to another item or action. There are no approve
+  or reject MCP tools.
+- In harness permissions, deny agents
+  `lexicon triage approve|reject` (`lexicon setup --fix-deny` or
+  `lexicon doctor --fix` installs those rules).
 
 ## Do not
 

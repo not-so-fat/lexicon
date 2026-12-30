@@ -17,7 +17,7 @@ def register(subparsers) -> None:
     )
     parser.add_argument(
         "--fix-deny", action="store_true",
-        help="Remove legacy triage deny rules (with backup); decisions are audited in git.",
+        help="Install owner-only triage deny rules (with backup).",
     )
     parser.add_argument(
         "--no-timer", action="store_true", help="Skip the sync timer install."

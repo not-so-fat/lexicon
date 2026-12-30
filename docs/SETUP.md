@@ -37,7 +37,7 @@ uv tool install lexicon-kb
 lexicon setup --vault <your-private-vault-git-url> --path "$HOME/vault"
 ```
 
-`lexicon setup` checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup). Triage decisions apply immediately and are audited in git history, so no deny rules are installed; `--fix-deny` (or `lexicon doctor --fix`) removes legacy Claude and Codex deny rules from older installs, with backups.
+`lexicon setup` checks the prerequisites, installs the pinned QMD search backend, clones the vault (or adopts the directory if it already holds one), builds the first search index, installs the periodic sync timer, and checks the Obsidian Git settings. If Obsidian Git auto-sync is on, add `--fix-obsidian-git` to turn it off (with a backup). To deny agents the owner-only triage commands, add `--fix-deny` (or run `lexicon doctor --fix`); both install the same Claude and Codex deny rules with backups.
 
 Without uv, use the fallback one-liner instead. It installs uv if it is missing, then installs the pinned `lexicon-kb` tool and runs `lexicon setup`:
 
@@ -287,9 +287,9 @@ lexicon triage approve op-syn-1
 lexicon triage reject op-syn-1 --note "superseded by the new pilot scope"
 ```
 
-To retire obsolete notes anywhere in the vault, submit a `note_retire` operation. One operation covers one note or a whole batch under a single pending ID, and one approval decision deletes exactly that reviewed set and rewrites incoming wikilinks to plain titles. The pending item lists every target path and the count. Revisions are bound per note (`expected_revision` for a single note, aligned `expected_revisions` for a batch) at submission for review; approval deletes the current files at the reviewed paths. `Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, and `Metadata/` can never be retired. The `[triage.approval]` policy never auto-applies a retirement, whatever it says; the only exception is the own-capture rule under `[triage.self_retire]` described after the example.
+To retire obsolete notes anywhere in the vault, submit a `note_retire` operation. One operation covers one note or a whole batch under a single pending ID, and one owner approval (one reply and one attestation) deletes exactly that reviewed set and rewrites incoming wikilinks to plain titles. The pending item lists every target path and the count. Revisions are bound per note (`expected_revision` for a single note, aligned `expected_revisions` for a batch) and rechecked at approval; one stale or protected member blocks the whole set. `Sources/Transcripts/`, `Sources/Meetings/`, any `leader-goals.md`, `Templates/`, and `Metadata/` can never be retired. The `[triage.approval]` policy never auto-applies a retirement, whatever it says; the only exception is the own-capture rule under `[triage.self_retire]` described after the example.
 
-Agents identify themselves with `--actor` (CLI) or `actor` (MCP), falling back to the `LEXICON_ACTOR` environment variable; explicit values win. `lexicon capture --actor <actor>` stamps `captured_by` on new notes and `lexicon triage submit --actor <actor>` stores `submitted_by` on new records; both are omitted when no actor is supplied. Under `[triage.self_retire]`, a retire auto-applies at submit time only when every target passes all four checks: (a) its canonical path is under `Sources/`; (b) it has a `captured` timestamp and its `captured_by` exactly equals the submitter; (c) no `Synthesis/` or `Evidence/` file resolving-links to it and no decided, applied, or declined record already names it; and (d) it was captured within `window_hours` of submit time. One failing target keeps the whole set pending, and the record and submit result name the first failure as `self_retire_deferred: <path>: <check>`. The recap marks an auto-applied retire `(own capture, auto)`. Configure the rule in `.lexicon.toml` (defaults shown; a marker without the table gets these defaults):
+Agents identify themselves with `--actor` (CLI) or `actor` (MCP), falling back to the `LEXICON_ACTOR` environment variable; explicit values win. `lexicon capture --actor <actor>` stamps `captured_by` on new notes and `lexicon triage submit --actor <actor>` stores `submitted_by` on new records; both are omitted when no actor is supplied. Under `[triage.self_retire]`, a retire auto-applies at submit time only when every target passes all four checks: (a) its canonical path is under `Sources/`; (b) it has a `captured` timestamp and its `captured_by` exactly equals the submitter; (c) no `Synthesis/` or `Evidence/` file resolving-links to it and no decided, applied, or declined record already names it; and (d) it was captured within `window_hours` of submit time. One failing target keeps the whole set pending, and the record and submit result name the first failure as `self_retire_ineligible: <path>: <check>`. The recap marks an auto-applied retire `(own capture, auto)`. Configure the rule in `.lexicon.toml` (defaults shown; a marker without the table gets these defaults):
 
 ```toml
 [triage.self_retire]
@@ -297,7 +297,7 @@ enabled = true
 window_hours = 24
 ```
 
-Any actor withdraws a record — no attestation, no knowledge file changes — with `lexicon triage withdraw <id> [--actor <actor>] [--note <note>] [--owner-quote <quote>] [--source <source>]`, or the `lexicon_triage_withdraw` MCP tool. Withdrawal covers every record status; it cancels waiting, pending, stale, and invalid dependents transitively. Only an unknown ID is an error:
+An agent withdraws its own record — no owner attestation, no knowledge file changes — with `lexicon triage withdraw <id> [--actor <actor>] [--note <note>]`, or the `lexicon_triage_withdraw` MCP tool. Withdrawal covers the caller's `pending`, `waiting`, `invalid`, or `stale` records and legacy `invalid`/`stale` records with no `submitted_by`; it cancels waiting/pending dependents transitively. Anything else exits 1 with `not_withdrawable`:
 
 ```json
 {
@@ -327,52 +327,51 @@ Any actor withdraws a record — no attestation, no knowledge file changes — w
 }
 ```
 
-Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Targets group by their vault-resolved path, so a proposal recorded against an in-vault symlink alias counts as targeting the real file; each record keeps its original target string. A superseded record can still be decided explicitly; the decision applies as given. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
+Only one pending proposal per file stays actionable. When a new validated triage proposal enters the queue for a target, every older pending triage proposal for the same target is marked `superseded` by the new record (kept on disk with its successor ID, and listed under the submit's `superseded` results). Targets group by their vault-resolved path, so a proposal recorded against an in-vault symlink alias counts as targeting the real file; each record keeps its original target string. Superseded IDs cannot be approved or rejected. Waiting, decided, and review proposals are never superseded. To reconcile duplicates left by older runs, preview the cleanup and then apply it; a repeat run proposes zero changes:
 
 ```bash
 lexicon triage dedupe
 lexicon triage dedupe --apply
 ```
 
-A duplicate whose target differs from the replacement's target is invisible to that per-file rule. Retire the duplicate explicitly against a replacement record; the replacement must exist (an unknown replacement ID is a not-found error). Repeating the same supersession is a no-op:
+A duplicate whose target differs from the applied replacement's target is invisible to that per-file rule. When the owner has already authorized the replacement, retire the duplicate explicitly against the applied record; the replacement must be related to the duplicate — same canonical target, or same kind and area built from a shared source or plan — and a missing, unapplied, or unrelated replacement changes nothing. Repeating the same supersession is a no-op:
 
 ```bash
 lexicon triage supersede <duplicate-id> --by <applied-id> --note "<reason>"
 ```
 
-Triage decisions apply immediately, whoever runs them — owner, leader, or
-worker, interactively or from a script. Approval applies the proposal to
-the target's current content: appends and status edits compute from what
-is there now, full-content edits are three-way merged against the content
-the proposal was reviewed against, and repairs skip bullets an intervening
-edit already fixed, so a moved base never closes a proposal and
-intervening edits survive. Prerequisites, lint findings, and version
-checks never block a decision. `--owner-quote`, `--source`, `--channel`,
-and `--note` are optional audit metadata, recorded exactly as supplied —
-never verified against transcripts or channels, and never required. There
-are no harness deny rules for triage decisions; `lexicon setup --fix-deny`
-and `lexicon doctor --fix` remove legacy ones.
+Approval revalidates the proposed revision before writing; a stale proposal returns to the agent for revision and fresh approval. In your harness permissions, deny agents' unattested `lexicon triage approve|reject|supersede` calls (`lexicon setup --fix-deny` or `lexicon doctor --fix` installs those rules). An approval quote can be verified directly against the channel-written record:
 
 ```bash
-lexicon triage approve <id> --actor owner --owner-quote "<verbatim>" \
-  --source 'claude-transcript:<path>#<message-uuid>' --note "<why>"
-lexicon triage approve <id> --actor worker
-lexicon triage reject <id> --actor leader --note "<reason>"
+lexicon triage approve <id> --owner-quote "<verbatim>" \
+  --source 'claude-transcript:<path>#<message-uuid>'
+lexicon triage approve <id> --owner-quote "<verbatim>" \
+  --source 'huddo:<room>/<message-id>'
 ```
 
-Every applied decision appends one audit entry — time, actor, action,
-record ID, the supplied quote/source/note, and the resulting vault commit —
-to the record, the recap/review log (`Metadata/recap/<area>/YYYY-MM.md`),
-and the commit message. The whole trail is one command:
+Install the channel trust configuration at `/etc/lexicon/source-evidence.json` as a root-owned regular file that is not writable by group or others:
 
-```bash
-lexicon triage history
-lexicon triage history <id>
+```json
+{
+  "version": 1,
+  "claude_transcript_root": "/harness/claude/projects",
+  "huddo_api_url": "https://huddo.example/api",
+  "huddo_api_token": "<authenticated API token>"
+}
 ```
 
-Git already keeps every decision reversible: undo any recorded decision
-with `git revert --no-edit <commit>` from the vault. Only an unknown
-record ID produces a decision error (`not found`, nonzero exit).
+Only configure the source types this host uses. Claude transcript paths resolve inside the configured absolute harness transcript root. Lexicon selects the exact JSONL entry by its `uuid` and accepts only actual user-role text, plus one mid-turn form: when the owner writes while the leader is mid-turn, Claude Code stores the message as an `attachment` entry holding a human `queued_command` prompt, and Lexicon accepts that entry by the attachment entry's `uuid`. Assistant content, tool calls, and tool results do not count. Huddo verification fetches `GET <huddo_api_url>/rooms/<room>/messages/<message-id>` with the configured bearer token. The pinned URL must use HTTPS without embedded credentials, a query, or a fragment, and redirects to another origin are rejected. Process environment variables, including `HOME`, `CLAUDE_CONFIG_DIR`, `LEXICON_CLAUDE_TRANSCRIPT_ROOT`, `LEXICON_HUDDO_API_URL`, and `LEXICON_HUDDO_API_TOKEN`, cannot redirect either trust source. The response contract is `{"id": ..., "room": ..., "sender_id": ..., "text": ...}`. Configure the server-authenticated owner ID in the vault marker:
+
+```toml
+[triage]
+owner_id = "<Huddo owner ID>"
+```
+
+For harness callers, place evidence flags before the denied verb: `lexicon triage --owner-quote "<verbatim>" --source '<reference>' approve <id>`. Plain commands remain denied. Lexicon records the exact source reference and quote in the pending record, approval log, and Git commit message.
+
+The existing signed bridge is still available as a stronger optional mode. An authenticated `leader-chat` or `huddo` bridge passes a short-lived, one-time statement in `LEXICON_OWNER_ATTESTATION`; Lexicon verifies it against `/etc/lexicon/owner-attestation-keys.json` before accepting `--owner-quote` and `--channel`. Harness callers use `lexicon triage --owner-quote "<verbatim>" --channel <channel> approve <id>` (or `reject`). For `supersede`, the signed payload must additionally carry `replacement_id` equal to the `--by` argument; evidence issued for a different replacement, or carrying no replacement binding, is rejected and changes nothing. A quote without valid evidence is rejected. The agent records each pass in `Metadata/recap/<area>/YYYY-MM.md` with source links, applied changes, pending IDs, and the complete approval audit when present.
+
+The keyring is JSON with `version: 1` and a `keys` list. Each key has a unique `key_id`, its channel (`leader-chat` or `huddo`), the verified `approver` identity, and an OpenSSH `public_key`. Install `/etc/lexicon` and the keyring as administrator-owned paths outside agent write permissions; the keyring must not be group/world writable. Neither `HOME` nor `PATH` can redirect the trust store or signature verifier. The bridge signs the canonical JSON payload using the SSH signature namespace `lexicon-owner-attestation-v1`; private signing keys never enter the agent environment. Consumed evidence IDs are stored with the decision so replay is rejected. The approval log and Git commit message retain the verified approver, channel, owner timestamp, and verbatim quote.
 
 Lint a note or the whole vault after a pass:
 

@@ -446,14 +446,14 @@ def _deny_patterns(deny: object) -> list[str]:
 
 
 def check_approval_deny() -> dict:
-    """No legacy deny rule may block audited triage decisions.
+    """Claude Code deny rules must cover every owner-only triage verb.
 
-    Triage decisions apply immediately and are audited in git history,
-    so harness deny rules for ``triage approve`` / ``reject`` /
-    ``supersede`` must be absent. Probes the ``*`` globs in
-    ``~/.claude/settings.json`` ``permissions.deny`` against a bare and
-    an absolute-path invocation of each verb; any coverage is a
-    warning with the removal fix.
+    Covers ``triage approve``, ``reject``, and ``supersede`` (via
+    :data:`lexicon.deny_rules.APPROVAL_VERBS`).
+
+    Independent of the vault: probes the ``*`` globs in
+    ``~/.claude/settings.json`` ``permissions.deny`` against both a bare
+    and an absolute-path invocation of each verb.
     """
     path = Path.home() / ".claude" / "settings.json"
     if not path.is_file():
@@ -468,7 +468,7 @@ def check_approval_deny() -> dict:
         if isinstance(permissions, dict):
             deny = permissions.get("deny")
     patterns = _deny_patterns(deny)
-    blocking: list[str] = []
+    missing: list[str] = []
     for verb in _APPROVAL_VERBS:
         probes = [
             f"lexicon triage {verb} x",
@@ -478,24 +478,27 @@ def check_approval_deny() -> dict:
             any(fnmatch.fnmatchcase(probe, pattern) for pattern in patterns)
             for probe in probes
         )
-        if covered:
-            blocking.append(verb)
-    if not blocking:
+        if not covered:
+            missing.append(verb)
+    if not missing:
         return _check(
             "approval_deny", "ok",
-            "no triage deny rules block audited decisions"
-            f" ({path})",
+            "deny rules cover unattested triage approve, reject and supersede; "
+            "signed owner-chat exceptions are verified by Lexicon"
+            f" ({len(patterns)} Bash rule(s))",
         )
-    names = ", ".join(f"lexicon triage {verb}" for verb in blocking)
+    names = ", ".join(f"lexicon triage {verb}" for verb in missing)
+    all_examples = [
+        rule.replace("approve", verb)
+        for verb in _APPROVAL_VERBS
+        for rule in APPROVAL_EXAMPLES
+    ]
     fix = (
         "lexicon doctor --fix  # or: lexicon setup --fix-deny\n"
-        "removes legacy triage deny rules from permissions.deny in "
-        f"~/.claude/settings.json; decisions are audited in git history"
+        "add to permissions.deny in ~/.claude/settings.json:\n"
+        + "\n".join(all_examples)
     )
-    return _check(
-        "approval_deny", "warn",
-        f"legacy deny rule(s) block audited decisions for: {names}", fix,
-    )
+    return _check("approval_deny", "warn", f"missing deny rule(s) for: {names}", fix)
 
 
 def check_audio_ffmpeg() -> dict:

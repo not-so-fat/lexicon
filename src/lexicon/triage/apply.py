@@ -13,8 +13,6 @@ import difflib
 import os
 import posixpath
 import re
-import subprocess
-import tempfile
 from typing import TYPE_CHECKING
 
 from lexicon import lint as lint_mod
@@ -358,7 +356,7 @@ def source_link_error(
     return None
 
 
-def apply_source_repairs(current: str, raw_repairs: object, tolerate_missing: bool = False) -> str:
+def apply_source_repairs(current: str, raw_repairs: object) -> str:
     """Return ``current`` with each repair's Source suffix appended in place.
 
     Repairs apply sequentially against the evolving lines. Only lines
@@ -393,11 +391,6 @@ def apply_source_repairs(current: str, raw_repairs: object, tolerate_missing: bo
         missing = lint_mod.missing_source_linenos("".join(lines))
         lint_hits = [index for index in hits if index + 1 in missing]
         if not lint_hits:
-            if tolerate_missing:
-                # Applying to current content: the bullet may already
-                # carry its Source from an intervening edit. That
-                # repair is already in effect; skip it.
-                continue
             if len(hits) == 1 and lint_mod.SOURCE_KEY_RE.search(
                 lines[hits[0]].rstrip("\r\n").rstrip()
             ):
@@ -410,8 +403,6 @@ def apply_source_repairs(current: str, raw_repairs: object, tolerate_missing: bo
                 f"no uncited evidence bullet recognized by lint matches: {match}",
             )
         if len(lint_hits) > 1:
-            if tolerate_missing:
-                continue
             raise LexiconError(
                 "ambiguous_repair",
                 f"evidence bullet matches {len(lint_hits)} uncited evidence bullets, "
@@ -421,8 +412,6 @@ def apply_source_repairs(current: str, raw_repairs: object, tolerate_missing: bo
         ending = "\r\n" if lines[index].endswith("\r\n") else ("\n" if lines[index].endswith("\n") else "")
         content = lines[index].rstrip("\r\n").rstrip()
         if lint_mod.SOURCE_KEY_RE.search(content):
-            if tolerate_missing:
-                continue
             raise LexiconError(
                 "already_has_source", f"evidence bullet already has a Source: {match}"
             )
@@ -441,50 +430,8 @@ def _is_frozen_backlink_path(rel: str) -> bool:
     )
 
 
-def three_way_merge(base: str, current: str, proposed: str) -> str:
-    """Merge ``proposed`` onto ``current``, both derived from ``base``.
-
-    Uses ``git merge-file`` on scratch files outside the vault: edits
-    made to the file after the proposal was reviewed (``current``)
-    survive alongside the proposed changes. On a genuine conflict, or
-    when git is unavailable, the proposed content wins — a decision
-    always applies, and git history keeps the prior content reversible.
-    """
-    if base == current:
-        return proposed
-    if proposed == base:
-        return current
-    try:
-        with tempfile.TemporaryDirectory(prefix="lexicon-merge-") as tmp:
-            paths = {}
-            for name, text in (
-                ("current", current),
-                ("base", base),
-                ("proposed", proposed),
-            ):
-                path = os.path.join(tmp, name)
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(text)
-                paths[name] = path
-            proc = subprocess.run(
-                ["git", "merge-file", paths["current"], paths["base"], paths["proposed"]],
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode == 0:
-                with open(paths["current"], encoding="utf-8") as fh:
-                    return fh.read()
-    except OSError:
-        pass
-    return proposed
-
-
 def compute_proposal(
-    change_type: str,
-    payload: dict,
-    current: str | None,
-    target: str,
-    tolerate_repairs: bool = False,
+    change_type: str, payload: dict, current: str | None, target: str
 ) -> str:
     """Compute the full proposed text for a change.
 
@@ -503,7 +450,7 @@ def compute_proposal(
     if change_type == EVIDENCE_SOURCE_REPAIR:
         if current is None:
             raise LexiconError("missing_target", f"no such file: {target}")
-        return apply_source_repairs(current, payload.get("repairs"), tolerate_missing=tolerate_repairs)
+        return apply_source_repairs(current, payload.get("repairs"))
     if change_type == "new_evidence":
         lines = list(payload.get("append", []))
         existing = set((current or "").splitlines())
@@ -822,13 +769,7 @@ def _apply_retired(
 
 
 def apply_record(
-    vault: Vault,
-    session: WriteSession,
-    record: dict,
-    *,
-    owner_approved: bool = False,
-    apply_to_current: bool = False,
-    base_content: str | None = None,
+    vault: Vault, session: WriteSession, record: dict, *, owner_approved: bool = False
 ) -> dict:
     """Apply a record's payload through ``session``.
 
@@ -840,12 +781,10 @@ def apply_record(
     way, with one shared link scan. That deletion runs only when
     ``owner_approved`` is set — the direct owner approval of that very
     record — never from submission, rejection, or a released dependent.
-    With ``apply_to_current`` the proposal is applied to the target's
-    current content: full-content edits are three-way merged against
-    ``base_content`` so intervening edits survive, appends/status edits
-    compute from current text, repairs skip bullets already fixed, and
-    retirements delete the current file at each submitted path (a member
-    already gone is simply done).
+    Revalidation (expected revision, prerequisites, retire protections)
+    is the caller's job — submit and approve check before calling this —
+    but every member is still resolved and read here before the first
+    mutation, so an unsafe set deletes nothing.
     """
     change_type = record.get("change_type")
     target = record.get("target")
@@ -866,21 +805,6 @@ def apply_record(
         members: list[tuple[str, str]] = []
         bound = retire_canonical_targets(record)
         for rel, canonical in zip(retire_targets(record), bound, strict=True):
-            if apply_to_current:
-                # Apply to current content: the reviewed canonical path
-                # identity still binds (a post-review symlink swap
-                # deletes nothing), but content edits since submission
-                # do not block the retirement, and a member already
-                # gone is simply done.
-                blocked = retire_blocked_reason(vault, rel)
-                if blocked is not None:
-                    raise LexiconError("protected_target", blocked)
-                _check_member_canonical(vault, rel, canonical)
-                path = vault.resolve_path(rel)
-                current = path.read_text(encoding="utf-8") if path.is_file() else None
-                if current is not None:
-                    members.append((rel, current))
-                continue
             blocked = retire_blocked_reason(vault, rel)
             if blocked is not None:
                 raise LexiconError("protected_target", blocked)
@@ -891,46 +815,22 @@ def apply_record(
                 raise LexiconError("not_found", f"no such file: {rel}")
             members.append((rel, current))
         if not members:
-            if apply_to_current:
-                return {"applied_paths": list(retire_targets(record)), "result_revision": None}
             raise LexiconError("missing_field", "note_retire needs at least one target")
         return _apply_retired_set(vault, session, members, bound)
     path = vault.resolve_path(target)
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if is_retirement(change_type, payload):
         if current is None:
-            if apply_to_current:
-                return {"applied_paths": [target], "result_revision": None}
             raise LexiconError("not_found", f"no such file: {target}")
         bound = retire_canonical_targets(record)
-        # The reviewed canonical path identity binds in both modes;
-        # applying to current content only drops content-version checks.
         _check_member_canonical(vault, str(target), bound[0])
         return _apply_retired(vault, session, target, current, bound)
-    if apply_to_current and current is None and change_type == "idea_status":
-        current = ""
-    if (
-        apply_to_current
-        and base_content is not None
-        and current is not None
-        and change_type in ("idea_create", "synthesis_edit", "direction_edit", "objectives_edit")
-    ):
-        proposed = three_way_merge(
-            base_content, current, str(payload.get("content", ""))
-        )
-        session.write_text(target, proposed)
-        return {"applied_paths": [target], "result_revision": vault.revision(target)}
-    proposed = compute_proposal(
-        str(change_type),
-        dict(payload),
-        current,
-        str(target),
-        tolerate_repairs=apply_to_current,
-    )
+    proposed = compute_proposal(str(change_type), dict(payload), current, str(target))
     if is_evidence_repair(change_type):
-        # The canonical Evidence path bound at submission still binds
-        # (even when applying to current content): write through it,
-        # never through a spelling swapped for a symlink since review.
+        # Defense in depth behind approval revalidation: recheck the
+        # canonical Evidence path bound at submission and write through
+        # that canonical path, never through a submitted spelling that
+        # may since have been swapped for a symlink.
         bound = repair_canonical_targets(record)
         canonical = check_repair_canonical(
             vault,

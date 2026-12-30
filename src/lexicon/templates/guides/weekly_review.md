@@ -233,18 +233,14 @@ the named WIG, pending IDs awaiting the owner, and the lint result.
 ## Owner approval boundary
 
 - `direction_edit` and `objectives_edit` default to
-  `require_approval`. Approval applies the proposal to the target's
-  current content, preserving intervening edits.
-- Triage decisions (`lexicon triage approve`, `reject`, `withdraw`)
-  apply immediately for any actor. `--owner-quote`, `--source`, and
-  `--note` are recorded exactly as supplied in the audit trail
-  (`lexicon triage history` shows time, actor, action, metadata, and
-  the resulting vault commit); undo a decision with
-  `git revert --no-edit <commit>`. There are no approve or reject MCP
-  tools.
-- No harness deny rules are installed for triage decisions
-  (`lexicon setup --fix-deny` / `lexicon doctor --fix` remove legacy
-  rules if an older install left any).
+  `require_approval`. Approval revalidates the proposed revision;
+  stale proposals return for revision and fresh approval.
+- Agents never run `lexicon triage approve` or
+  `lexicon triage reject`, on the CLI or through MCP (there are no
+  approve or reject tools).
+- In harness permissions, deny agents
+  `lexicon triage approve|reject` (`lexicon setup --fix-deny` or
+  `lexicon doctor --fix` installs those rules).
 
 ## Do not
 

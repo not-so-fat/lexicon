@@ -22,7 +22,7 @@ def register(subparsers) -> None:
     )
     parser.add_argument(
         "--fix", action="store_true",
-        help="Remove legacy triage deny rules (with backup); decisions are audited in git.",
+        help="Install owner-only triage deny rules (with backup).",
     )
     parser.set_defaults(func=run)
 
@@ -55,7 +55,7 @@ def render(result: dict) -> str:
                 f" {claude.get('detail', '')}; {codex.get('detail', '')}".rstrip()
             )
         elif applied.get("ok"):
-            lines.append("deny rules: no legacy rules present")
+            lines.append("deny rules: already installed")
         else:
             lines.append(
                 "deny rules fix failed:"

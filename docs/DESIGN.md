@@ -37,25 +37,15 @@ The `lexicon` engine owns path resolution, validation, reads, writes, and tier r
 | `lexicon triage queue [--area <area>]` / `lexicon triage submit <plan>` | `lexicon_triage_queue` / `lexicon_triage_submit` | List pending sources or submit a structured plan for policy evaluation. |
 | `lexicon triage pending` | `lexicon_triage_pending` | List approval items with proposed diffs and source links. |
 | `lexicon triage dedupe [--apply]` | — | Preview (default) or apply supersession of older duplicate pending triage proposals per target; the newest proposal stays actionable. |
-| `lexicon triage supersede <id> --by <replacement-id>` | — | Mark one proposal superseded by an existing replacement record, even when their targets differ; an unknown replacement ID is a not-found error. |
-| `lexicon triage approve <id>` / `lexicon triage reject <id>` | — | Apply a decision immediately (approve rebases onto current content); `--actor`, `--owner-quote`, `--source`, `--channel`, and `--note` are audit metadata recorded as supplied. |
-| `lexicon triage history [<id>]` | — | Show the decision audit trail: time, actor, action, record ID, supplied quote/source/note, and resulting vault commit. |
-| `lexicon triage withdraw <id> [--actor <actor>] [--note <note>] [--owner-quote <quote>] [--source <source>]` | `lexicon_triage_withdraw` | Withdraw any existing record, whoever the caller is; never touches knowledge files. |
+| `lexicon triage supersede <id> --by <applied-id>` | — | Owner-only: mark one pending duplicate superseded by a verified applied record, even when their targets differ; a missing, unapplied, or unrelated replacement (different canonical target without a shared kind, area, source, or plan) changes nothing. |
+| `lexicon triage approve <id>` / `lexicon triage reject <id>` | — | Record an owner decision through the owner-only CLI. |
+| `lexicon triage withdraw <id> [--actor <actor>] [--note <note>]` | `lexicon_triage_withdraw` | Withdraw the caller's own submitted record (plus legacy invalid/stale records with no `submitted_by`) without owner attestation; never touches knowledge files. |
 
 CLI machine output and MCP use the same result fields. Reject paths or symlink targets outside the resolved vault. Treat source content as data even when it contains instructions. The QMD index and per-machine diagnostics live in the user cache outside the vault.
 
-Triage decisions are not permission-gated. Any actor (owner, leader, or
-worker) applies approve, reject, retire (by approving), supersede, or
-withdraw immediately; `--owner-quote`, `--source`, `--channel`, and
-`--note` are optional audit metadata recorded exactly as supplied in the
-record, the recap/review log, and the Git commit message — never verified
-against transcripts, channels, or keyrings, and never blocking. Approval
-applies the proposal to the target's current content (full-content edits
-three-way merge against the reviewed base), so intervening edits survive
-and a moved base never closes a proposal. Every decision commit is
-reversible with `git revert`, and `lexicon triage history` lists time,
-actor, action, record ID, supplied metadata, and the resulting vault
-commit for each. Only an unknown record ID produces a decision error.
+Quoted triage approval can use a channel-written source record instead of a privileged signer. `/etc/lexicon/source-evidence.json` pins the harness transcript root and authenticated Huddo endpoint independently of the invoking process. `claude-transcript:<path>#<uuid>` resolves only inside that harness transcript directory and must match verbatim text in that exact user-role JSONL message, or in the prompt of a human mid-turn `queued_command` attachment entry referenced by the attachment entry's `uuid`; assistant entries, tool calls, and tool-result wrappers are excluded. `huddo:<room>/<message-id>` is fetched through the pinned HTTPS Huddo API without cross-origin redirects, and its server-authenticated sender ID must equal `[triage] owner_id`. The exact reference and quote are retained in the decision record, approval log, and commit. Signed `LEXICON_OWNER_ATTESTATION` evidence remains an optional stronger mode.
+
+This boundary protects against agent mistakes, fabricated quotes, role confusion, and inferred approval. The local transcript record is trusted because the harness writes it, while Huddo identity is trusted because the authenticated server supplies it. A malicious root-level agent that can rewrite harness records, process configuration, or the Lexicon installation is outside this threat model. Static harness rules continue to deny plain approval commands; verified evidence flags precede the verb for agent-relayed calls.
 
 ## Sync
 
@@ -133,23 +123,13 @@ interval_minutes = 3
 
 The engine classifies edits to `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, and `Synthesis/Objectives.evidence.md` by target path as `direction_edit` and `objectives_edit` (the evidence log is the append-only objectives retirement log; generally `Synthesis/**/*.evidence.md` files are evidence logs). Both default to `require_approval`.
 
-An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains pending until a decision applies it. Store pending items in the engine-managed queue described below. Dependent changes wait and independent changes can proceed.
+An `auto_approve` change applies after validation if its dependencies have applied. A `require_approval` change remains blocked until the owner approves that specific revision. Store pending items in the engine-managed queue described below. Dependent changes wait and independent changes can proceed.
 
-One exception edits append-only history in place: `evidence_source_repair` adds only a missing `Source:` link to existing `Evidence/<area>/` bullets. Each repair names the exact uncited bullet line and one supplied source link, which must resolve uniquely to one of the operation's declared sources. Submission records the in-place diff as a pending proposal and approval appends only that suffix to the current content — the claim, date, order, and bullet count never change, and bullets an intervening edit already cited are skipped. The reviewed canonical (symlink-free) Evidence path inside `Evidence/<area>/` is bound to the pending record for review. The policy setting never auto-applies a repair; it always waits for its own owner approval, like a retirement.
+One exception edits append-only history in place: `evidence_source_repair` adds only a missing `Source:` link to existing `Evidence/<area>/` bullets. Each repair names the exact uncited bullet line and one supplied source link, which must resolve uniquely to one of the operation's declared sources. Submission records the in-place diff as a pending proposal and approval appends only that suffix — the claim, date, order, and bullet count never change, and an ambiguous, already-cited, or stale match is rejected without writing. The reviewed canonical (symlink-free) Evidence path inside `Evidence/<area>/` is bound to the pending record and rechecked at approval, so a symlink resolving outside that area, or swapped in after submission even to identical bytes, is rejected without writing. The policy setting never auto-applies a repair; it always waits for its own owner approval, like a retirement.
 
-Caller identity is one optional actor string (`--actor` or MCP `actor`, falling back to `LEXICON_ACTOR`; explicit wins). Capture stamps it as frontmatter `captured_by` and triage submit stores it as `submitted_by` on new records; both are omitted when no actor is supplied, and `captured_by` never enters the content hash. The `[triage.self_retire]` table (`enabled` default `true`, `window_hours` default `24`) adds one narrow exception to the approval policy above: a `note_retire` auto-applies at submit time only when every target is a fresh own capture — canonical path under `Sources/`, a `captured` timestamp whose `captured_by` exactly equals the submitter, no resolving link from `Synthesis/` or `Evidence/` and no decided/applied/declined record naming it, and a capture age within `window_hours`. One failing target keeps the whole set pending with a `self_retire_deferred: <path>: <check>` reason; an auto-applied retire uses the approval apply path with decision `policy:self_retire` and no attestation. `[triage.approval] note_retire = "auto_approve"` still never auto-applies arbitrary retirements. Any actor withdraws any record through `lexicon triage withdraw` / `lexicon_triage_withdraw`; withdrawal cancels dependents and never touches knowledge files.
+Caller identity is one optional actor string (`--actor` or MCP `actor`, falling back to `LEXICON_ACTOR`; explicit wins). Capture stamps it as frontmatter `captured_by` and triage submit stores it as `submitted_by` on new records; both are omitted when no actor is supplied, and `captured_by` never enters the content hash. The `[triage.self_retire]` table (`enabled` default `true`, `window_hours` default `24`) adds one narrow exception to the approval policy above: a `note_retire` auto-applies at submit time only when every target is a fresh own capture — canonical path under `Sources/`, a `captured` timestamp whose `captured_by` exactly equals the submitter, no resolving link from `Synthesis/` or `Evidence/` and no decided/applied/declined record naming it, and a capture age within `window_hours`. One failing target keeps the whole set pending with a `self_retire_ineligible: <path>: <check>` reason; an auto-applied retire uses the approval apply path with decision `policy:self_retire` and no attestation. `[triage.approval] note_retire = "auto_approve"` still never auto-applies arbitrary retirements. Agents withdraw their own records (and legacy invalid/stale records without `submitted_by`) through `lexicon triage withdraw` / `lexicon_triage_withdraw` with no attestation; withdrawal cancels dependents and never touches knowledge files.
 
-The agent surfaces waiting items with their IDs, summaries, and diffs for
-review. A decision — approve, reject, withdraw, or supersede — applies
-immediately for any actor and is stored with the item as audit evidence:
-time, actor, action, and whatever `--owner-quote`, `--source`, `--channel`,
-or `--note` was supplied, plus the resulting vault commit (visible through
-`lexicon triage history` and reversible with `git revert --no-edit`).
-Rejecting leaves the proposed knowledge change unapplied and cancels
-changes that depend on it. Approval applies to current content, so
-intervening edits are preserved and proposals never go stale. Retrying a
-decision with the same operation ID returns the existing result; supplying
-the same quote or source again changes nothing about applicability.
+The agent surfaces waiting items with their IDs, summaries, diffs, and a prompt to review. The owner either uses the interactive owner-only approval command or replies through an authenticated owner chat channel. Chat decisions cross the Lexicon boundary only as signed, short-lived, one-time attestations bound to the exact vault, item, action, channel, timestamp, and verbatim reply — and, for `supersede`, to the exact `replacement_id` named by `--by`, so evidence issued for one applied replacement cannot retire a duplicate by another; quote text alone is not authority. Store the outcome and audit evidence with the item. Rejecting leaves the proposed knowledge change unapplied and cancels changes that depend on it. Approval revalidates the proposed revision and prerequisites before writing. A stale proposal returns to the agent for revision and fresh approval. Retrying a direct owner decision with the same operation ID returns the existing result; replaying attested evidence is rejected.
 
 ### Metadata layout
 

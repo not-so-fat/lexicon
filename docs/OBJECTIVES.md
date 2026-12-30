@@ -37,7 +37,7 @@ lexicon triage pending
 lexicon triage approve op-obj-1
 ```
 
-Edits to `Synthesis/Objectives.md` classify as `objectives_edit` and edits to `Synthesis/Direction/<area>.md` as `direction_edit`; both default to `require_approval`, so the review proposes and you dispose. Decisions apply immediately for any actor and are audited in git history (`lexicon triage history`); no harness deny rules are installed. The agent records each review in `Metadata/review/YYYY-Www.md` by ISO week, with linked evidence, your decisions, and any pending approval IDs.
+Edits to `Synthesis/Objectives.md` classify as `objectives_edit` and edits to `Synthesis/Direction/<area>.md` as `direction_edit`; both default to `require_approval`, so the review proposes and you dispose. In your harness permissions, deny agents `lexicon triage approve|reject` so only you can decide. The agent records each review in `Metadata/review/YYYY-Www.md` by ISO week, with linked evidence, your decisions, and any pending approval IDs.
 
 Review never writes `Sources/`, `Evidence/`, or area `Synthesis/`; triage never writes Direction or Objectives. Candidates flow one way: triage stages `## Direction candidates` lines in area synthesis notes, and the review promotes or rejects each one.
 

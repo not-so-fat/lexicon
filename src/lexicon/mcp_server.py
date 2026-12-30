@@ -167,8 +167,6 @@ def _tool_triage_withdraw(vault: Vault, args: dict) -> dict:
         _need_str(args, "id"),
         actor=_opt_str(args, "actor"),
         note=_opt_str(args, "note"),
-        owner_quote=_opt_str(args, "owner_quote"),
-        source=_opt_str(args, "source"),
     )
     return result
 
@@ -370,9 +368,9 @@ TOOLS: list[dict] = [
     },
     {
         "name": "lexicon_triage_withdraw",
-        "description": "Withdraw a submitted triage record. Cancels the "
-                       "record and its waiting/pending dependents; never "
-                       "touches knowledge files.",
+        "description": "Withdraw your own submitted triage record without owner "
+                       "approval. Cancels the record and its waiting/pending "
+                       "dependents; never touches knowledge files.",
         "inputSchema": {
             "type": "object",
             "properties": {

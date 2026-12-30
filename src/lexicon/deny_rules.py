@@ -1,17 +1,14 @@
-"""Legacy triage deny rules: shared removal for setup and doctor.
+"""Owner-only triage deny rules: shared installer for setup and doctor.
 
-Triage decisions apply immediately and are kept in the git audit trail,
-so harness deny rules for ``lexicon triage approve`` / ``reject`` /
-``supersede`` are no longer installed. :func:`install_deny_rules`
-(kept name for the existing ``--fix-deny`` surfaces) now *removes* any
-legacy rules from the two operator harnesses:
+Installs ``lexicon triage approve`` / ``reject`` / ``supersede`` denials
+into the two operator harnesses:
 
 * Claude Code: ``~/.claude/settings.json`` ``permissions.deny`` (glob rules).
-* Codex: ``~/.codex/rules/lexicon.rules`` managed ``prefix_rule`` block.
+* Codex: ``~/.codex/rules/lexicon.rules`` (Starlark ``prefix_rule`` lines).
 
-Both ``lexicon setup --fix-deny`` and ``lexicon doctor --fix`` call it.
-Plain ``lexicon doctor`` never calls it and stays read-only. The
-installer never touches a vault and never creates harness files.
+Both ``lexicon setup --fix-deny`` and ``lexicon doctor --fix`` call
+:func:`install_deny_rules`. Plain ``lexicon doctor`` never calls it and
+stays read-only. The installer never touches a vault.
 """
 
 from __future__ import annotations
@@ -30,8 +27,8 @@ from lexicon.private_backup import (
 
 APPROVAL_VERBS = ("approve", "reject", "supersede")
 
-#: Legacy bare approve globs removed from Claude ``permissions.deny``.
-#: Reject and supersede variants are derived by replacing ``approve``.
+#: Bare approve globs for Claude ``permissions.deny``. Reject and supersede
+#: variants are derived by replacing ``approve`` with the verb.
 CLAUDE_APPROVE_RULES = (
     "Bash(lexicon triage approve*)",
     "Bash(lexicon * triage approve*)",
@@ -39,8 +36,8 @@ CLAUDE_APPROVE_RULES = (
     "Bash(*/lexicon * triage approve*)",
 )
 
-#: All twelve legacy Claude deny rules (four per verb, in
-#: :data:`APPROVAL_VERBS` order). These are the rules removal strips.
+#: All twelve Claude deny rules (four per verb, in :data:`APPROVAL_VERBS`
+#: order so existing approve/reject entries keep their positions).
 CLAUDE_DENY_RULES: tuple[str, ...] = tuple(
     rule.replace("approve", verb)
     for verb in APPROVAL_VERBS
@@ -50,10 +47,17 @@ CLAUDE_DENY_RULES: tuple[str, ...] = tuple(
 MANAGED_BEGIN = "# BEGIN lexicon-managed"
 MANAGED_END = "# END lexicon-managed"
 
+_NEW_FILE_HEADER = (
+    "# Lexicon owner-only triage deny rules.\n"
+    "# Managed by `lexicon setup --fix-deny` and `lexicon doctor --fix`.\n"
+    "# Do not edit the managed block by hand; lines outside it are preserved.\n"
+)
+
 _MANAGED_COMMENT = (
-    "# Lexicon triage decisions are audited in git history, not denied here.",
-    "# This managed block intentionally contains no prefix_rule lines;",
-    "# `lexicon setup --fix-deny` / `lexicon doctor --fix` strip legacy rules.",
+    "# Lexicon owner-only triage deny rules (managed).",
+    "# Authenticated exceptions put --owner-quote plus --source or --channel",
+    "# before the verb; Lexicon verifies the evidence before changing state.",
+    "# --root variants embed the configured vault path.",
 )
 
 _INDENT_RE = re.compile(r"^( +|\t+)\"")
@@ -124,13 +128,8 @@ def _auto_vault_root() -> str | None:
 
 
 def desired_claude_deny_rules() -> list[str]:
-    """Return the Claude deny rules to install: none.
-
-    Triage decisions apply and are audited in git, so no deny rules are
-    installed any more; :data:`CLAUDE_DENY_RULES` lists the legacy rules
-    that removal strips.
-    """
-    return []
+    """Return the twelve Claude deny rules (four per verb)."""
+    return list(CLAUDE_DENY_RULES)
 
 
 def _flag_token_suffixes(
@@ -166,12 +165,24 @@ def desired_codex_patterns(
     lexicon_exe: str | None = None,
     vault_root: str | Path | None = None,
 ) -> list[list[str]]:
-    """Return argv token patterns to deny: none.
+    """Return argv token patterns to deny (bare + absolute, every verb).
 
-    Legacy patterns (see :data:`APPROVAL_VERBS`) are no longer
-    installed; removal strips the managed block down to its markers.
+    Covers the bare command, global ``--json``, global ``--root <vault>``
+    (space and ``=`` forms, both ``--json`` orders) with the configured
+    vault path embedded literally, and the resolved absolute executable.
+    Token arrays support executable and vault paths containing spaces.
     """
-    return []
+    vault = _normalize_vault_root(vault_root)
+    resolved = resolve_lexicon_exe(lexicon_exe)
+    exes = ["lexicon"]
+    if resolved and resolved not in exes:
+        exes.append(resolved)
+    patterns: list[list[str]] = []
+    for exe in exes:
+        for verb in APPROVAL_VERBS:
+            for suffix in _flag_token_suffixes(verb, vault):
+                patterns.append([exe, *suffix])
+    return patterns
 
 
 def desired_codex_prefixes(
@@ -259,24 +270,34 @@ def _claude_malformed_result(path: Path, reason: str) -> dict:
 def install_claude_rules(
     home: str | Path | None = None, dry_run: bool = False
 ) -> dict:
-    """Remove legacy triage deny rules from ``~/.claude/settings.json``.
+    """Merge deny rules into ``~/.claude/settings.json``.
 
-    Preserves existing keys and non-Lexicon deny entries; backs up the
-    existing file (byte-identical) before changing it; no-op when no
-    legacy Lexicon rules are present (including when the file is
-    missing — removal never creates it). Invalid UTF-8, invalid JSON,
-    a non-object JSON value, or a wrong-type ``permissions`` /
-    ``permissions.deny`` value leaves the original file unchanged and
-    returns a failure.
+    Preserves existing keys and deny entries; backs up the existing file
+    (byte-identical) before changing it; no-op when all rules are present.
+    Invalid UTF-8, invalid JSON, a non-object JSON value, or a wrong-type
+    ``permissions`` / ``permissions.deny`` value leaves the original file
+    unchanged and returns a failure. Missing keys are created normally.
     """
     path = claude_settings_path(home=home)
-    legacy = list(CLAUDE_DENY_RULES)
+    desired = desired_claude_deny_rules()
     try:
         if not path.is_file():
+            if dry_run:
+                return {
+                    "ok": True, "path": str(path), "changed": True,
+                    "backup": None, "added": desired,
+                    "detail": f"would create {path} with {len(desired)} deny rule(s)",
+                }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"permissions": {"deny": desired}}
+            path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
             return {
-                "ok": True, "path": str(path), "changed": False,
-                "backup": None, "added": [],
-                "detail": f"no legacy triage deny rules to remove in {path} (file absent)",
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None, "added": desired,
+                "detail": f"created {path} with {len(desired)} deny rule(s)",
             }
         raw = path.read_bytes()
         try:
@@ -296,47 +317,48 @@ def install_claude_rules(
             return _claude_malformed_result(
                 path, f"must contain a JSON object (found {found})"
             )
-        permissions = data.get("permissions")
-        if permissions is None and "permissions" not in data:
+        if "permissions" not in data:
+            permissions: dict = {}
+            data["permissions"] = permissions
+            needs_write = True
+        else:
+            permissions = data["permissions"]
+            if not isinstance(permissions, dict):
+                found = type(permissions).__name__
+                return _claude_malformed_result(
+                    path,
+                    f'"permissions" must be an object (found {found})',
+                )
+            needs_write = False
+        if "deny" not in permissions:
+            missing = list(desired)
+            permissions["deny"] = list(desired)
+            needs_write = True
+        else:
+            deny = permissions["deny"]
+            if not isinstance(deny, list):
+                found = type(deny).__name__
+                return _claude_malformed_result(
+                    path,
+                    f'"permissions.deny" must be a list (found {found})',
+                )
+            missing = [rule for rule in desired if rule not in deny]
+            if missing:
+                permissions["deny"] = [*deny, *missing]
+                needs_write = True
+        if not needs_write:
             return {
                 "ok": True, "path": str(path), "changed": False,
                 "backup": None, "added": [],
-                "detail": f"no legacy triage deny rules to remove in {path}",
-            }
-        if not isinstance(permissions, dict):
-            found = type(permissions).__name__
-            return _claude_malformed_result(
-                path,
-                f'"permissions" must be an object (found {found})',
-            )
-        deny = permissions.get("deny")
-        if deny is None and "deny" not in permissions:
-            return {
-                "ok": True, "path": str(path), "changed": False,
-                "backup": None, "added": [],
-                "detail": f"no legacy triage deny rules to remove in {path}",
-            }
-        if not isinstance(deny, list):
-            found = type(deny).__name__
-            return _claude_malformed_result(
-                path,
-                f'"permissions.deny" must be a list (found {found})',
-            )
-        removed = [rule for rule in legacy if rule in deny]
-        if not removed:
-            return {
-                "ok": True, "path": str(path), "changed": False,
-                "backup": None, "added": [],
-                "detail": f"{path} has no legacy triage deny rules",
+                "detail": f"{path} already denies triage approve, reject and supersede",
             }
         if dry_run:
             return {
                 "ok": True, "path": str(path), "changed": True,
-                "backup": None, "added": [],
-                "detail": f"would remove {len(removed)} legacy deny rule(s) from {path}",
+                "backup": None, "added": missing,
+                "detail": f"would add {len(missing)} deny rule(s) to {path}",
             }
         backup = write_private_backup(path, raw)
-        permissions["deny"] = [rule for rule in deny if rule not in legacy]
         indent = _detect_indent(text)
         trailing_newline = text.endswith("\n")
         new_text = json.dumps(data, indent=indent, ensure_ascii=False)
@@ -345,8 +367,8 @@ def install_claude_rules(
         path.write_text(new_text, encoding="utf-8")
         return {
             "ok": True, "path": str(path), "changed": True,
-            "backup": str(backup), "added": [],
-            "detail": f"removed {len(removed)} legacy deny rule(s) from {path}"
+            "backup": str(backup), "added": missing,
+            "detail": f"added {len(missing)} deny rule(s) to {path}"
             f" (backup {backup})",
         }
     except OSError as exc:
@@ -400,28 +422,43 @@ def install_codex_rules(
     vault_root: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Strip legacy triage deny rules from ``~/.codex/rules/lexicon.rules``.
+    """Maintain ``~/.codex/rules/lexicon.rules`` managed block.
 
-    Replaces the managed block with a rule-free block (markers plus an
-    explanatory comment), preserving lines outside the managed block;
-    backs up the existing file before changing it; no-op when the block
-    already carries no rules or is absent (including when the file is
-    missing — removal never creates it). Invalid UTF-8, or
-    managed-block markers that are incomplete, duplicated, or
-    misordered, leaves the original file unchanged and returns a
-    failure.
+    Preserves lines outside the managed block; backs up the existing file
+    before changing it; no-op when the block already matches. ``--root``
+    variants embed the configured vault path (explicit ``vault_root`` or
+    the auto-resolved vault); without a resolvable vault only the
+    vault-independent bare and ``--json`` rules are installed. Invalid
+    UTF-8, or managed-block markers that are incomplete, duplicated, or
+    misordered, leaves the original file unchanged and returns a failure.
     """
     path = codex_rules_path(home=home)
+    explicit_vault = _normalize_vault_root(vault_root)
+    effective_vault = explicit_vault if explicit_vault is not None else _auto_vault_root()
     desired_block = desired_codex_managed_block(
-        lexicon_exe=lexicon_exe, vault_root=vault_root
+        lexicon_exe=lexicon_exe, vault_root=effective_vault
     )
     desired_lines = desired_block.splitlines()
+    rule_lines = desired_codex_rule_lines(
+        lexicon_exe=lexicon_exe, vault_root=effective_vault
+    )
     try:
         if not path.is_file():
+            if dry_run:
+                return {
+                    "ok": True, "path": str(path), "changed": True,
+                    "backup": None, "added": rule_lines,
+                    "detail": f"would create {path} with"
+                    f" {len(rule_lines)} prefix_rule(s)",
+                }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                _NEW_FILE_HEADER + desired_block, encoding="utf-8"
+            )
             return {
-                "ok": True, "path": str(path), "changed": False,
-                "backup": None, "added": [],
-                "detail": f"no legacy triage deny rules to remove in {path} (file absent)",
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None, "added": rule_lines,
+                "detail": f"created {path} with {len(rule_lines)} prefix_rule(s)",
             }
         raw = path.read_bytes()
         try:
@@ -449,13 +486,14 @@ def install_codex_rules(
                 return {
                     "ok": True, "path": str(path), "changed": False,
                     "backup": None, "added": [],
-                    "detail": f"{path} has no legacy triage deny rules",
+                    "detail": f"{path} already denies triage approve, reject and supersede",
                 }
             if dry_run:
                 return {
                     "ok": True, "path": str(path), "changed": True,
-                    "backup": None, "added": [],
-                    "detail": f"would strip legacy prefix_rule(s) from managed block in {path}",
+                    "backup": None, "added": rule_lines,
+                    "detail": f"would update managed block in {path}"
+                    f" ({len(rule_lines)} prefix_rule(s))",
                 }
             backup = write_private_backup(path, raw)
             keep = text.splitlines(keepends=True)
@@ -466,14 +504,26 @@ def install_codex_rules(
             path.write_text(prefix + desired_block + suffix, encoding="utf-8")
             return {
                 "ok": True, "path": str(path), "changed": True,
-                "backup": str(backup), "added": [],
-                "detail": f"stripped legacy triage deny rules from managed block in {path}"
-                f" (backup {backup})",
+                "backup": str(backup), "added": rule_lines,
+                "detail": f"updated managed block in {path}"
+                f" ({len(rule_lines)} prefix_rule(s), backup {backup})",
             }
+        if dry_run:
+            return {
+                "ok": True, "path": str(path), "changed": True,
+                "backup": None, "added": rule_lines,
+                "detail": f"would append managed block to {path}"
+                f" ({len(rule_lines)} prefix_rule(s))",
+            }
+        backup = write_private_backup(path, raw)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        path.write_text(text + desired_block, encoding="utf-8")
         return {
-            "ok": True, "path": str(path), "changed": False,
-            "backup": None, "added": [],
-            "detail": f"{path} has no legacy triage deny rules",
+            "ok": True, "path": str(path), "changed": True,
+            "backup": str(backup), "added": rule_lines,
+            "detail": f"appended managed block to {path}"
+            f" ({len(rule_lines)} prefix_rule(s), backup {backup})",
         }
     except OSError as exc:
         return {
@@ -489,12 +539,7 @@ def install_deny_rules(
     vault_root: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Remove legacy deny rules from both harnesses (shared remover).
-
-    Returns the same shape as before: ``ok`` / ``changed`` plus the
-    per-harness ``claude`` / ``codex`` detail dicts, where ``added`` is
-    now always empty and ``changed`` means legacy rules were stripped.
-    """
+    """Install both Claude and Codex deny rules (shared installer)."""
     claude = install_claude_rules(home=home, dry_run=dry_run)
     codex = install_codex_rules(
         home=home, lexicon_exe=lexicon_exe,

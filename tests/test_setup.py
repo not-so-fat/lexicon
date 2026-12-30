@@ -1771,13 +1771,13 @@ def _assert_codex_enforced(
         _assert_codex_allowed(rules_path, cmd)
 
 
-def test_setup_fix_deny_absent_files_creates_nothing(
+def test_setup_fix_deny_absent_files_creates_both(
     setup_env, capsys, monkeypatch
 ):
     env = setup_env
     _install_basics(env)
     _use_fake_qmd_env(env, monkeypatch)
-    _fake_lexicon_bin(env)
+    fake_lexicon = _fake_lexicon_bin(env)
     local = env["tmp"] / "deny-vault"
     init_vault(local, "deny-vault")
     claude_path, codex_path = _deny_paths(env["home"])
@@ -1789,20 +1789,31 @@ def test_setup_fix_deny_absent_files_creates_nothing(
         "--fix-deny", capsys=capsys,
     )
     assert code == 0
-    assert _step(result, "deny_rules")["status"] == "ok"
-    assert not claude_path.exists()
-    assert not codex_path.exists()
+    assert _step(result, "deny_rules")["status"] == "changed"
+
+    data = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    vault = os.path.abspath(str(local))
+    text = codex_path.read_text(encoding="utf-8")
+    _assert_codex_variants(text, str(fake_lexicon), vault)
+    for line in _expected_codex_lines(str(fake_lexicon), vault):
+        assert line in text
+    _assert_codex_enforced(codex_path, str(fake_lexicon), vault)
+    # No backups when nothing existed before.
     assert not Path(f"{claude_path}.lexicon-bak").exists()
     assert not Path(f"{codex_path}.lexicon-bak").exists()
 
+    # Second run is byte-for-byte stable.
+    before = (claude_path.read_bytes(), codex_path.read_bytes())
     second, code = _run_setup_json(
         "--path", str(local), "--no-index", "--no-timer",
         "--fix-deny", capsys=capsys,
     )
     assert code == 0
     assert _step(second, "deny_rules")["status"] == "ok"
-    assert not claude_path.exists()
-    assert not codex_path.exists()
+    assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
+    assert not Path(f"{claude_path}.lexicon-bak").exists()
+    assert not Path(f"{codex_path}.lexicon-bak").exists()
 
 
 def test_setup_fix_deny_preserves_existing_and_backs_up(
@@ -1811,7 +1822,7 @@ def test_setup_fix_deny_preserves_existing_and_backs_up(
     env = setup_env
     _install_basics(env)
     _use_fake_qmd_env(env, monkeypatch)
-    _fake_lexicon_bin(env)
+    fake_lexicon = _fake_lexicon_bin(env)
     local = env["tmp"] / "deny-keep"
     init_vault(local, "deny-keep")
     claude_path, codex_path = _deny_paths(env["home"])
@@ -1821,7 +1832,7 @@ def test_setup_fix_deny_preserves_existing_and_backs_up(
             {
                 "permissions": {
                     "allow": ["Bash(ls*)"],
-                    "deny": ["Bash(rm -rf*)", *_DENY_EXPECTED_CLAUDE],
+                    "deny": ["Bash(rm -rf*)"],
                 },
                 "model": "opus",
             },
@@ -1832,13 +1843,7 @@ def test_setup_fix_deny_preserves_existing_and_backs_up(
     )
     codex_path.parent.mkdir(parents=True, exist_ok=True)
     codex_path.write_text(
-        "# my header\n"
-        "# BEGIN lexicon-managed\n"
-        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
-        ' decision = "forbidden")\n'
-        "# END lexicon-managed\n"
-        f"{_CODEX_ALLOW_LINE}\n",
-        encoding="utf-8",
+        f"# my header\n{_CODEX_ALLOW_LINE}\n", encoding="utf-8"
     )
     before_claude = claude_path.read_bytes()
     before_codex = codex_path.read_bytes()
@@ -1855,11 +1860,14 @@ def test_setup_fix_deny_preserves_existing_and_backs_up(
     data = json.loads(claude_path.read_text(encoding="utf-8"))
     assert data["model"] == "opus"
     assert data["permissions"]["allow"] == ["Bash(ls*)"]
-    assert data["permissions"]["deny"] == ["Bash(rm -rf*)"]
+    assert data["permissions"]["deny"][0] == "Bash(rm -rf*)"
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]
+    assert len(data["permissions"]["deny"]) == 1 + len(_DENY_EXPECTED_CLAUDE)
+    vault = os.path.abspath(str(local))
     text = codex_path.read_text(encoding="utf-8")
-    assert text.startswith("# my header\n")
-    assert "forbidden" not in text
-    assert _CODEX_ALLOW_LINE in text
+    assert text.startswith(f"# my header\n{_CODEX_ALLOW_LINE}\n")
+    _assert_codex_variants(text, str(fake_lexicon), vault)
 
     # Repeat leaves both files byte-for-byte stable (backups untouched).
     before = (claude_path.read_bytes(), codex_path.read_bytes())
@@ -1895,18 +1903,12 @@ def test_setup_fix_deny_backups_are_private(
     claude_path, codex_path = _deny_paths(env["home"])
     claude_path.parent.mkdir(parents=True, exist_ok=True)
     claude_path.write_text(
-        json.dumps({"permissions": {"deny": ["Bash(rm -rf*)", *_DENY_EXPECTED_CLAUDE]}}) + "\n",
+        json.dumps({"permissions": {"deny": ["Bash(rm -rf*)"]}}) + "\n",
         encoding="utf-8",
     )
     codex_path.parent.mkdir(parents=True, exist_ok=True)
     codex_path.write_text(
-        "# my header\n"
-        "# BEGIN lexicon-managed\n"
-        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
-        ' decision = "forbidden")\n'
-        "# END lexicon-managed\n"
-        f"{_CODEX_ALLOW_LINE}\n",
-        encoding="utf-8",
+        f"# my header\n{_CODEX_ALLOW_LINE}\n", encoding="utf-8",
     )
     paths = (claude_path, codex_path)
     for path in paths:
@@ -2071,19 +2073,6 @@ def test_setup_fix_deny_dry_run_writes_nothing(
     local = env["tmp"] / "deny-dry"
     init_vault(local, "deny-dry")
     claude_path, codex_path = _deny_paths(env["home"])
-    claude_path.parent.mkdir(parents=True, exist_ok=True)
-    claude_path.write_text(
-        json.dumps({"permissions": {"deny": list(_DENY_EXPECTED_CLAUDE)}}),
-        encoding="utf-8",
-    )
-    codex_path.parent.mkdir(parents=True, exist_ok=True)
-    codex_path.write_text(
-        "# BEGIN lexicon-managed\n"
-        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
-        ' decision = "forbidden")\n'
-        "# END lexicon-managed\n",
-        encoding="utf-8",
-    )
     before_home = _tree(env["home"])
     before_config = _tree(env["config"])
     before_cache = _tree(env["cache"])
@@ -2095,14 +2084,15 @@ def test_setup_fix_deny_dry_run_writes_nothing(
     assert code == 0
     assert result["dry_run"] is True
     assert _step(result, "deny_rules")["status"] == "changed"
-    assert "would remove" in _step(result, "deny_rules")["detail"]
-    assert "forbidden" in codex_path.read_text(encoding="utf-8")
+    assert "would" in _step(result, "deny_rules")["detail"]
+    assert not claude_path.exists()
+    assert not codex_path.exists()
     assert _tree(env["home"]) == before_home
     assert _tree(env["config"]) == before_config
     assert _tree(env["cache"]) == before_cache
 
 
-def test_setup_fix_deny_partial_claude_strips_legacy(
+def test_setup_fix_deny_partial_claude_merges_without_duplicates(
     setup_env, capsys, monkeypatch
 ):
     env = setup_env
@@ -2114,7 +2104,7 @@ def test_setup_fix_deny_partial_claude_strips_legacy(
     claude_path, _ = _deny_paths(env["home"])
     claude_path.parent.mkdir(parents=True, exist_ok=True)
     claude_path.write_text(
-        json.dumps({"permissions": {"deny": ["Bash(rm*)", *_DENY_EXPECTED_CLAUDE[:4]]}}),
+        json.dumps({"permissions": {"deny": _DENY_EXPECTED_CLAUDE[:4]}}),
         encoding="utf-8",
     )
     before = claude_path.read_bytes()
@@ -2127,7 +2117,10 @@ def test_setup_fix_deny_partial_claude_strips_legacy(
     assert _step(result, "deny_rules")["status"] == "changed"
     assert Path(f"{claude_path}.lexicon-bak").read_bytes() == before
     data = json.loads(claude_path.read_text(encoding="utf-8"))
-    assert data["permissions"]["deny"] == ["Bash(rm*)"]
+    assert data["permissions"]["deny"] == _DENY_EXPECTED_CLAUDE
+    assert len(set(data["permissions"]["deny"])) == len(
+        data["permissions"]["deny"]
+    )
 
 
 def test_setup_fix_deny_codex_updates_stale_managed_block(
@@ -2159,10 +2152,13 @@ def test_setup_fix_deny_codex_updates_stale_managed_block(
     assert code == 0
     assert _step(result, "deny_rules")["status"] == "changed"
     assert Path(f"{codex_path}.lexicon-bak").read_bytes() == before
+    vault = os.path.abspath(str(local))
     text = codex_path.read_text(encoding="utf-8")
     assert text.startswith("# before\n")
     assert text.endswith("# after\n")
-    assert "forbidden" not in text
+    _assert_codex_variants(text, str(fake_lexicon), vault)
+    for line in _expected_codex_lines(str(fake_lexicon), vault):
+        assert line in text
 
 
 def test_setup_fix_deny_equivalent_to_doctor_fix(
@@ -2171,23 +2167,10 @@ def test_setup_fix_deny_equivalent_to_doctor_fix(
     env = setup_env
     _install_basics(env)
     _use_fake_qmd_env(env, monkeypatch)
-    _fake_lexicon_bin(env)
+    fake_lexicon = _fake_lexicon_bin(env)
     local = env["tmp"] / "deny-equiv"
     init_vault(local, "deny-equiv")
     claude_path, codex_path = _deny_paths(env["home"])
-    claude_path.parent.mkdir(parents=True, exist_ok=True)
-    claude_path.write_text(
-        json.dumps({"permissions": {"deny": list(_DENY_EXPECTED_CLAUDE)}}),
-        encoding="utf-8",
-    )
-    codex_path.parent.mkdir(parents=True, exist_ok=True)
-    codex_path.write_text(
-        "# BEGIN lexicon-managed\n"
-        'prefix_rule(pattern = ["lexicon", "triage", "approve"],'
-        ' decision = "forbidden")\n'
-        "# END lexicon-managed\n",
-        encoding="utf-8",
-    )
 
     result, code = _run_setup_json(
         "--path", str(local), "--no-index", "--no-timer",
@@ -2203,9 +2186,13 @@ def test_setup_fix_deny_equivalent_to_doctor_fix(
     assert payload["fix"]["changed"] is False
     assert payload["fix"]["ok"] is True
     assert (claude_path.read_bytes(), codex_path.read_bytes()) == before
-    assert "forbidden" not in codex_path.read_text(encoding="utf-8")
+    vault = os.path.abspath(str(local))
+    _assert_codex_variants(
+        codex_path.read_text(encoding="utf-8"), str(fake_lexicon), vault
+    )
     data = json.loads(claude_path.read_text(encoding="utf-8"))
-    assert data["permissions"]["deny"] == []
+    for rule in _DENY_EXPECTED_CLAUDE:
+        assert rule in data["permissions"]["deny"]
 
 
 def test_setup_fix_deny_malformed_claude_preserved_and_fails(
@@ -2251,7 +2238,7 @@ def test_setup_fix_deny_malformed_claude_preserved_and_fails(
         assert not Path(f"{claude_path}.lexicon-bak").exists()
 
 
-def test_setup_fix_deny_paths_with_spaces_removes_legacy(
+def test_setup_fix_deny_paths_with_spaces_enforced(
     setup_env, capsys, monkeypatch
 ):
     env = setup_env
@@ -2268,19 +2255,6 @@ def test_setup_fix_deny_paths_with_spaces_removes_legacy(
     local = env["tmp"] / "vault with space"
     init_vault(local, "deny-space")
     claude_path, codex_path = _deny_paths(env["home"])
-    claude_path.parent.mkdir(parents=True, exist_ok=True)
-    claude_path.write_text(
-        json.dumps({"permissions": {"deny": list(_DENY_EXPECTED_CLAUDE)}}),
-        encoding="utf-8",
-    )
-    codex_path.parent.mkdir(parents=True, exist_ok=True)
-    codex_path.write_text(
-        "# BEGIN lexicon-managed\n"
-        f'prefix_rule(pattern = ["{os.path.abspath(str(spaced_lexicon))}", "triage", "approve"],'
-        ' decision = "forbidden")\n'
-        "# END lexicon-managed\n",
-        encoding="utf-8",
-    )
 
     result, code = _run_setup_json(
         "--path", str(local), "--no-index", "--no-timer",
@@ -2288,9 +2262,11 @@ def test_setup_fix_deny_paths_with_spaces_removes_legacy(
     )
     assert code == 0
     assert _step(result, "deny_rules")["status"] == "changed"
-    data = json.loads(claude_path.read_text(encoding="utf-8"))
-    assert data["permissions"]["deny"] == []
-    assert "forbidden" not in codex_path.read_text(encoding="utf-8")
+    vault = os.path.abspath(str(local))
+    abs_exe = os.path.abspath(str(spaced_lexicon))
+    text = codex_path.read_text(encoding="utf-8")
+    _assert_codex_variants(text, abs_exe, vault)
+    _assert_codex_enforced(codex_path, abs_exe, vault)
     # Repeat is byte-stable.
     before = (claude_path.read_bytes(), codex_path.read_bytes())
     second, code = _run_setup_json(
@@ -2354,17 +2330,24 @@ def test_setup_fix_deny_wrong_type_nested_claude_preserved_and_fails(
         assert claude_path.read_bytes() == bad
         assert not Path(f"{claude_path}.lexicon-bak").exists()
 
-    # Missing keys stay untouched: removal never creates rules.
-    for payload in ({}, {"permissions": {}}, {"model": "opus"}):
+    # Missing keys are still created normally.
+    for payload, check in (
+        ({}, lambda data: data["permissions"]["deny"]),
+        ({"permissions": {}}, lambda data: data["permissions"]["deny"]),
+        ({"model": "opus"}, lambda data: data["permissions"]["deny"]),
+    ):
         claude_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
         result, code = _run_setup_json(
             "--path", str(local), "--no-index", "--no-timer",
             "--fix-deny", capsys=capsys,
         )
         assert code == 0
-        assert _step(result, "deny_rules")["status"] == "ok"
+        assert _step(result, "deny_rules")["status"] == "changed"
         data = json.loads(claude_path.read_text(encoding="utf-8"))
-        assert data == payload
+        for rule in _DENY_EXPECTED_CLAUDE:
+            assert rule in check(data)
+        if "model" in payload:
+            assert data["model"] == "opus"
 
 
 def test_setup_fix_deny_broken_codex_markers_preserved_and_fails(

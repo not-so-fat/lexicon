@@ -60,9 +60,9 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": record.get("summary"),
         }
         successor = op.superseded_by or record.get("superseded_by")
-        stored_note = record.get("self_retire_note")
-        if isinstance(stored_note, str) and stored_note:
-            entry["self_retire_note"] = stored_note
+        stored_ineligible = record.get("self_retire_ineligible")
+        if isinstance(stored_ineligible, str) and stored_ineligible:
+            entry["self_retire_ineligible"] = stored_ineligible
         if record.get("change_type") == "note_retire":
             payload = record.get("payload") or {}
             targets = list(record.get("targets") or payload.get("targets") or [])
@@ -78,8 +78,8 @@ def _result_entry(op: EvaluatedOp) -> dict:
             "summary": op.summary,
         }
         successor = op.superseded_by
-        if op.self_retire_note:
-            entry["self_retire_note"] = op.self_retire_note
+        if op.self_retire_ineligible:
+            entry["self_retire_ineligible"] = op.self_retire_ineligible
         if op.change_type == "note_retire":
             entry["targets"] = list(op.targets)
             entry["target_count"] = len(op.targets)
@@ -119,12 +119,8 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
     }
     if op.submitted_by:
         record["submitted_by"] = op.submitted_by
-    if op.self_retire_note:
-        record["self_retire_note"] = op.self_retire_note
-    if op.base_content is not None:
-        # Content the proposal was reviewed against; approval rebases
-        # the decision onto current content relative to this base.
-        record["base_content"] = op.base_content
+    if op.self_retire_ineligible:
+        record["self_retire_ineligible"] = op.self_retire_ineligible
     if op.change_type == "note_retire":
         record["targets"] = list(op.targets)
         record["target_count"] = len(op.targets)

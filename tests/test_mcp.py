@@ -1221,9 +1221,19 @@ def test_mcp_actor_args_and_withdraw_tool_outcomes(mcp_env: dict, monkeypatch):
     )
     assert pending_record["submitted_by"] == "w1"
 
-    # Any actor withdraws any record; knowledge files never change.
-    withdrawn = TOOL_HANDLERS["lexicon_triage_withdraw"](
+    # Wrong-actor and terminal withdrawals refuse without touching files.
+    refused = TOOL_HANDLERS["lexicon_triage_withdraw"](
         vault, {"id": "op-syn-1", "actor": "w2"}
+    )
+    assert refused["ok"] is False and refused["reason"] == "not_withdrawable"
+    terminal = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "op-ev-1", "actor": "w1"}
+    )
+    assert terminal["ok"] is False and terminal["reason"] == "not_withdrawable"
+
+    # The owner of the record withdraws it; no attestation is involved.
+    withdrawn = TOOL_HANDLERS["lexicon_triage_withdraw"](
+        vault, {"id": "op-syn-1", "actor": "w1"}
     )
     assert withdrawn["ok"] is True and withdrawn["status"] == "cancelled"
     record = json.loads(
@@ -1231,13 +1241,6 @@ def test_mcp_actor_args_and_withdraw_tool_outcomes(mcp_env: dict, monkeypatch):
     )
     assert record["status"] == "cancelled"
     assert record["decision"]["action"] == "withdrawn"
-    assert record["decision"]["by"] == "w2"
-
-    # Terminal (already applied) records withdraw too.
-    terminal = TOOL_HANDLERS["lexicon_triage_withdraw"](
-        vault, {"id": "op-ev-1", "actor": "w1"}
-    )
-    assert terminal["ok"] is True and terminal["status"] == "cancelled"
 
     # A legacy invalid record with no submitted_by withdraws by any actor.
     _write(
