@@ -7,7 +7,8 @@ The tier IS the directory, so every check routes by path:
                 ``Source:`` link (provenance), no orphaned sub-bullets or
                 undated prose blocks.
   Synthesis/  — area files carry ``synthesized:`` and fit the synthesis cap;
-                decision files carry ``decide-by:``, ``status:`` and a dated
+                decision and stance files (``decisions/`` and ``stances/``
+                parents) carry ``decide-by:``, ``status:`` and a dated
                 ``## Acceptance test``; people/partner reads keep a light
                 contract.
   Synthesis/Direction/ — three sections only (Purpose / Principles /
@@ -866,7 +867,7 @@ def _route(rel: str) -> str:
             # Per-person / per-partner reads: synthesis-tier, refreshed at triage.
             # Light contract — no cap, no stamp; content shape is the session's call.
             return "light"
-        if len(parts) >= 2 and parts[-2] == "decisions":
+        if len(parts) >= 2 and parts[-2] in ("decisions", "stances"):
             return "decisions"
         if len(parts) == 3 and parts[2] == "history.md":
             return "history"

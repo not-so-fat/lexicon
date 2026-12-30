@@ -255,6 +255,46 @@ def test_decision_undated_acceptance_test_is_an_error(open_vault: Vault):
     assert len(found) == 1 and found[0]["level"] == "error"
 
 
+@pytest.mark.parametrize("parent", ["decisions", "stances"])
+def test_decision_schema_applies_to_decisions_and_stances(open_vault: Vault, parent: str):
+    rel = f"Synthesis/acme/{parent}/bet.md"
+    valid = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
+        "# Bet\n## Frame\n- x\n## Acceptance test\n- 2026-07-20 — buyer shares it\n"
+    )
+    assert lint_text(open_vault, rel, valid) == []
+
+    invalid = (
+        "---\narea: acme\nopened: 2026-07-01\nstatus: wat\n---\n"
+        "# Bet\n## Frame\n- x\n"
+    )
+    issues = lint_text(open_vault, rel, invalid)
+    for code in ("missing_decide_by", "invalid_status", "missing_acceptance_test"):
+        found = _by_code(issues, code)
+        assert len(found) == 1 and found[0]["level"] == "error", code
+    # Stance/decision pages must not fall through to the area schema.
+    assert _by_code(issues, "missing_synthesized") == []
+
+
+def test_stance_keeps_shared_link_validation(open_vault: Vault):
+    text = (
+        "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
+        "# Bet\n## Acceptance test\n- 2026-07-20 — see [[missing]]\n"
+    )
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/stances/bet.md", text), "unresolved_link"
+    )
+    assert len(found) == 1 and found[0]["level"] == "warning"
+
+
+def test_ordinary_unstamped_area_page_still_fails(open_vault: Vault):
+    found = _by_code(
+        lint_text(open_vault, "Synthesis/acme/other.md", "# Other\n\nNo stamp.\n"),
+        "missing_synthesized",
+    )
+    assert len(found) == 1 and found[0]["level"] == "error"
+
+
 def test_decision_clean_and_people_reads_are_light(open_vault: Vault):
     text = (
         "---\narea: acme\nopened: 2026-07-01\ndecide-by: 2026-08-15\nstatus: open\n---\n"
