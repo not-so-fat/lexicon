@@ -9,18 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `evidence_source_repair` triage operations cite existing uncited
-  Evidence bullets in place: each repair names the exact bullet line and
-  one source link resolving to a declared operation source, submission
-  shows the one-line diff as a pending proposal, and owner approval
-  appends only the missing `Source:` suffix (claim, date, order, and
-  bullet count preserved). Ambiguous, already-cited, or stale matches
-  are rejected without writing, and repairs never auto-apply (NOT-1744).
-  The reviewed canonical (symlink-free) Evidence path inside
-  `Evidence/<area>/` is bound to the pending record and rechecked at
-  approval, so a symlink resolving outside that area — or swapped in
-  after submission, even to identical bytes — writes nothing.
-
 - A new pending triage proposal supersedes older pending triage proposals
   for the same file, so exactly one proposal per file stays actionable;
   superseded records are retained with `superseded_by` and cannot be
@@ -120,6 +108,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Meeting, idea, and clipping captures without `--date` use the capture
   day in the vault timezone instead of the UTC day, and a title that
   starts with a date no longer repeats it in the filename (NOT-793).
+
+## [0.6.0] - 2026-12-30
+
+Triage applies every decision and keeps an audit trail without refusals.
+
+### Changed
+
+- Triage decisions (`approve`, `reject`, `retire`, `withdraw`, `supersede`)
+  apply for every actor. Authority, evidence, and version gates are removed;
+  `--owner-quote`, `--source`, and `--note` are optional audit metadata. Only
+  an unknown record ID is a decision error. Approvals rebase onto current
+  content and preserve intervening edits, and every decision commit can be
+  undone with `git revert` (NOT-1750).
+- Stance notes route to the decision lint schema (#73).
+
+### Added
+
+- `lexicon triage history` lists each applied decision: time, actor, action,
+  record ID, supplied quote, source, note, and the vault commit (NOT-1750).
+- `evidence_source_repair` triage operations cite existing uncited
+  Evidence bullets in place: each repair names the exact bullet line and
+  one source link resolving to a declared operation source, submission
+  shows the one-line diff as a pending proposal, and owner approval
+  appends only the missing `Source:` suffix (claim, date, order, and
+  bullet count preserved). Ambiguous, already-cited, or stale matches
+  are rejected without writing, and repairs never auto-apply (NOT-1744).
+  The reviewed canonical (symlink-free) Evidence path inside
+  `Evidence/<area>/` is bound to the pending record and rechecked at
+  approval, so a symlink resolving outside that area — or swapped in
+  after submission, even to identical bytes — writes nothing.
 
 ## [0.5.2] - 2026-12-29
 
