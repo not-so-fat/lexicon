@@ -182,8 +182,9 @@ class EvaluatedOp:
     keep_existing_record: bool = False
     superseded_by: str | None = None
     submitted_by: str | None = None
-    self_retire_ineligible: str | None = None
+    self_retire_note: str | None = None
     self_retire_applied: bool = False
+    base_content: str | None = None
     decision: dict | None = None
 
     @property
@@ -779,6 +780,7 @@ def _evaluate_one(
         return assessed
 
     current = state.current(target)
+    assessed.base_content = current
     if assessed.change_type == "idea_create" and current is not None:
         assessed.errors.append(_err("target_exists", f"target already exists: {target}"))
         assessed.status = "invalid"
@@ -917,8 +919,8 @@ def _evaluate_one(
                 }
             else:
                 assessed.status = "pending"
-                assessed.self_retire_ineligible = (
-                    f"self_retire_ineligible: {failure[0]}: {failure[1]}"
+                assessed.self_retire_note = (
+                    f"self_retire_deferred: {failure[0]}: {failure[1]}"
                 )
         else:
             assessed.status = "pending"

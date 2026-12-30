@@ -66,6 +66,15 @@ def _build(root: Path) -> None:
     _write(root, EVIDENCE_PATH, EVIDENCE_LOG)
     _write(root, SYNTHESIS_PATH, SYNTHESIS_ACME)
     _write(root, IDEA_PATH, IDEA_BODY)
+    # new_evidence defaults to auto_approve; require approval so the
+    # proposals below are pending decisions for the CLI to take.
+    marker = root / ".lexicon.toml"
+    marker.write_text(
+        marker.read_text(encoding="utf-8").replace(
+            'new_evidence = "auto_approve"', 'new_evidence = "require_approval"'
+        ),
+        encoding="utf-8",
+    )
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
@@ -378,9 +387,25 @@ def test_approve_rebases_onto_current_content_preserving_intervening_edits(
 def test_approve_edit_rebases_preserving_intervening_edits(open_vault: Vault, capsys):
     root = open_vault.root
     _build(root)
-    _submit(root, _synthesis_op(Vault(root), "op-syn"))
+    base_text = (
+        "---\narea: acme\nsynthesized: 2026-11-20\n---\n"
+        "# Acme\n\nFirst paragraph, unchanged by the proposal.\n\n"
+        "Second paragraph, rewritten by the proposal.\n"
+    )
+    proposed_text = base_text.replace(
+        "Second paragraph, rewritten by the proposal.",
+        "Second paragraph, as rewritten by the proposal.",
+    )
+    (root / SYNTHESIS_PATH).write_text(base_text, encoding="utf-8")
+    vault = Vault(root)
+    op = _synthesis_op(vault, "op-syn")
+    op["content"] = proposed_text
+    _submit(root, op)
     # Intervening edit in a region the proposal does not touch.
-    current = SYNTHESIS_ACME + "\nIntervening paragraph kept on rebase.\n"
+    current = base_text.replace(
+        "First paragraph, unchanged by the proposal.",
+        "First paragraph, edited meanwhile.",
+    )
     (root / SYNTHESIS_PATH).write_text(current, encoding="utf-8")
 
     code, payload, text = _cli(
@@ -389,8 +414,8 @@ def test_approve_edit_rebases_preserving_intervening_edits(open_vault: Vault, ca
     assert code == 0, text
     assert payload["status"] == "applied"
     merged = (root / SYNTHESIS_PATH).read_text(encoding="utf-8")
-    assert "New read after the pilot decision" in merged
-    assert "Intervening paragraph kept on rebase." in merged
+    assert "as rewritten by the proposal" in merged
+    assert "edited meanwhile" in merged
 
 
 def test_history_shows_one_audit_entry_per_decision_with_commit(
@@ -426,7 +451,7 @@ def test_history_shows_one_audit_entry_per_decision_with_commit(
         for line in log.splitlines() if "\x00" in line
     }
     assert commit in subjects
-    assert subjects[commit].startswith("approve op-ev")
+    assert subjects[commit].removeprefix("lexicon: ").startswith("approve op-ev")
     # The recap audit view carries the same supplied metadata.
     recap_files = sorted((root / "Metadata/recap/acme").glob("*.md"))
     assert recap_files
@@ -461,7 +486,7 @@ def test_retire_then_git_revert_restores_the_note(open_vault: Vault, capsys):
     commit = next(
         line.split("\x00", 1)[0]
         for line in log.splitlines()
-        if "\x00approve op-retire" in line
+        if "\x00lexicon: approve op-retire" in line
     )
     _git(root, "revert", "--no-edit", commit)
     assert (root / IDEA_PATH).read_text(encoding="utf-8") == IDEA_BODY
