@@ -27,7 +27,6 @@ from lexicon.triage.approval import (
 from lexicon.triage.dedupe import dedupe_pending
 from lexicon.triage.plan import parse_plan
 from lexicon.triage.queue import build_queue
-from lexicon.triage.records import read_record
 from lexicon.triage.submit import submit_plan
 from lexicon.vault import resolve_root
 
