@@ -142,6 +142,95 @@ def retire_canonical_targets(record: dict) -> list[str]:
 #: append to it, in place.
 EVIDENCE_SOURCE_REPAIR = "evidence_source_repair"
 
+
+def repair_canonical_targets(record: dict) -> list[str]:
+    """Canonical Evidence path bound to a repair at submission.
+
+    Submission stores the resolved (symlink-free) location of the
+    reviewed Evidence file beside the submitted spelling, exactly as
+    retirement does. Approval must find that same canonical path again
+    inside the intended ``Evidence/<area>/``: an Evidence path that is
+    (or later becomes) a symlink to a file outside that area, or to any
+    other file with identical bytes, must never be written through.
+    Records written before the binding existed carry no stored
+    canonical path; those fall back to the submitted normalized
+    spelling, which fails closed for any symlinked target instead of
+    guessing its reviewed location.
+    """
+    payload = record.get("payload") or {}
+    raw = record.get("canonical_targets")
+    if not isinstance(raw, list):
+        raw = payload.get("canonical_targets")
+    if isinstance(raw, list) and raw:
+        entry = raw[0]
+        if isinstance(entry, dict):
+            entry = entry.get("path")
+        if isinstance(entry, str) and entry.strip():
+            return [Vault.normalize_rel(entry)]
+    target = record.get("target")
+    if isinstance(target, str) and target.strip():
+        return [Vault.normalize_rel(target)]
+    return []
+
+
+def repair_area(record: dict) -> str | None:
+    """The intended Evidence area of a repair record, or ``None``.
+
+    The record's own ``area`` wins; otherwise the area is the second
+    component of its submitted ``Evidence/<area>/…`` target.
+    """
+    area = record.get("area")
+    if isinstance(area, str) and area.strip():
+        return area.strip()
+    target = record.get("target")
+    if isinstance(target, str):
+        parts = Vault.normalize_rel(target).split("/")
+        if len(parts) >= 3 and parts[0] == "Evidence" and parts[1] not in ("", ".", ".."):
+            return parts[1]
+    return None
+
+
+def check_repair_canonical(
+    vault: Vault, rel: str, expected: str, area: str | None = None
+) -> str:
+    """Return ``rel``'s canonical path, refusing an unreviewed target.
+
+    Raises ``stale`` when the file at ``rel`` now resolves somewhere
+    other than the canonical path bound at submission, and
+    ``bad_target`` when the bound (or current) canonical path is
+    outside ``Evidence/<area>/`` — writing through the submitted
+    spelling would then modify a file the owner never reviewed, even
+    when its bytes (and therefore the expected revision) are identical.
+    Escaping symlinks surface as ``path_outside_vault``.
+    """
+    try:
+        canonical = vault.canonical_rel(rel)
+    except LexiconError as exc:
+        raise LexiconError(exc.code, f"{rel}: {exc.message}") from exc
+    expected_norm = (
+        Vault.normalize_rel(expected)
+        if isinstance(expected, str) and expected.strip()
+        else ""
+    )
+    if expected_norm and canonical != expected_norm:
+        raise LexiconError(
+            "stale",
+            f"{rel}: canonical path changed from {expected_norm} to {canonical}",
+        )
+    if area:
+        prefix = f"Evidence/{area.strip('/')}/"
+        if expected_norm and not expected_norm.startswith(prefix):
+            raise LexiconError(
+                "bad_target",
+                f"{rel}: canonical path {expected_norm} is outside {prefix[:-1]}",
+            )
+        if not canonical.startswith(prefix):
+            raise LexiconError(
+                "bad_target",
+                f"{rel}: canonical path {canonical} is outside {prefix[:-1]}",
+            )
+    return canonical
+
 _WIKILINK_ONLY_RE = re.compile(r"^\[\[([^\]\n]+)\]\]$")
 _MD_LINK_ONLY_RE = re.compile(r"^\[[^\]\n]*\]\(([^)\n]+)\)$")
 _REPAIRED_SUFFIX_RE = re.compile(r"^(?P<base>.*?)\s*[—-]\s*Source:\s*(?P<link>.+)$")
@@ -737,5 +826,19 @@ def apply_record(
         _check_member_canonical(vault, str(target), bound[0])
         return _apply_retired(vault, session, target, current, bound)
     proposed = compute_proposal(str(change_type), dict(payload), current, str(target))
-    session.write_text(target, proposed)
+    if is_evidence_repair(change_type):
+        # Defense in depth behind approval revalidation: recheck the
+        # canonical Evidence path bound at submission and write through
+        # that canonical path, never through a submitted spelling that
+        # may since have been swapped for a symlink.
+        bound = repair_canonical_targets(record)
+        canonical = check_repair_canonical(
+            vault,
+            str(target),
+            bound[0] if bound else "",
+            repair_area(record),
+        )
+        session.write_text(canonical, proposed)
+    else:
+        session.write_text(target, proposed)
     return {"applied_paths": [target], "result_revision": vault.revision(target)}

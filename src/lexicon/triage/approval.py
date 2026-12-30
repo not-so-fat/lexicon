@@ -28,10 +28,13 @@ from lexicon.triage import policy as policy_mod
 from lexicon.triage import source_evidence as source_evidence_mod
 from lexicon.triage.apply import (
     apply_record,
+    check_repair_canonical,
     compute_proposal,
     is_evidence_repair,
     is_retirement,
     normalize_repairs,
+    repair_area,
+    repair_canonical_targets,
     retire_blocked_reason,
     retire_canonical_targets,
     retire_targets,
@@ -387,6 +390,22 @@ def _revalidate(vault: Vault, record: dict, by_id: dict[str, dict]) -> list[dict
                         }
                     )
                     revision_ok = False
+        if is_evidence_repair(change_type):
+            # A repair binds its canonical Evidence path exactly like a
+            # retirement binds its members: identical bytes behind a
+            # swapped symlink must never authorize writing the unlisted
+            # file, and the bound path must stay inside Evidence/<area>/.
+            bound = repair_canonical_targets(record)
+            try:
+                check_repair_canonical(
+                    vault,
+                    str(target),
+                    bound[0] if bound else "",
+                    repair_area(record),
+                )
+            except LexiconError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+                revision_ok = False
         try:
             current = path.read_text(encoding="utf-8") if path.is_file() else None
         except OSError:

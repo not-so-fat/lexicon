@@ -134,6 +134,8 @@ IDs awaiting the owner, and the suggested next kick.
   bullet, submit `evidence_source_repair` (exact `match` line plus one
   `source_link` resolving to a declared source); it always waits for
   owner approval and adds only the missing `Source:` suffix in place.
+  Its target must resolve (symlink-free) inside `Evidence/<area>/`,
+  bound at submission and rechecked at approval.
   Approval revalidates the proposed
   revision before writing; a stale proposal returns to the agent for
   revision and fresh approval.

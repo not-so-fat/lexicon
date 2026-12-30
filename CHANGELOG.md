@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   appends only the missing `Source:` suffix (claim, date, order, and
   bullet count preserved). Ambiguous, already-cited, or stale matches
   are rejected without writing, and repairs never auto-apply (NOT-1744).
+  The reviewed canonical (symlink-free) Evidence path inside
+  `Evidence/<area>/` is bound to the pending record and rechecked at
+  approval, so a symlink resolving outside that area — or swapped in
+  after submission, even to identical bytes — writes nothing.
 
 - A new pending triage proposal supersedes older pending triage proposals
   for the same file, so exactly one proposal per file stays actionable;

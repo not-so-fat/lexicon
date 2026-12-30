@@ -21,6 +21,7 @@ from lexicon.errors import LexiconError
 from lexicon.triage import policy as policy_mod
 from lexicon.triage.apply import (
     EVIDENCE_SOURCE_REPAIR,
+    check_repair_canonical,
     compute_proposal,
     is_evidence_repair,
     is_retirement,
@@ -463,10 +464,25 @@ def _check_type_fields(vault: Vault, op: dict, area: str, assessed: EvaluatedOp)
         assessed.status = "invalid"
         return True
     assessed.target = rel
-    try:
-        assessed.canonical_targets = [vault.canonical_rel(rel)]
-    except LexiconError:
-        assessed.canonical_targets = [rel]
+    if change_type == EVIDENCE_SOURCE_REPAIR:
+        # Bind the reviewed canonical (symlink-free) Evidence location:
+        # the lexical Evidence/<area>/ check above is not enough, since
+        # an in-vault symlink at that path can resolve to a file outside
+        # the area. Approval rechecks this binding under the write lock,
+        # so a post-review symlink swap (even to identical bytes)
+        # repairs nothing.
+        try:
+            canonical = check_repair_canonical(vault, rel, "", area)
+        except LexiconError as exc:
+            assessed.errors.append(_err(exc.code, exc.message))
+            assessed.status = "invalid"
+            return True
+        assessed.canonical_targets = [canonical]
+    else:
+        try:
+            assessed.canonical_targets = [vault.canonical_rel(rel)]
+        except LexiconError:
+            assessed.canonical_targets = [rel]
     expected = op.get("expected_revision", _MISSING)
     if expected is _MISSING:
         assessed.errors.append(_err("missing_field", "expected_revision is required"))

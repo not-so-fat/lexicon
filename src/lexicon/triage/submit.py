@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from lexicon.capture.formats import resolve_actor
-from lexicon.triage.apply import apply_record, is_retired_payload
+from lexicon.triage.apply import EVIDENCE_SOURCE_REPAIR, apply_record, is_retired_payload
 from lexicon.triage.dedupe import (
     canonical_target,
     is_pending_triage,
@@ -130,6 +130,14 @@ def _new_record(plan: dict, op: EvaluatedOp, stamped: str) -> dict | None:
         # an identical-content note) retires nothing.
         record["canonical_targets"] = list(op.canonical_targets) or list(op.targets)
     elif op.change_type == "idea_status" and is_retired_payload(op.payload):
+        record["canonical_targets"] = list(op.canonical_targets) or (
+            [op.target] if op.target else []
+        )
+    elif op.change_type == EVIDENCE_SOURCE_REPAIR:
+        # Canonical Evidence path bound at submission; approval
+        # rechecks it under the write lock so a post-review symlink
+        # swap (even to an identical-content file outside the area)
+        # repairs nothing.
         record["canonical_targets"] = list(op.canonical_targets) or (
             [op.target] if op.target else []
         )

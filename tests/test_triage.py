@@ -4083,3 +4083,126 @@ def test_evidence_source_repair_fixture_167_to_30(open_vault: Vault):
     result, code = approve(Vault(root), "op-repair-batch", "owner", now=NOW)
     assert code == 0
     assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == after_text
+
+
+@pytest.mark.parametrize(
+    "outside_rel",
+    ["Archive/outside.md", "Evidence/other/log.md", "Sources/Reference/outside.md"],
+    ids=["outside_evidence", "other_area", "sources"],
+)
+def test_evidence_source_repair_symlink_outside_evidence_area_rejected(
+    open_vault: Vault, outside_rel: str
+):
+    """An Evidence path that is a symlink to a file outside Evidence/<area>/
+    is not a reviewed Evidence file: submission is invalid and the outside
+    file is never written, even though the lexical path and the revision
+    (read through the symlink) look right."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, outside_rel, REPAIR_LOG)
+    outside_before = (root / outside_rel).read_bytes()
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / outside_rel)
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert [entry["id"] for entry in result["invalid"]] == ["op-repair-1"]
+    assert "bad_target" in _error_codes(_record(root, "op-repair-1"))
+    assert (root / outside_rel).read_bytes() == outside_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+
+
+def test_evidence_source_repair_symlink_swap_identical_content_stale_at_approval(
+    open_vault: Vault,
+):
+    """The pending record binds the reviewed canonical Evidence path.
+    Swapping the Evidence path for a symlink to an unlisted file with
+    byte-identical content (so the expected revision still matches)
+    makes approval stale and leaves the unlisted file untouched."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    _write(root, "Archive/unlisted.md", REPAIR_LOG)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    record = _record(root, "op-repair-1")
+    assert record["canonical_targets"] == [EVIDENCE_PATH]
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 1 and result["ok"] is False
+    assert result["status"] == "stale"
+    assert "stale" in _error_codes(_record(root, "op-repair-1")) or any(
+        e["code"] == "stale" for e in result.get("errors", [])
+    )
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+    assert _record(root, "op-repair-1")["status"] == "stale"
+
+
+def test_evidence_source_repair_legacy_record_without_canonical_fails_closed(
+    open_vault: Vault,
+):
+    """A repair record written before canonical binding existed falls back
+    to the submitted spelling, so a symlinked target fails closed at
+    approval instead of guessing its reviewed location."""
+    root = open_vault.root
+    _build_vault(root)
+    _write(root, EVIDENCE_PATH, REPAIR_LOG)
+    _write(root, "Archive/unlisted.md", REPAIR_LOG)
+    unlisted_before = (root / "Archive/unlisted.md").read_bytes()
+    vault = Vault(root)
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+
+    record_path = root / record_rel("op-repair-1")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("canonical_targets", None)
+    record_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / "Archive/unlisted.md")
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 1 and result["status"] == "stale"
+    assert (root / "Archive/unlisted.md").read_bytes() == unlisted_before
+    assert (root / EVIDENCE_PATH).is_symlink()
+
+
+def test_evidence_source_repair_stable_alias_inside_evidence_area_approves(
+    open_vault: Vault,
+):
+    """A symlink alias whose canonical target stays inside the same
+    Evidence/<area>/ is the reviewed file: the canonical path is bound
+    at submission and approval repairs that real file in place."""
+    root = open_vault.root
+    _build_vault(root)
+    real_rel = "Evidence/acme/real-log.md"
+    _write(root, real_rel, REPAIR_LOG)
+    (root / EVIDENCE_PATH).unlink()
+    (root / EVIDENCE_PATH).symlink_to(root / real_rel)
+    vault = Vault(root)
+
+    result, code = submit_plan(vault, _plan(vault, [_repair_op(vault)]), now=NOW)
+    assert code == 0
+    assert [entry["id"] for entry in result["pending"]] == ["op-repair-1"]
+    assert _record(root, "op-repair-1")["canonical_targets"] == [real_rel]
+
+    result, code = approve(Vault(root), "op-repair-1", "owner", now=NOW)
+
+    assert code == 0 and result["ok"] is True
+    assert result["applied_paths"] == [EVIDENCE_PATH]
+    expected = REPAIR_LOG.replace(UNCITED_LINE + "\n", REPAIRED_LINE + "\n")
+    assert (root / real_rel).read_text(encoding="utf-8") == expected
+    assert (root / EVIDENCE_PATH).is_symlink()
+    assert (root / EVIDENCE_PATH).read_text(encoding="utf-8") == expected
