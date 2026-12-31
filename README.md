@@ -23,7 +23,7 @@ The key insight comes from [Zettelkasten](https://zettelkasten.de/overview/), a 
 - Manage knowledge as statements. A statement is one claim or observation we can understand and check on its own.
 - Organize statements into different areas. An area is a named domain of knowledge, such as a project or a recurring subject.
 
-Memory = Knowledge (facts about the world) + Operational insights (how to work, records, state, rules). Across agents, share knowledge in Lexicon and how-to-work in Agent Deck playbooks. Everything else stays per-agent. Lexicon is the local Markdown knowledge base. Agent state, operating rules, and work tracking live outside it.
+See [Architecture](ARCHITECTURE.md) for the scope of Lexicon and [Memory model](docs/MEMORY_MODEL.md) for the vault layout.
 
 ## Solution Idea
 
@@ -39,23 +39,6 @@ Memory = Knowledge (facts about the world) + Operational insights (how to work, 
    - Directions
    - Objectives
 
-## Key structure
-
-| Layer | Path | Purpose |
-| --- | --- | --- |
-| Sources | `Sources/Chats/`, `Sources/Ideas/`, `Sources/Meetings/`, `Sources/Transcripts/`, `Sources/Clippings/` | Keep raw agent chats, ideas to review, meeting notes, transcripts, and web clippings. |
-| Evidence | `Evidence/<area>/` | Append dated statements with links to their sources. Record corrections as new statements. |
-| Synthesis | `Synthesis/<area>.md`, `Synthesis/Direction/<area>.md`, `Synthesis/Objectives.md`, `Synthesis/Objectives.evidence.md`, and supporting notes | Maintain current understanding, directions, and objectives with links to evidence. |
-| Metadata | `Metadata/pending/<id>.json` | Track triage approval items and outcomes in private Git. |
-| Metadata | `Metadata/recap/<area>/YYYY-MM.md` | Track monthly triage recaps by area in private Git. |
-| Metadata | `Metadata/review/YYYY-Www.md` | Track periodic objectives reviews by ISO week in private Git. |
-
-Direction and Objectives are Synthesis notes. The owner reviews them, and edits default to `require_approval`. Metadata supports triage and sits outside the knowledge tiers. The three Metadata paths above are Git-tracked. Per-machine diagnostics and the QMD index live in the local user cache outside the vault.
-
-## Sync
-
-Lexicon syncs the vault through private Git on a timer, even when Obsidian is closed. Captures and other engine writes sync immediately. Manual edits can take up to one timer interval to sync. If you use Obsidian, turn off the Git plugin's automatic commit, push, and pull, or remove it. Leave Obsidian Sync and other folder sync services disabled for this vault.
-
 ## Install
 
 ```bash
@@ -64,9 +47,16 @@ curl -fsSL https://raw.githubusercontent.com/not-so-fat/lexicon/main/install.sh 
 
 See [Setup](docs/SETUP.md) for requirements, new vaults, and upgrades.
 
-## Commands
+## First use
 
-The engine CLI covers the whole loop: `lexicon setup`, `lexicon doctor`, `lexicon init`, `lexicon capture`, `lexicon search`, `lexicon read`, `lexicon triage`, `lexicon lint`, `lexicon sync`, `lexicon index`, `lexicon info`, `lexicon mcp`, `lexicon fetch`, `lexicon fireflies`, `lexicon hidock`, and `lexicon guide`. Start hand-written notes from a packaged template with `lexicon template <kind>` (`lexicon template --list` lists the seven kinds); follow a packaged workflow with `lexicon guide <name>` (`process_meeting`, `triage_area`, `weekly_review`); templates and guides are served by the engine and never copied into the vault.
+From inside your vault, list the available note templates and search for a topic:
+
+```bash
+lexicon template --list
+lexicon search "project decisions"
+```
+
+See [Capture](docs/CAPTURE.md) to add material and [Setup](docs/SETUP.md) to review proposed changes.
 
 ## More details
 

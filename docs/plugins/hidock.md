@@ -1,5 +1,7 @@
 # Lexicon HiDock plugin (optional)
 
+See [Architecture](../../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Converts hinotes_organizer Markdown output into transcript capture records
 and feeds them to the engine. The base engine installs and runs without
 this plugin; no separate install step is needed — the plugin ships inside

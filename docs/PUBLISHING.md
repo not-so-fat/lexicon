@@ -1,5 +1,7 @@
 # Publishing lexicon-kb
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 This page covers cutting a release of the Lexicon engine. The install flow
 (`lexicon setup`, `install.sh`) is documented in [Setup](SETUP.md); this page
 is only about publishing new versions.

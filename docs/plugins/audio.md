@@ -1,5 +1,7 @@
 # Lexicon audio transcription plugin (optional)
 
+See [Architecture](../../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Transcribes a phone video or exported audio recording into
 `Sources/Transcripts/Manual/` through the `audio-transcribe` processor.
 Works on a Mac or a headless box with one command:

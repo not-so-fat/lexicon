@@ -1,5 +1,7 @@
 # Capture reference
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 `lexicon capture` and the `lexicon_capture` MCP tool store source notes
 without writing vault files directly. Chats and transcripts keep their
 export contracts; meetings, ideas, and clippings take plain text or
