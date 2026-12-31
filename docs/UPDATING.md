@@ -1,5 +1,7 @@
 # Updating
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Updating Lexicon means updating the engine package; your vault content stays yours and is never rewritten by an update.
 
 The engine and the vault evolve separately. You collect into `Sources/`, agents curate `Evidence/` and propose `Synthesis/`, and you approve synthesis changes — an engine update changes the software that runs those stages, not the notes themselves. This page covers upgrading the package, how the engine checks vault compatibility, and refreshing the derived search index afterwards. Vault migration guides are out of scope: there is no vault conversion step.

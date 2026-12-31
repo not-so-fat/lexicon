@@ -1,5 +1,7 @@
 # Lexicon redesign spec
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Lexicon gives agents a shared, searchable record of what the owner knows, backed by plain Markdown.
 
 ## User flow
@@ -11,7 +13,7 @@ Lexicon gives agents a shared, searchable record of what the owner knows, backed
 ## Requirements
 
 - Run locally on any supported machine, including a headless Linux VPS such as Ubuntu. Capture, search, and triage require only the CLI or MCP server. A desktop app is optional.
-- Distribute the engine separately from personal vault content and integration settings. Acceptance [operator] — on a headless Linux VPS, use a separate checkout of the private vault to run capture, indexing, search, and triage and verify equivalent CLI and MCP results.
+- Acceptance [operator] — on a headless Linux VPS, use a separate checkout of the private vault to run capture, indexing, search, and triage and verify equivalent CLI and MCP results.
 
 ## Existing workflow
 
@@ -21,9 +23,9 @@ The personal vault already used area-specific Ideas and Evidence, area summaries
 
 ## Vault and engine
 
-Private Git is the canonical store for each vault. The public engine repository ships the software and generic docs. The vault can live anywhere, typically in the owner's home directory. Each vault root has a `.lexicon.toml` marker with `vault_id` and `schema_version`. Resolve the root from explicit `--root` or the server's explicit root, then `LEXICON_ROOT`, then the nearest marker walking up from the working directory. A selected root with a missing or invalid marker, or an unsupported schema version, yields an error. Use one vault per MCP server process.
+The vault can live anywhere, typically in the owner's home directory. Each vault root has a `.lexicon.toml` marker with `vault_id` and `schema_version`. Resolve the root from explicit `--root` or the server's explicit root, then `LEXICON_ROOT`, then the nearest marker walking up from the working directory, then the configured default root. A selected root with a missing or invalid marker, or an unsupported schema version, yields an error. Use one vault per MCP server process.
 
-The `lexicon` engine owns path resolution, validation, reads, writes, and tier rules. CLI and thin local stdio MCP wrappers call the same operations. Cursor and Claude Code rules or skills can be optional adapters that explain how to invoke the engine. Any authorized agent can drive the same operations without either harness.
+Cursor and Claude Code rules or skills can be optional adapters that explain how to invoke the engine. Any authorized agent can drive the same operations without either harness.
 
 | CLI | MCP tool | Contract |
 | --- | --- | --- |
@@ -79,7 +81,7 @@ Sources and Evidence are append-only, which makes conflicts less likely. If the 
 
 Use [QMD](https://github.com/tobi/qmd) as a local Markdown search backend. Configure independent collections per vault for `Synthesis/**/*.md`, `Evidence/**/*.md`, and `Sources/**/*.md`, including chats and optional reference Markdown under Sources. Exclude scaffolding, scratch, logs, metadata, archives, operational files, and binary attachments. Use `qmd search` for BM25 keyword retrieval by default. Hybrid search and embeddings are opt-in and remain untested.
 
-Lexicon owns tier preference. Query collections separately so transcript volume cannot crowd curated results out of the candidate set. Default scope returns relevant Synthesis first, then Evidence, with Sources used when curated matches are insufficient or the caller follows provenance. Explicit source scope supports exact wording and historical lookup. Use QMD scores within a tier. For current-state questions, check dates and supersession before answering. Flag conflicting evidence newer than synthesis, and label claims seen only in Sources as uncurated. Read the original file for a citation or quote.
+Query collections separately so transcript volume cannot crowd curated results out of the candidate set. Default scope returns relevant Synthesis first, then Evidence, with Sources used when curated matches are insufficient or the caller follows provenance. Explicit source scope supports exact wording and historical lookup. Use QMD scores within a tier. For current-state questions, check dates and supersession before answering. Flag conflicting evidence newer than synthesis, and label claims seen only in Sources as uncurated. Read the original file for a citation or quote.
 
 Store QMD configuration and derived index state per machine under `${XDG_CACHE_HOME:-~/.cache}/lexicon/<vault_id>/qmd/` (expand `~` to the user's home). This directory stays outside the vault and out of Git and Obsidian Sync. Rebuild it with `lexicon index`. Refresh the index after engine writes. Run `lexicon index` after external edits or Git pulls. Report freshness and refresh errors so agents can identify stale results.
 
@@ -97,7 +99,7 @@ The first chat sources are Claude Code, Codex, and Cursor. Locate the requested 
 
 The adapter normalizes ordered speaker and message text, applies caller-side redaction, and supplies origin, stable ID, available dates, and an optional area hint. The engine derives the path under `Sources/Chats/<origin>/` from the stable ID. Deduplicate by origin, stable ID, and a hash of the normalized redacted turns, excluding capture time and export metadata. The same content returns the existing path. Changed turns create a linked revision eligible for triage. Filenames and chat titles are display metadata.
 
-An ingestion plugin fetches or converts material and emits a capture record with kind, origin, stable external ID, timestamp when available, and Markdown body. The plugin owns credentials, vendor formats, and any device access. The engine owns destination paths, validation, deduplication, and indexing. Fireflies is an optional vendor transcript importer. HiDock can export on a device-connected host and pass the result to the VPS. Both feed `Sources/Transcripts/` through capture (`fireflies` → `Fireflies/<account>/` via the record `account`, default `personal`; `hidock` → `HiDock/`; `manual` → `Manual/`; any other origin keeps its name). Pass `lexicon capture --account <slug>` to file a transcript under `<Folder>/<account>/`. Fireflies transcripts use one canonical name per account and Fireflies ID, `YYYY-MM-DD_<Title>_<FirefliesID>.md`, and dedupe by that ID; `lexicon fireflies migrate` repairs historical names. Manual capture works without plugins.
+An ingestion plugin fetches or converts material and emits a capture record with kind, origin, stable external ID, timestamp when available, and Markdown body. Fireflies is an optional vendor transcript importer. HiDock can export on a device-connected host and pass the result to the VPS. Both feed `Sources/Transcripts/` through capture (`fireflies` → `Fireflies/<account>/` via the record `account`, default `personal`; `hidock` → `HiDock/`; `manual` → `Manual/`; any other origin keeps its name). Pass `lexicon capture --account <slug>` to file a transcript under `<Folder>/<account>/`. Fireflies transcripts use one canonical name per account and Fireflies ID, `YYYY-MM-DD_<Title>_<FirefliesID>.md`, and dedupe by that ID; `lexicon fireflies migrate` repairs historical names. Manual capture works without plugins.
 
 Meetings, ideas, and clippings capture as plain text through `lexicon capture --kind meeting|idea|clipping --title <t> --area <a>` (or `lexicon_capture` with `kind`/`input`/`title`/`area`): `--area` must be registered in `Metadata/area_registry.md`, `--origin` is optional, and the matching packaged template is filled into `Sources/Meetings/<area>/`, `Sources/Ideas/<area>/`, or `Sources/Clippings/`, deduplicated by content hash under the vault write lock with the usual commit and sync.
 
@@ -162,10 +164,3 @@ the same quote or source again changes nothing about applicability.
 The objectives review is a triage variant. At each review, read `Synthesis/Objectives.md`, relevant directions, and new evidence. Summarize progress and propose revisions or retirements for the owner to review under the objectives approval policy. Apply approved changes to the Synthesis note and record the outcome in the weekly log.
 
 Exclude Metadata from QMD. Per-machine diagnostics live outside the vault in the local user cache and stay out of Git.
-
-## Negative space
-
-- **Operational memory and planning.** Agent Deck playbooks hold shared how-to-work. Agent-local records, state, and rules stay per-agent. The owner reviews Direction and Objectives as Synthesis notes alongside the evidence that informs them. Task execution and tracking belong in the owner's workflow.
-- **Competing copies of authoritative material.** Repository design lives in its repo, actual system behavior is verified in code, team canon belongs in DocMost when published, and committed work belongs in the task tracker. Personal synthesis can link to those authorities.
-- **Harness- or vendor-controlled runtime.** Optional wrappers and importers can be added once an export or capture contract is available. The base setup needs only the engine, vault, and search dependency.
-- **Automatic promotion of raw input.** Unreviewed chats can contain speculation or obsolete instructions. Keep them available as Sources and promote claims through triage with provenance.

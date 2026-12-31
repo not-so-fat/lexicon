@@ -1,5 +1,7 @@
 # Objectives
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Objectives record what you are trying to make true, by when — intent with a finish line, kept apart from what is already true.
 
 The [memory model](MEMORY_MODEL.md) covers the descriptive tiers: you collect into `Sources/`, agents distill `Evidence/` and propose `Synthesis/`, and you approve. Objectives and Direction sit at the top of that stack as the reviewed pair: the objectives review re-reads them against new evidence, proposes revisions, and you approve each change. This page covers the review ritual, the objective schema, the Direction file sections, and the membership test that sorts durable intent into its home.

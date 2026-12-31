@@ -1,6 +1,8 @@
 # Adapters (optional)
 
-Short harness-side pointers into the engine. Each adapter says when to call which `lexicon` command or MCP tool; the tier rules live in the engine and in `docs/MEMORY_MODEL.md`, not here.
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
+Short harness-side pointers into the engine. Each adapter says when to call which `lexicon` command or MCP tool.
 
 Adapters are optional. Any authorized agent can drive the same operations through the CLI or the MCP server without installing anything from this directory.
 

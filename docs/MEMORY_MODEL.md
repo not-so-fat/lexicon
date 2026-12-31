@@ -1,5 +1,7 @@
 # Memory model
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Lexicon organizes knowledge by how it is consumed: raw sources at the bottom, dated evidence above them, and current understanding on top.
 
 You collect everything into `Sources/` without judging it. Agents curate by appending dated statements to `Evidence/` and proposing `Synthesis/` rewrites through triage. You curate by approving those proposals, so the top of the stack only moves with your consent. The directory is the tier: every rule below follows from the path, and the engine enforces the contracts at write time and through `lexicon lint`.

@@ -1,8 +1,10 @@
 # Setup
 
+See [Architecture](../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Lexicon turns scattered notes, chats, meetings, and clippings into a searchable knowledge base that you and your agents curate together.
 
-The flow has three stages. First you **collect**: dump everything raw into `Sources/`, including agent chats, meeting notes, and web clippings. Then **AI curation** distills sources into dated `Evidence/` statements and proposes `Synthesis/` updates through triage. Finally **owner curation**: you review and approve the proposed synthesis changes, so the curated record only changes when you say so.
+The flow has three stages. First you **collect**: dump everything raw into `Sources/`, including agent chats, meeting notes, and web clippings. Then **AI curation** distills sources into dated `Evidence/` statements and proposes `Synthesis/` updates through triage. Finally **owner curation**: you review and approve the proposed synthesis changes.
 
 This page takes you from an empty machine to that loop in a few commands. The [memory model](MEMORY_MODEL.md) explains the tiers, and the [objectives](OBJECTIVES.md) page explains the review ritual.
 
@@ -383,7 +385,7 @@ lexicon lint
 
 ## Obsidian (optional viewer)
 
-Obsidian works as an optional viewer and editor for the vault. Lexicon owns Git operations, so turn off the Obsidian Git plugin's automatic commit, push, and pull — `lexicon setup --fix-obsidian-git` does that for you with a backup — or remove the plugin. Keep Obsidian Sync and other folder sync services off for the vault. Vault `.gitignore` entries from `lexicon init` already ignore per-device `.obsidian/` state such as `workspace.json` while shared Obsidian configuration stays tracked.
+Obsidian works as an optional viewer and editor for the vault. Turn off the Obsidian Git plugin's automatic commit, push, and pull — `lexicon setup --fix-obsidian-git` does that for you with a backup — or remove the plugin. Keep Obsidian Sync and other folder sync services off for the vault. Vault `.gitignore` entries from `lexicon init` already ignore per-device `.obsidian/` state such as `workspace.json` while shared Obsidian configuration stays tracked.
 
 ## Optional plugins
 
@@ -420,7 +422,7 @@ See the plugin pages for accounts, options, and the two-host HiDock flow.
 
 ## Search backend
 
-The default search mode is BM25 keyword retrieval over per-tier QMD collections, with curated-first ranking owned by the engine. Hybrid search and embeddings are opt-in and remain untested; set `[search] mode = "hybrid"` in `.lexicon.toml` only if you accept that.
+The default search mode is BM25 keyword retrieval over per-tier QMD collections, with curated-first ranking. Hybrid search and embeddings are opt-in and remain untested; set `[search] mode = "hybrid"` in `.lexicon.toml` only if you accept that.
 
 ## Appendix: manual install
 

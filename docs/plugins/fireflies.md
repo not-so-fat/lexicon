@@ -1,5 +1,7 @@
 # Lexicon Fireflies plugin (optional)
 
+See [Architecture](../../ARCHITECTURE.md) for module boundaries and interfaces.
+
 Fetches Fireflies transcripts and feeds them to the engine as transcript
 capture records. The base engine installs and runs without this plugin;
 no separate install step is needed — the plugin ships inside `lexicon-kb`
@@ -59,7 +61,7 @@ Fetch window (`--since` and `--day` are mutually exclusive):
 ### Scheduled scan and checkpoint
 
 `lexicon fetch fireflies --account <account>` without `--since` or `--day`
-is what the timer and the Agent Box bridge run. It keeps one checkpoint per
+keeps one checkpoint per
 vault and account, outside the vault, so it survives restarts:
 
 ```text
@@ -110,7 +112,7 @@ Every scheduled run prints one account-level summary line, for example:
 scan: account=personal status=ok mode=incremental from=2026-12-07T13:00:00.000Z to=2026-12-09T13:00:00.000Z listed=3 created=1 updated=1 exists=1 capture_failures=0 missing_details=0 empty_transcripts=0 pending_retried=0 pending_captured=0 pending_empty=0 checkpoint=2026-12-09T13:00:00.000Z (advanced)
 ```
 
-**Outcome contract for the Agent Box bridge and watch:** the checkpoint
+**Scan outcome:** the checkpoint
 file stores the latest run's `last_outcome` (`status` `ok`/`failed`,
 `mode` `incremental`/`backfill`, `reason` `first_enablement`/
 `credential_recovery`, `from`, `to`, `checkpoint_before`,
@@ -249,7 +251,7 @@ removed once the new content is no longer sparse. A complete note is
 rewritten only when its body grows (see
 [Grown transcripts](#grown-transcripts)).
 
-**Delivery contract for consumers (Agent Box delivery watch):** a Fireflies
+**Delivery contract for consumers:** a Fireflies
 note whose frontmatter has `incomplete: true` is not delivered, even though
 its `stable_id` matches. Treat delivery as complete only when the note for
 the ID exists and has no `incomplete` key. Lexicon's own frontmatter parser
@@ -372,8 +374,7 @@ final `sync: <status> commit=<sha>` line; `--json` returns the same plan
 
 Vault-writing `lexicon fetch fireflies` and `lexicon fireflies fetch-date`
 age existing notes after a successful fetch, even with no new records.
-The agent-box timer can keep its existing command; without `--since` it
-now runs the checkpointed scheduled scan. Capture uses the same
+Capture uses the same
 cutoff for backfills, and dedupe includes archived notes.
 
 The cutoff is the current Pacific date minus two calendar months, clamped
